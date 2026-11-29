@@ -705,9 +705,9 @@ mods_from_held_keys :: proc(keys: bit_set[Key]) -> Modifiers {
 }
 
 // hit_test classifies logical coordinates (x, y) in a window of size width x height.
-// Evaluation order: client_rects (.Normal), then traffic_lights_inset (.Normal on
-// macOS borderless windows), then resize edges/corners when resizable and not
-// maximized (.Resize_*), then titlebar (.Draggable), otherwise .Normal.
+// Evaluation order: client_rects (.Normal), then resize edges/corners when resizable
+// and not maximized (.Resize_*), then traffic_lights_inset (.Normal on macOS
+// borderless windows), then titlebar (.Draggable), otherwise .Normal.
 hit_test :: proc(
 	chrome: Chrome,
 	width, height: f32,
@@ -724,9 +724,6 @@ hit_test :: proc(
 			return .Normal
 		}
 	}
-	if traffic_lights_inset > 0 && chrome.titlebar_height > 0 && x >= 0 && x < traffic_lights_inset && y >= 0 && y < chrome.titlebar_height {
-		return .Normal
-	}
 	if resizable && !maximized && chrome.resize_border > 0 {
 		b := chrome.resize_border
 		left := x < b
@@ -741,6 +738,9 @@ hit_test :: proc(
 		if bottom          { return .Resize_Bottom }
 		if left            { return .Resize_Left }
 		if right           { return .Resize_Right }
+	}
+	if traffic_lights_inset > 0 && chrome.titlebar_height > 0 && x >= 0 && x < traffic_lights_inset && y >= 0 && y < chrome.titlebar_height {
+		return .Normal
 	}
 	if chrome.titlebar_height > 0 && x >= 0 && x < width && y >= 0 && y < chrome.titlebar_height {
 		return .Draggable

@@ -283,9 +283,14 @@ test_hit_test_pure :: proc(t: ^testing.T) {
 	testing.expect_value(t, hit_test({}, 800, 600, 400, 16), Hit_Test.Normal)
 	testing.expect_value(t, hit_test(chrome, 0, 600, 2, 2), Hit_Test.Normal)
 
-	// macOS traffic-light strip is treated as a client area in hit_test.
-	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 2, traffic_lights_inset = 76), Hit_Test.Normal)
+	// macOS traffic-light strip yields to resize edges/corners, then acts as a
+	// non-draggable client area before falling back to titlebar drag.
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 2, traffic_lights_inset = 76), Hit_Test.Resize_Top_Left)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 40, 2, traffic_lights_inset = 76), Hit_Test.Resize_Top)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 20, traffic_lights_inset = 76), Hit_Test.Resize_Left)
 	testing.expect_value(t, hit_test(chrome, 800, 600, 40, 16, traffic_lights_inset = 76), Hit_Test.Normal)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 2, resizable = true, maximized = true, traffic_lights_inset = 76), Hit_Test.Normal)
+	testing.expect_value(t, hit_test({titlebar_height = 32, resize_border = 0}, 800, 600, 2, 2, traffic_lights_inset = 76), Hit_Test.Normal)
 	testing.expect_value(t, hit_test(chrome, 800, 600, 80, 16, traffic_lights_inset = 76), Hit_Test.Draggable)
 }
 
