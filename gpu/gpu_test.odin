@@ -433,17 +433,29 @@ test_slabs :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
-// A shared block's TLSF (tlsf.odin), with no device: 20,000 random takes
-// and gives of mostly small sizes, some up to half a block. After each, the
-// ranges tile the block, no two free ones touch, each free one is in its
-// class's list and the bitmaps say which lists hold one; a take succeeds
-// exactly when some free range holds it, and what it returns overlaps
-// nothing in use. Given everything back, the block is one free range.
+// A shared block's TLSF (tlsf.odin), with no device. An exact hole is used
+// first: a 64 KB range freed between two in use is where the next 64 KB
+// goes, not the block's tail. Then 20,000 random takes and gives of mostly
+// small sizes, some up to half a block. After each, the ranges tile the
+// block both ways, no two free ones touch, each free one is in its class's
+// list (linked both ways) and the bitmaps say which lists hold one; a take
+// succeeds exactly when some free range holds it, and what it returns
+// overlaps nothing in use. Given everything back, the block is one free
+// range.
 @(test)
 test_tlsf :: proc(t: ^testing.T) {
 	tl: Tlsf
 	tlsf_init(&tl, BLOCK_UNITS, context.allocator)
 	defer tlsf_destroy(&tl)
+	{
+		a, a_at, _ := tlsf_take(&tl, 256)
+		p, _, _ := tlsf_take(&tl, 1)
+		tlsf_give(&tl, a)
+		b, b_at, _ := tlsf_take(&tl, 256)
+		testing.expectf(t, b_at == a_at, "a 64 KB take went to %d, not the hole at %d", b_at, a_at)
+		tlsf_give(&tl, b)
+		tlsf_give(&tl, p)
+	}
 	Used :: struct {
 		range, offset, units: i32,
 	}
@@ -466,6 +478,7 @@ test_tlsf :: proc(t: ^testing.T) {
 		for i := first; i >= 0; i = tl.ranges[i].next {
 			r := tl.ranges[i]
 			testing.expectf(t, r.offset == at, "range %d at %d, after the last ending at %d", i, r.offset, at) or_return
+			if r.next >= 0 do testing.expectf(t, tl.ranges[r.next].prev == i, "range %d's next doesn't point back", i) or_return
 			testing.expectf(t, !(r.free && prev_free), "free ranges touch at %d", at) or_return
 			if r.free {
 				free_n += 1
@@ -480,7 +493,9 @@ test_tlsf :: proc(t: ^testing.T) {
 			testing.expect(t, (tl.fl & (1 << u32(fl)) != 0) == (tl.sl[fl] != 0), "first-level bitmap") or_return
 			for sl in 0 ..< SL_COUNT {
 				testing.expect(t, (tl.sl[fl] & (1 << u32(sl)) != 0) == (tl.heads[fl][sl] >= 0), "second-level bitmap") or_return
+				if h := tl.heads[fl][sl]; h >= 0 do testing.expect(t, tl.ranges[h].prev_free == -1, "a list's head has a free range before it") or_return
 				for i := tl.heads[fl][sl]; i >= 0; i = tl.ranges[i].next_free {
+					if n := tl.ranges[i].next_free; n >= 0 do testing.expect(t, tl.ranges[n].prev_free == i, "a free list's links disagree") or_return
 					cf, cs := tlsf_class(tl.ranges[i].units)
 					testing.expect(t, tl.ranges[i].free && cf == i32(fl) && cs == i32(sl), "a free list holds a range of another class, or one in use") or_return
 					listed += 1

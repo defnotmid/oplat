@@ -696,12 +696,12 @@ slab_destroy :: proc(d: ^Device, s: Slab) {
 // room (so later blocks drain and can go), or of a new one.
 @(private)
 block_take :: proc(d: ^Device, kind: Memory_Kind, span: int) -> (block, offset: int, range: i32, err: Error) {
-	units := i32(span / SLAB_ALIGN)
 	if span > BLOCK_SIZE / 2 {
 		block = block_new(d, kind, span, true) or_return
 		d.blocks[block].used = span
 		return block, 0, -1, .None
 	}
+	units := i32(span / SLAB_ALIGN)
 	for live, i in d.block_slots.live do if live && d.blocks[i].kind == kind && !d.blocks[i].own {
 		if r, at, ok := tlsf_take(&d.blocks[i].ranges, units); ok {
 			d.blocks[i].used += span
