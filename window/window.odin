@@ -16,7 +16,11 @@ Rect :: struct {
 }
 
 // Chrome describes custom borderless window geometry in logical pixels.
-// resize_border == 0 disables custom resize edges (no implicit default).
+// resize_border == 0 disables custom resize edges (no implicit default). On
+// macOS, borderless resizable windows use AppKit's native resize edges and
+// cursors (inside and outside the frame), so resize_border does not decide
+// where a resize starts there; resize_border still applies on Windows and
+// Wayland and in hit_test.
 // client_rects lists interactive cutouts inside the titlebar (buttons, tabs,
 // menus) where clicks pass through to the app instead of dragging the window.
 // Up to MAX_CHROME_CLIENT_RECTS (64) rects are stored; exceeding this limit

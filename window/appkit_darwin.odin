@@ -1,9 +1,16 @@
 package window
 
 // macOS AppKit window backend built on AppKit (NSApplication, NSWindow,
-// NSView, NSEvent, NSCursor, NSPasteboard), QuartzCore (CALayer, CATransaction,
-// CADisplayLink), CoreGraphics (CGDisplayMode, IOSurfaceRef), and IOSurface
-// (triple-buffered zero-copy WindowServer presentation).
+// NSView, NSResponder, NSEvent, NSCursor, NSPasteboard), QuartzCore (CALayer,
+// CATransaction, CADisplayLink), CoreGraphics (CGDisplayMode, IOSurfaceRef),
+// and IOSurface (triple-buffered zero-copy WindowServer presentation).
+//
+// Follows Apple's Cocoa Event Handling Guide: pumped events go through
+// NSApplication.sendEvent: so AppKit handles native window resizing
+// (Titled + Resizable + FullSizeContentView), traffic lights, and cursor
+// rects before OplatContentView's NSResponder methods receive client mouse,
+// scroll, and tracking events. `.Draggable` titlebar presses invoke
+// NSWindow.performWindowDragWithEvent: (or double-click action).
 //
 // Native_Handle exposes display = NSWindow (^AppKit.Window) and
 // surface = content NSView (^AppKit.View). View layer-backing (setWantsLayer)
@@ -71,12 +78,7 @@ Backend_Window :: struct {
 	in_key_down:               bool,
 	text_inserted_in_key_down: bool,
 	current_key_mods:          Modifiers,
-	chrome_mouse_down:         bool,
-	chrome_cursor_active:      bool,
-	resize_in_progress:        bool,
-	resize_edge:               Hit_Test,
-	resize_start_mouse:        CG.Point,
-	resize_start_frame:        NS.Rect,
+	suppress_left_up:          bool,
 	tl_laid_out:               bool,
 	tl_titlebar_height:        f32,
 	tl_width:                  i32,
@@ -365,7 +367,7 @@ on_window_did_resize :: proc(notification: ^NS.Notification) {
 		pixel_height = slot.pixel_height,
 		scale        = slot.scale,
 	})
-	if slot.backend.ns_view != nil && (slot.backend.ns_view->inLiveResize() || slot.backend.resize_in_progress) && slot.on_paint != nil {
+	if slot.backend.ns_view != nil && slot.backend.ns_view->inLiveResize() && slot.on_paint != nil {
 		slot.on_paint(handle, slot.on_paint_data)
 	}
 }
@@ -433,10 +435,7 @@ on_window_did_resign_key :: proc(notification: ^NS.Notification) {
 	if slot != nil {
 		slot_clear_held_keys(slot)
 		slot.backend.mod_mask = {}
-		slot.backend.chrome_mouse_down = false
-		slot.backend.chrome_cursor_active = false
-		slot.backend.resize_in_progress = false
-		slot.backend.resize_edge = .Normal
+		slot.backend.suppress_left_up = false
 		slot.backend.has_marked_text = false
 		slot.backend.marked_len = 0
 		slot.backend.marked_utf16_len = 0
@@ -452,9 +451,7 @@ on_window_did_enter_fullscreen :: proc(notification: ^NS.Notification) {
 	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
 	if slot != nil {
 		slot.fullscreen = true
-		slot.backend.resize_in_progress = false
-		slot.backend.resize_edge = .Normal
-		slot.backend.chrome_cursor_active = false
+		slot.backend.suppress_left_up = false
 		slot.backend.tl_laid_out = false
 	}
 }
@@ -786,6 +783,285 @@ view_first_rect :: proc "c" (self: ^AK.View, cmd: AK.SEL, rng: NS._NSRange, actu
 }
 
 @(private)
+eval_macos_drag_hit_test :: proc(slot: ^Window_Slot, lx, ly: f32) -> Hit_Test {
+	if !(.Borderless in slot.flags) || slot.fullscreen {
+		return .Normal
+	}
+	chrome := Chrome{
+		titlebar_height = slot.chrome_titlebar_height,
+		client_rects    = slot.chrome_client_rects[:slot.chrome_client_rect_count],
+	}
+	return hit_test(
+		chrome,
+		f32(slot.width),
+		f32(slot.height),
+		lx,
+		ly,
+		.Resizable in slot.flags,
+		slot.maximized,
+		backend_traffic_lights_inset(slot),
+	)
+}
+
+@(private)
+other_mouse_button :: proc(ev: ^AK.Event) -> Mouse_Button {
+	bn := ev->buttonNumber()
+	if bn == 2 {
+		return .Middle
+	} else if bn == 3 {
+		return .Back
+	}
+	return .Forward
+}
+
+@(private)
+view_accepts_first_mouse :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) -> bool {
+	_ = self
+	_ = cmd
+	_ = ev
+	return true
+}
+
+@(private)
+view_reset_cursor_rects :: proc "c" (self: ^AK.View, cmd: AK.SEL) {
+	_ = cmd
+	if self == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	if cur := g_ak.cursors[slot.backend.cursor]; cur != nil {
+		self->addCursorRect(self->bounds(), cur)
+	}
+}
+
+@(private)
+view_mouse_down :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	b := &slot.backend
+	b.suppress_left_up = false
+	lx, ly := event_view_coords(slot, ev)
+	if eval_macos_drag_hit_test(slot, lx, ly) == .Draggable {
+		if ev->clickCount() == 2 {
+			b.suppress_left_up = true
+			perform_titlebar_double_click(slot)
+		} else {
+			b.ns_window->performWindowDragWithEvent(ev)
+		}
+		return
+	}
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{kind = .Mouse_Down, window = handle_for_slot(slot), x = lx, y = ly, button = .Left, mods = mods})
+}
+
+@(private)
+view_mouse_up :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	if slot.backend.suppress_left_up {
+		slot.backend.suppress_left_up = false
+		return
+	}
+	lx, ly := event_view_coords(slot, ev)
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{kind = .Mouse_Up, window = handle_for_slot(slot), x = lx, y = ly, button = .Left, mods = mods})
+}
+
+@(private)
+view_mouse_dragged :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil || slot.backend.suppress_left_up {
+		return
+	}
+	lx, ly := event_view_coords(slot, ev)
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{kind = .Mouse_Move, window = handle_for_slot(slot), x = lx, y = ly, mods = mods})
+}
+
+@(private)
+view_right_mouse_down :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	lx, ly := event_view_coords(slot, ev)
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{kind = .Mouse_Down, window = handle_for_slot(slot), x = lx, y = ly, button = .Right, mods = mods})
+}
+
+@(private)
+view_right_mouse_up :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	lx, ly := event_view_coords(slot, ev)
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{kind = .Mouse_Up, window = handle_for_slot(slot), x = lx, y = ly, button = .Right, mods = mods})
+}
+
+@(private)
+view_other_mouse_down :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	lx, ly := event_view_coords(slot, ev)
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{kind = .Mouse_Down, window = handle_for_slot(slot), x = lx, y = ly, button = other_mouse_button(ev), mods = mods})
+}
+
+@(private)
+view_other_mouse_up :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	lx, ly := event_view_coords(slot, ev)
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{kind = .Mouse_Up, window = handle_for_slot(slot), x = lx, y = ly, button = other_mouse_button(ev), mods = mods})
+}
+
+@(private)
+view_mouse_moved_or_dragged :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	lx, ly := event_view_coords(slot, ev)
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{kind = .Mouse_Move, window = handle_for_slot(slot), x = lx, y = ly, mods = mods})
+}
+
+@(private)
+view_mouse_entered :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	if slot.backend.tracking_area == nil || ev->trackingArea() == slot.backend.tracking_area {
+		lx, ly := event_view_coords(slot, ev)
+		mods := modifiers_from_ns(ev->modifierFlags())
+		push_event(Event{kind = .Mouse_Enter, window = handle_for_slot(slot), x = lx, y = ly, mods = mods})
+	}
+}
+
+@(private)
+view_mouse_exited :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	if slot.backend.tracking_area == nil || ev->trackingArea() == slot.backend.tracking_area {
+		mods := modifiers_from_ns(ev->modifierFlags())
+		push_event(Event{kind = .Mouse_Leave, window = handle_for_slot(slot), mods = mods})
+	}
+}
+
+@(private)
+view_scroll_wheel :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
+	_ = cmd
+	if self == nil || ev == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	lx, ly := event_view_coords(slot, ev)
+	sx, sy := ev->scrollingDelta()
+	if ev->hasPreciseScrollingDeltas() {
+		sx /= 10.0
+		sy /= 10.0
+	}
+	dx := f32(-sx)
+	dy := f32(-sy)
+	if dx == 0 { dx = 0 }
+	if dy == 0 { dy = 0 }
+	mods := modifiers_from_ns(ev->modifierFlags())
+	push_event(Event{
+		kind   = .Scroll,
+		window = handle_for_slot(slot),
+		x      = lx,
+		y      = ly,
+		dx     = dx,
+		dy     = dy,
+		mods   = mods,
+	})
+}
+
+@(private)
 init_appkit :: proc() -> Error {
 	if g_ak.initialized {
 		return .None
@@ -847,6 +1123,21 @@ init_appkit :: proc() -> Error {
 				return .Create_Failed
 			}
 			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("acceptsFirstResponder"), auto_cast view_accepts_first_responder, "B@:")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("acceptsFirstMouse:"), auto_cast view_accepts_first_mouse, "B@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("resetCursorRects"), auto_cast view_reset_cursor_rects, "v@:")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("mouseDown:"), auto_cast view_mouse_down, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("mouseUp:"), auto_cast view_mouse_up, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("mouseDragged:"), auto_cast view_mouse_dragged, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("rightMouseDown:"), auto_cast view_right_mouse_down, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("rightMouseUp:"), auto_cast view_right_mouse_up, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("rightMouseDragged:"), auto_cast view_mouse_moved_or_dragged, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("otherMouseDown:"), auto_cast view_other_mouse_down, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("otherMouseUp:"), auto_cast view_other_mouse_up, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("otherMouseDragged:"), auto_cast view_mouse_moved_or_dragged, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("mouseMoved:"), auto_cast view_mouse_moved_or_dragged, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("mouseEntered:"), auto_cast view_mouse_entered, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("mouseExited:"), auto_cast view_mouse_exited, "v@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("scrollWheel:"), auto_cast view_scroll_wheel, "v@:@")
 			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("draggingEntered:"), auto_cast view_dragging_entered, "Q@:@")
 			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("draggingUpdated:"), auto_cast view_dragging_entered, "Q@:@")
 			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("prepareForDragOperation:"), auto_cast view_prepare_for_drag, "B@:@")
@@ -1102,26 +1393,6 @@ backend_traffic_lights_inset :: proc(slot: ^Window_Slot) -> f32 {
 }
 
 @(private)
-event_hits_traffic_lights :: proc(slot: ^Window_Slot, ev: ^AK.Event) -> bool {
-	ns_win := slot.backend.ns_window
-	if ns_win == nil || ev == nil || !(.Borderless in slot.flags) || slot.fullscreen {
-		return false
-	}
-	pt := ev->locationInWindow()
-	for btn_kind in ([3]AK.WindowButton{.CloseButton, .MiniaturizeButton, .ZoomButton}) {
-		btn := ns_win->standardWindowButton(btn_kind)
-		if btn == nil || btn->isHidden() {
-			continue
-		}
-		r := btn->convertRect_toView(btn->bounds(), nil)
-		if pt.x >= r.origin.x && pt.x < r.origin.x + r.size.width && pt.y >= r.origin.y && pt.y < r.origin.y + r.size.height {
-			return true
-		}
-	}
-	return false
-}
-
-@(private)
 perform_titlebar_double_click :: proc(slot: ^Window_Slot) {
 	ns_win := slot.backend.ns_window
 	if ns_win == nil {
@@ -1158,222 +1429,6 @@ perform_titlebar_double_click :: proc(slot: ^Window_Slot) {
 	}
 }
 
-// Interactive borderless edge/corner resize follows AppKit's documented
-// NSWindow.setFrame:display:, NSEvent.mouseLocation, NSScreen.visibleFrame,
-// NSWindow.minSize/maxSize/contentMinSize/contentMaxSize, and NSCursor.set
-// APIs. AppKit exposes performWindowDragWithEvent: for dragging a window,
-// with no documented public equivalent for edge/corner resize inside a
-// FullSizeContentView borderless window.
-@(private)
-compute_resized_frame :: proc(
-	start: NS.Rect,
-	edge: Hit_Test,
-	dx, dy: CG.Float,
-	min_size, max_size: NS.Size,
-	clamp_bounds: NS.Rect,
-	has_clamp_bounds: bool,
-	top_limit: CG.Float,
-	has_top_limit: bool,
-) -> NS.Rect {
-	RESIZE_UNBOUNDED :: CG.Float(1e7)
-
-	min_w := max(CG.Float(1), min_size.width)
-	min_h := max(CG.Float(1), min_size.height)
-	max_w := max_size.width if (max_size.width >= min_w && max_size.width < RESIZE_UNBOUNDED) else RESIZE_UNBOUNDED
-	max_h := max_size.height if (max_size.height >= min_h && max_size.height < RESIZE_UNBOUNDED) else RESIZE_UNBOUNDED
-
-	out := start
-	start_right := start.origin.x + start.size.width
-	start_top := start.origin.y + start.size.height
-
-	#partial switch edge {
-	case .Resize_Right, .Resize_Top_Right, .Resize_Bottom_Right:
-		w := clamp(start.size.width + dx, min_w, max_w)
-		if has_clamp_bounds {
-			cap_right := max(clamp_bounds.origin.x + clamp_bounds.size.width, start_right)
-			w = min(w, max(min_w, cap_right - start.origin.x))
-		}
-		out.size.width = w
-	case .Resize_Left, .Resize_Top_Left, .Resize_Bottom_Left:
-		w := clamp(start.size.width - dx, min_w, max_w)
-		if has_clamp_bounds {
-			cap_left := min(clamp_bounds.origin.x, start.origin.x)
-			w = min(w, max(min_w, start_right - cap_left))
-		}
-		out.size.width = w
-		out.origin.x = start_right - w
-	}
-
-	#partial switch edge {
-	case .Resize_Top, .Resize_Top_Left, .Resize_Top_Right:
-		h := clamp(start.size.height + dy, min_h, max_h)
-		if has_top_limit {
-			cap_top := max(top_limit, start_top)
-			h = min(h, max(min_h, cap_top - start.origin.y))
-		}
-		out.size.height = h
-	case .Resize_Bottom, .Resize_Bottom_Left, .Resize_Bottom_Right:
-		h := clamp(start.size.height - dy, min_h, max_h)
-		if has_clamp_bounds {
-			cap_bottom := min(clamp_bounds.origin.y, start.origin.y)
-			h = min(h, max(min_h, start_top - cap_bottom))
-		}
-		out.size.height = h
-		out.origin.y = start_top - h
-	}
-
-	out.origin.x = CG.Float(math.round(f64(out.origin.x)))
-	out.origin.y = CG.Float(math.round(f64(out.origin.y)))
-	out.size.width = CG.Float(math.round(f64(out.size.width)))
-	out.size.height = CG.Float(math.round(f64(out.size.height)))
-	return out
-}
-
-@(private)
-query_resize_limits :: proc(slot: ^Window_Slot, start: NS.Rect) -> (
-	min_size: NS.Size,
-	max_size: NS.Size,
-	clamp_bounds: NS.Rect,
-	has_clamp: bool,
-	top_limit: CG.Float,
-	has_top: bool,
-) {
-	FINITE_LIMIT :: CG.Float(1e7)
-
-	ns_win := slot.backend.ns_window
-	if ns_win == nil {
-		min_size = {max(CG.Float(slot.min_width), 1), max(CG.Float(slot.min_height), 1)}
-		return
-	}
-
-	win_min := ns_win->minSize()
-	cmin := ns_win->contentMinSize()
-	cmin_frame := ns_win->frameRectForContentRect(NS.Rect{size = cmin}).size
-	min_size.width = max(CG.Float(1), max(CG.Float(slot.min_width), max(win_min.width, cmin_frame.width)))
-	min_size.height = max(CG.Float(1), max(CG.Float(slot.min_height), max(win_min.height, cmin_frame.height)))
-
-	win_max := ns_win->maxSize()
-	cmax := ns_win->contentMaxSize()
-	cmax_frame := cmax
-	if cmax.width > 0 && cmax.width < FINITE_LIMIT && cmax.height > 0 && cmax.height < FINITE_LIMIT {
-		cmax_frame = ns_win->frameRectForContentRect(NS.Rect{size = cmax}).size
-	} else {
-		if cmax.width > 0 && cmax.width < FINITE_LIMIT {
-			cmax_frame.width = ns_win->frameRectForContentRect(NS.Rect{size = {cmax.width, min_size.height}}).size.width
-		} else {
-			cmax_frame.width = FINITE_LIMIT
-		}
-		if cmax.height > 0 && cmax.height < FINITE_LIMIT {
-			cmax_frame.height = ns_win->frameRectForContentRect(NS.Rect{size = {min_size.width, cmax.height}}).size.height
-		} else {
-			cmax_frame.height = FINITE_LIMIT
-		}
-	}
-	win_max_w := win_max.width if (win_max.width > 0 && win_max.width < FINITE_LIMIT) else FINITE_LIMIT
-	win_max_h := win_max.height if (win_max.height > 0 && win_max.height < FINITE_LIMIT) else FINITE_LIMIT
-	max_size.width = min(win_max_w, cmax_frame.width)
-	max_size.height = min(win_max_h, cmax_frame.height)
-
-	union_min_x, union_min_y, union_max_x, union_max_y: CG.Float
-	cur_scr := ns_win->screen()
-	cur_top := CG.Float(0)
-	if cur_scr != nil {
-		cur_vis := cur_scr->visibleFrame()
-		if cur_vis.size.width > 0 && cur_vis.size.height > 0 {
-			cur_top = cur_vis.origin.y + cur_vis.size.height
-			top_limit = cur_top
-			has_top = true
-		}
-	}
-
-	if screens := AK.Screen.screens(); screens != nil {
-		count := screens->count()
-		for i := NS.UInteger(0); i < count; i += 1 {
-			scr := cast(^AK.Screen)screens->objectAtIndex(i)
-			if scr == nil {
-				continue
-			}
-			vf := scr->visibleFrame()
-			if vf.size.width <= 0 || vf.size.height <= 0 {
-				continue
-			}
-			vx1 := vf.origin.x + vf.size.width
-			vy1 := vf.origin.y + vf.size.height
-			if !has_clamp {
-				union_min_x = vf.origin.x
-				union_min_y = vf.origin.y
-				union_max_x = vx1
-				union_max_y = vy1
-				has_clamp = true
-			} else {
-				union_min_x = min(union_min_x, vf.origin.x)
-				union_min_y = min(union_min_y, vf.origin.y)
-				union_max_x = max(union_max_x, vx1)
-				union_max_y = max(union_max_y, vy1)
-			}
-			// Allow dragging the top edge into a stacked monitor above this window.
-			if has_top && vf.origin.y >= cur_top - 1 && vx1 > start.origin.x && vf.origin.x < start.origin.x + start.size.width {
-				top_limit = max(top_limit, vy1)
-			}
-		}
-	}
-
-	if !has_clamp && cur_scr != nil {
-		vf := cur_scr->visibleFrame()
-		if vf.size.width > 0 && vf.size.height > 0 {
-			union_min_x = vf.origin.x
-			union_min_y = vf.origin.y
-			union_max_x = vf.origin.x + vf.size.width
-			union_max_y = vf.origin.y + vf.size.height
-			has_clamp = true
-		}
-	}
-
-	if has_clamp {
-		clamp_bounds = NS.Rect{
-			origin = {union_min_x, union_min_y},
-			size   = {union_max_x - union_min_x, union_max_y - union_min_y},
-		}
-		if !has_top {
-			top_limit = union_max_y
-			has_top = true
-		}
-	}
-	return
-}
-
-@(private)
-update_chrome_cursor :: proc(slot: ^Window_Slot, lx, ly: f32, skip_chrome: bool) {
-	b := &slot.backend
-	if b.resize_in_progress {
-		if cur := g_ak.cursors[hit_test_to_cursor(b.resize_edge)]; cur != nil {
-			cur->set()
-		}
-		return
-	}
-	if skip_chrome || !(.Borderless in slot.flags) || slot.fullscreen {
-		if b.chrome_cursor_active {
-			b.chrome_cursor_active = false
-			if cur := g_ak.cursors[b.cursor]; cur != nil {
-				cur->set()
-			}
-		}
-		return
-	}
-	ht := eval_hit_test(slot, lx, ly)
-	if ht != .Normal && ht != .Draggable {
-		b.chrome_cursor_active = true
-		if cur := g_ak.cursors[hit_test_to_cursor(ht)]; cur != nil {
-			cur->set()
-		}
-	} else if b.chrome_cursor_active {
-		b.chrome_cursor_active = false
-		if cur := g_ak.cursors[b.cursor]; cur != nil {
-			cur->set()
-		}
-	}
-}
-
 @(private)
 handle_nsevent :: proc(ev: ^AK.Event) {
 	if ev == nil {
@@ -1395,183 +1450,6 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 	mods := modifiers_from_ns(flags)
 
 	#partial switch ev_type {
-	case .LeftMouseDown, .RightMouseDown, .OtherMouseDown:
-		lx, ly := event_view_coords(slot, ev)
-		if ev_type == .LeftMouseDown {
-			outside_view := lx < 0 || ly < 0 || lx >= f32(slot.width) || ly >= f32(slot.height)
-			if event_hits_traffic_lights(slot, ev) || outside_view {
-				b.chrome_mouse_down = true
-				g_ak.app->sendEvent(ev)
-				return
-			}
-			if (.Borderless in slot.flags) && !slot.fullscreen {
-				ht := eval_hit_test(slot, lx, ly)
-				if ht == .Draggable {
-					if ev->clickCount() == 2 {
-						perform_titlebar_double_click(slot)
-					} else {
-						b.ns_window->performWindowDragWithEvent(ev)
-					}
-					return
-				} else if ht != .Normal {
-					b.chrome_mouse_down = false
-					if !b.ns_window->isKeyWindow() {
-						b.ns_window->makeKeyAndOrderFront(nil)
-					}
-					b.resize_in_progress = true
-					b.resize_edge = ht
-					b.resize_start_mouse = AK.Event.mouseLocation()
-					b.resize_start_frame = b.ns_window->frame()
-					b.chrome_cursor_active = true
-					if cur := g_ak.cursors[hit_test_to_cursor(ht)]; cur != nil {
-						cur->set()
-					}
-					return
-				}
-			}
-			b.chrome_mouse_down = false
-			if !b.ns_window->isKeyWindow() {
-				b.ns_window->makeKeyAndOrderFront(nil)
-			}
-		}
-		btn: Mouse_Button = .Left
-		#partial switch ev_type {
-		case .LeftMouseDown:  btn = .Left
-		case .RightMouseDown: btn = .Right
-		case .OtherMouseDown:
-			bn := ev->buttonNumber()
-			if bn == 2 {
-				btn = .Middle
-			} else if bn == 3 {
-				btn = .Back
-			} else {
-				btn = .Forward
-			}
-		}
-		push_event(Event{kind = .Mouse_Down, window = handle, x = lx, y = ly, button = btn, mods = mods})
-
-	case .LeftMouseUp, .RightMouseUp, .OtherMouseUp:
-		if ev_type == .LeftMouseUp && b.resize_in_progress {
-			b.resize_in_progress = false
-			b.resize_edge = .Normal
-			lx, ly := event_view_coords(slot, ev)
-			outside_view := lx < 0 || ly < 0 || lx >= f32(slot.width) || ly >= f32(slot.height)
-			skip := outside_view || event_hits_traffic_lights(slot, ev)
-			if skip {
-				b.chrome_cursor_active = false
-				if cur := g_ak.cursors[.Default if outside_view else b.cursor]; cur != nil {
-					cur->set()
-				}
-			} else {
-				b.chrome_cursor_active = true
-				update_chrome_cursor(slot, lx, ly, false)
-			}
-			return
-		}
-		if ev_type == .LeftMouseUp && b.chrome_mouse_down {
-			b.chrome_mouse_down = false
-			g_ak.app->sendEvent(ev)
-			return
-		}
-		lx, ly := event_view_coords(slot, ev)
-		btn: Mouse_Button = .Left
-		#partial switch ev_type {
-		case .LeftMouseUp:  btn = .Left
-		case .RightMouseUp: btn = .Right
-		case .OtherMouseUp:
-			bn := ev->buttonNumber()
-			if bn == 2 {
-				btn = .Middle
-			} else if bn == 3 {
-				btn = .Back
-			} else {
-				btn = .Forward
-			}
-		}
-		push_event(Event{kind = .Mouse_Up, window = handle, x = lx, y = ly, button = btn, mods = mods})
-
-	case .MouseMoved, .LeftMouseDragged, .RightMouseDragged, .OtherMouseDragged:
-		if ev_type == .LeftMouseDragged && b.resize_in_progress {
-			cur_mouse := AK.Event.mouseLocation()
-			dx := cur_mouse.x - b.resize_start_mouse.x
-			dy := cur_mouse.y - b.resize_start_mouse.y
-			min_sz, max_sz, clamp_bounds, has_clamp, top_limit, has_top := query_resize_limits(slot, b.resize_start_frame)
-			new_frame := compute_resized_frame(
-				b.resize_start_frame,
-				b.resize_edge,
-				dx,
-				dy,
-				min_sz,
-				max_sz,
-				clamp_bounds,
-				has_clamp,
-				top_limit,
-				has_top,
-			)
-			cur_frame := b.ns_window->frame()
-			if new_frame.origin.x != cur_frame.origin.x ||
-				new_frame.origin.y != cur_frame.origin.y ||
-				new_frame.size.width != cur_frame.size.width ||
-				new_frame.size.height != cur_frame.size.height {
-				b.ns_window->setFrame(new_frame, true)
-			}
-			if cur := g_ak.cursors[hit_test_to_cursor(b.resize_edge)]; cur != nil {
-				cur->set()
-			}
-			return
-		}
-		if ev_type == .LeftMouseDragged && b.chrome_mouse_down {
-			g_ak.app->sendEvent(ev)
-			return
-		}
-		lx, ly := event_view_coords(slot, ev)
-		push_event(Event{kind = .Mouse_Move, window = handle, x = lx, y = ly, mods = mods})
-		g_ak.app->sendEvent(ev)
-		if ev_type == .MouseMoved {
-			outside_view := lx < 0 || ly < 0 || lx >= f32(slot.width) || ly >= f32(slot.height)
-			update_chrome_cursor(slot, lx, ly, outside_view || event_hits_traffic_lights(slot, ev))
-		}
-
-	case .MouseEntered:
-		g_ak.app->sendEvent(ev)
-		if b.tracking_area == nil || ev->trackingArea() == b.tracking_area {
-			lx, ly := event_view_coords(slot, ev)
-			push_event(Event{kind = .Mouse_Enter, window = handle, x = lx, y = ly, mods = mods})
-		}
-
-	case .MouseExited:
-		g_ak.app->sendEvent(ev)
-		if b.tracking_area == nil || ev->trackingArea() == b.tracking_area {
-			if !b.resize_in_progress && b.chrome_cursor_active {
-				b.chrome_cursor_active = false
-				if cur := g_ak.cursors[.Default]; cur != nil {
-					cur->set()
-				}
-			}
-			push_event(Event{kind = .Mouse_Leave, window = handle, mods = mods})
-		}
-
-	case .ScrollWheel:
-		lx, ly := event_view_coords(slot, ev)
-		sx, sy := ev->scrollingDelta()
-		if ev->hasPreciseScrollingDeltas() {
-			sx /= 10.0
-			sy /= 10.0
-		}
-		dx := f32(-sx)
-		dy := f32(-sy)
-		if dx == 0 { dx = 0 }
-		if dy == 0 { dy = 0 }
-		push_event(Event{
-			kind   = .Scroll,
-			window = handle,
-			x      = lx,
-			y      = ly,
-			dx     = dx,
-			dy     = dy,
-			mods   = mods,
-		})
-
 	case .KeyDown:
 		key := macos_keycode_to_key(u16(ev->keyCode()))
 		slot_key_down(slot, key)
@@ -1739,7 +1617,6 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 	ns_view->registerForDraggedTypes(NS.Array.arrayWithObject(cast(AK.id)AK.PasteboardTypeFileURL))
 
 	ns_win->setReleasedWhenClosed(false)
-	ns_win->setAcceptsMouseMovedEvents(true)
 	ns_win->setDelegate(g_ak.delegate)
 
 	title_ns := NS.to_ns_string(desc.title)
@@ -1757,7 +1634,7 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 		ns_win->setContentMinSize(NS.Size{CG.Float(mw), CG.Float(mh)})
 	}
 
-	ta_opts := AK.TrackingAreaOptions{.MouseEnteredAndExited, .ActiveAlways, .InVisibleRect}
+	ta_opts := AK.TrackingAreaOptions{.MouseEnteredAndExited, .MouseMoved, .ActiveAlways, .InVisibleRect}
 	ta := AK.TrackingArea.alloc()->initWithRect(NS.Rect{}, ta_opts, cast(AK.id)ns_view, nil)
 	if ta != nil {
 		ns_view->addTrackingArea(ta)
@@ -1870,12 +1747,13 @@ backend_set_title :: proc(slot: ^Window_Slot, title: string) {
 
 @(private)
 backend_set_cursor :: proc(slot: ^Window_Slot, cursor: Cursor) {
-	slot.backend.cursor = cursor
-	if slot.backend.chrome_cursor_active || slot.backend.resize_in_progress {
+	if slot.backend.cursor == cursor {
 		return
 	}
-	if cur := g_ak.cursors[cursor]; cur != nil {
-		cur->set()
+	slot.backend.cursor = cursor
+	if slot.backend.ns_window != nil && slot.backend.ns_view != nil {
+		NS.scoped_autoreleasepool()
+		slot.backend.ns_window->invalidateCursorRectsForView(slot.backend.ns_view)
 	}
 }
 
