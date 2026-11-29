@@ -881,13 +881,17 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 			sx /= 10.0
 			sy /= 10.0
 		}
+		dx := f32(-sx)
+		dy := f32(-sy)
+		if dx == 0 { dx = 0 }
+		if dy == 0 { dy = 0 }
 		push_event(Event{
 			kind   = .Scroll,
 			window = handle,
 			x      = lx,
 			y      = ly,
-			dx     = f32(sx),
-			dy     = f32(sy),
+			dx     = dx,
+			dy     = dy,
 			mods   = mods,
 		})
 

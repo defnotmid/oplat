@@ -168,6 +168,9 @@ Event :: struct {
 	pixel_height: i32,
 	scale:        f32,
 	x, y:         f32,
+	// Scroll delta for .Scroll: dx > 0 / dy > 0 moves the view right / down (toward
+	// the end of content) after each OS's natural-scrolling setting. Unit is 1.0 per
+	// discrete wheel notch and fractional for precise devices (trackpads, high-res wheels).
 	dx, dy:       f32,
 	key:          Key,
 	// Active keyboard modifiers (also populated on .Focus when focused == true).

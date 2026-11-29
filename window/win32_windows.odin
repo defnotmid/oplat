@@ -801,7 +801,7 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 		delta := f32(i16(hiword(uintptr(wparam)))) / 120.0
 		dx, dy: f32
 		if msg == win.WM_MOUSEWHEEL {
-			dy = delta
+			dy = -delta
 		} else {
 			dx = delta
 		}

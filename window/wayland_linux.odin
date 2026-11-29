@@ -687,7 +687,7 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 		val := f32(args[2].f) / 256.0
 		if args[1].u == 0 {
 			if !g_wl_state.scroll_v120_y {
-				g_wl_state.scroll_dy += -val / 10.0
+				g_wl_state.scroll_dy += val / 10.0
 				g_wl_state.scroll_pending = true
 			}
 		} else {
@@ -707,7 +707,7 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 		}
 		detents := f32(args[1].i) / 120.0
 		if args[0].u == 0 {
-			g_wl_state.scroll_dy += -detents
+			g_wl_state.scroll_dy += detents
 			g_wl_state.scroll_v120_y = true
 		} else {
 			g_wl_state.scroll_dx += detents
