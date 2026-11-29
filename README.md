@@ -9,7 +9,7 @@ stay in them.
 
 - `window/`: windows, their events and input, the custom border (hit tests),
   live resize, cursors, the clipboard, display scale and refresh, and showing
-  CPU pixels. Wayland, Win32 and AppKit.
+  CPU pixels. Wayland, Win32 and AppKit; on Linux, Wayland only, with no X11.
 - `gpu/`: Vulkan 1.3 (Linux, Windows) and Metal 3 (macOS), as below. No CPU
   backend, and no Direct3D: oksl's DXBC has only run on WARP and vkd3d, and
   D3D12 has no shader pointers.
@@ -148,4 +148,3 @@ Linux with no GPU they run on lavapipe, opened like any Vulkan driver.
   a pointer at constant indices are in.
 - Whether Vulkan's GENERAL image layout costs speed on RADV, NVIDIA and
   Intel; still to measure.
-- Linux: Wayland only, or X11 too.
