@@ -409,6 +409,52 @@ test_invalid_window_operations :: proc(t: ^testing.T) {
 	unmaximize(0)
 	set_fullscreen(0, true)
 	close(0)
+	hk_buf: [4]Key
+	testing.expect_value(t, len(held_keys(0, hk_buf[:])), 0)
+}
+
+@(test)
+test_held_keys :: proc(t: ^testing.T) {
+	saved := g_windows[3]
+	defer g_windows[3] = saved
+
+	h := pack_handle(3, 9)
+	g_windows[3] = Window_Slot{active = true, gen = 9}
+
+	buf: [8]Key
+	testing.expect_value(t, len(held_keys(h, nil)), 0)
+	testing.expect_value(t, len(held_keys(h, buf[:])), 0)
+
+	// .Unknown must be ignored.
+	slot_key_down(&g_windows[3], .Unknown)
+	testing.expect_value(t, len(held_keys(h, buf[:])), 0)
+
+	slot_key_down(&g_windows[3], .Left_Shift)
+	slot_key_down(&g_windows[3], .A)
+	slot_key_down(&g_windows[3], .Space)
+	got := held_keys(h, buf[:])
+	testing.expect_value(t, len(got), 3)
+	testing.expect_value(t, mods_from_held_keys(g_windows[3].held_keys), Modifiers{.Shift})
+
+	// Truncation when out is smaller than held key set.
+	small: [2]Key
+	testing.expect_value(t, len(held_keys(h, small[:])), 2)
+
+	// Key release removes only the released key.
+	slot_key_up(&g_windows[3], .A)
+	got2 := held_keys(h, buf[:])
+	testing.expect_value(t, len(got2), 2)
+	has_shift, has_space, has_a := false, false, false
+	for k in got2 {
+		if k == .Left_Shift do has_shift = true
+		if k == .Space do has_space = true
+		if k == .A do has_a = true
+	}
+	testing.expect(t, has_shift && has_space && !has_a)
+
+	// Clear on focus loss empties held keys without emitting events.
+	slot_clear_held_keys(&g_windows[3])
+	testing.expect_value(t, len(held_keys(h, buf[:])), 0)
 }
 
 @(test)

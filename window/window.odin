@@ -169,6 +169,7 @@ Event :: struct {
 	x, y:         f32,
 	dx, dy:       f32,
 	key:          Key,
+	// Active keyboard modifiers (also populated on .Focus when focused == true).
 	mods:         Modifiers,
 	button:       Mouse_Button,
 	focused:      bool,
@@ -258,6 +259,7 @@ Window_Slot :: struct {
 	chrome_resize_border:     f32,
 	chrome_client_rects:      [MAX_CHROME_CLIENT_RECTS]Rect,
 	chrome_client_rect_count: int,
+	held_keys:                bit_set[Key],
 	on_paint:                 Repaint_Proc,
 	on_paint_data:            rawptr,
 	backend:                  Backend_Window,
@@ -626,6 +628,41 @@ clear_chrome :: proc(slot: ^Window_Slot) {
 	slot.chrome_client_rect_count = 0
 }
 
+@(private)
+slot_key_down :: proc(slot: ^Window_Slot, key: Key) {
+	if slot == nil || key == .Unknown {
+		return
+	}
+	slot.held_keys += {key}
+}
+
+@(private)
+slot_key_up :: proc(slot: ^Window_Slot, key: Key) {
+	if slot == nil || key == .Unknown {
+		return
+	}
+	slot.held_keys -= {key}
+}
+
+@(private)
+slot_clear_held_keys :: proc(slot: ^Window_Slot) {
+	if slot == nil {
+		return
+	}
+	slot.held_keys = {}
+}
+
+@(private)
+mods_from_held_keys :: proc(keys: bit_set[Key]) -> Modifiers {
+	m: Modifiers
+	if .Left_Shift in keys || .Right_Shift in keys { m += {.Shift} }
+	if .Left_Ctrl in keys || .Right_Ctrl in keys   { m += {.Ctrl} }
+	if .Left_Alt in keys || .Right_Alt in keys     { m += {.Alt} }
+	if .Left_Super in keys || .Right_Super in keys { m += {.Super} }
+	if .Caps_Lock in keys                          { m += {.Caps_Lock} }
+	return m
+}
+
 // hit_test classifies logical coordinates (x, y) in a window of size width x height.
 // Evaluation order: client_rects (.Normal), then resize edges/corners when resizable
 // and not maximized (.Resize_*), then titlebar (.Draggable), otherwise .Normal.
@@ -770,6 +807,7 @@ open :: proc(desc: Desc = {}) -> (Window, Error) {
 	slot.maximized = .Maximized in d.flags
 	slot.fullscreen = .Fullscreen in d.flags
 	slot.flags = d.flags
+	slot_clear_held_keys(slot)
 	apply_chrome(slot, d.chrome)
 	slot.on_paint = d.on_paint
 	slot.on_paint_data = d.on_paint_data
@@ -796,6 +834,7 @@ close :: proc(w: Window) {
 	}
 	backend_close(slot)
 	slot.active = false
+	slot_clear_held_keys(slot)
 	clear_chrome(slot)
 	slot.on_paint = nil
 	slot.on_paint_data = nil
@@ -1009,6 +1048,28 @@ clipboard_set :: proc(text: string) -> bool {
 
 clipboard_get :: proc(allocator := context.allocator) -> (string, bool) {
 	return backend_clipboard_get(allocator)
+}
+
+// held_keys writes the keys currently held down on w into out and returns the
+// populated slice. It reports held keys without replaying Key_Down events; an app
+// calls it when focus arrives (.Focus with focused == true).
+held_keys :: proc(w: Window, out: []Key) -> []Key {
+	slot := resolve_slot(w)
+	if slot == nil || len(out) == 0 {
+		return nil
+	}
+	n := 0
+	for k in slot.held_keys {
+		if k == .Unknown {
+			continue
+		}
+		if n >= len(out) {
+			break
+		}
+		out[n] = k
+		n += 1
+	}
+	return out[:n]
 }
 
 // shutdown closes all open windows and releases display/OS resources.

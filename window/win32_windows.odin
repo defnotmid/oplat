@@ -274,6 +274,49 @@ win32_scancode_to_key :: proc(sc: u16, extended: bool) -> Key {
 }
 
 @(private)
+win32_vk_to_key :: proc(vk: u32) -> Key {
+	switch vk {
+	case 0x01..=0x06:
+		return .Unknown
+	case win.VK_SHIFT, win.VK_CONTROL, win.VK_MENU:
+		return .Unknown
+	case win.VK_LSHIFT:   return .Left_Shift
+	case win.VK_RSHIFT:   return .Right_Shift
+	case win.VK_LCONTROL: return .Left_Ctrl
+	case win.VK_RCONTROL: return .Right_Ctrl
+	case win.VK_LMENU:    return .Left_Alt
+	case win.VK_RMENU:    return .Right_Alt
+	case win.VK_LWIN:     return .Left_Super
+	case win.VK_RWIN:     return .Right_Super
+	case win.VK_APPS:     return .Menu
+	case win.VK_CAPITAL:  return .Caps_Lock
+	case win.VK_NUMLOCK:  return .Num_Lock
+	case win.VK_PAUSE:    return .Pause
+	case win.VK_SNAPSHOT: return .Print_Screen
+	case win.VK_DIVIDE:   return .Numpad_Divide
+	case win.VK_INSERT:   return .Insert
+	case win.VK_DELETE:   return .Delete
+	case win.VK_HOME:     return .Home
+	case win.VK_END:      return .End
+	case win.VK_PRIOR:    return .Page_Up
+	case win.VK_NEXT:     return .Page_Down
+	case win.VK_LEFT:     return .Left
+	case win.VK_UP:       return .Up
+	case win.VK_RIGHT:    return .Right
+	case win.VK_DOWN:     return .Down
+	case win.VK_RETURN:   return .Enter
+	}
+	// MAPVK_VK_TO_VSC_EX = 4 preserves 0xE0/0xE1 extended scan prefixes.
+	vsc := win.MapVirtualKeyW(win.UINT(vk), 4)
+	if vsc == 0 {
+		return .Unknown
+	}
+	sc := u16(vsc & 0xFF)
+	extended := (vsc & 0xFF00) == 0xE000 || (vsc & 0xFF00) == 0xE100
+	return win32_scancode_to_key(sc, extended)
+}
+
+@(private)
 hit_test_to_win32 :: proc(h: Hit_Test, resizable: bool) -> win.LRESULT {
 	switch h {
 	case .Normal:              return win.HTCLIENT
@@ -661,10 +704,20 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 		}
 
 	case win.WM_SETFOCUS:
-		push_event(Event{kind = .Focus, window = handle, focused = true})
+		slot_clear_held_keys(slot)
+		ks: [256]win.BYTE
+		if win.GetKeyboardState(&ks[0]) {
+			for vk := u32(0); vk < 256; vk += 1 {
+				if (ks[vk] & 0x80) != 0 {
+					slot_key_down(slot, win32_vk_to_key(vk))
+				}
+			}
+		}
+		push_event(Event{kind = .Focus, window = handle, focused = true, mods = query_modifiers()})
 		return 0
 
 	case win.WM_KILLFOCUS:
+		slot_clear_held_keys(slot)
 		b.pending_surrogate = 0
 		if b.mouse_buttons_down != 0 {
 			b.mouse_buttons_down = 0
@@ -773,6 +826,11 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 		extended := (u32(lparam) & (1 << 24)) != 0
 		repeat := is_down && ((u32(lparam) & (1 << 30)) != 0)
 		key := Key.Pause if wparam == win.VK_PAUSE else win32_scancode_to_key(sc_code, extended)
+		if is_down {
+			slot_key_down(slot, key)
+		} else {
+			slot_key_up(slot, key)
+		}
 		push_event(Event{
 			kind   = .Key_Down if is_down else .Key_Up,
 			window = handle,

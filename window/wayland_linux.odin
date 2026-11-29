@@ -767,16 +767,27 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 		slot := slot_for_surface(args[1].o)
 		if slot != nil {
 			g_wl_state.keyboard_win = handle_for_slot(slot)
+			slot_clear_held_keys(slot)
+			if arr := args[2].a; arr != nil && arr.data != nil && arr.size >= size_of(u32) {
+				count := int(arr.size) / size_of(u32)
+				codes := ([^]u32)(arr.data)[:count]
+				for code in codes {
+					slot_key_down(slot, evdev_to_key(code))
+				}
+			}
+			focus_mods := g_wl_state.mods | mods_from_held_keys(slot.held_keys)
 			push_event(Event{
 				kind    = .Focus,
 				window  = g_wl_state.keyboard_win,
 				focused = true,
+				mods    = focus_mods,
 			})
 		}
 	case 2: // leave(serial, surface)
 		g_wl_state.repeat_active = false
 		slot := slot_for_surface(args[1].o)
 		if slot != nil {
+			slot_clear_held_keys(slot)
 			w := handle_for_slot(slot)
 			push_event(Event{
 				kind    = .Focus,
@@ -792,12 +803,14 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 		if g_wl_state.keyboard_win == 0 {
 			return 0
 		}
+		slot := resolve_slot(g_wl_state.keyboard_win)
 		code := args[2].u
 		st := args[3].u
 		key := evdev_to_key(code)
 
 		switch st {
 		case WL_KEYBOARD_KEY_STATE_PRESSED:
+			slot_key_down(slot, key)
 			push_event(Event{
 				kind   = .Key_Down,
 				window = g_wl_state.keyboard_win,
@@ -819,6 +832,7 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 				g_wl_state.repeat_next = time.tick_add(time.tick_now(), time.Duration(delay) * time.Millisecond)
 			}
 		case WL_KEYBOARD_KEY_STATE_REPEATED:
+			slot_key_down(slot, key)
 			// Compositor sent native v10+ repeat; disable client timer for this key.
 			if g_wl_state.repeat_active && g_wl_state.repeat_code == code {
 				g_wl_state.repeat_active = false
@@ -832,6 +846,7 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 			})
 			emit_key_text(g_wl_state.keyboard_win, code)
 		case WL_KEYBOARD_KEY_STATE_RELEASED:
+			slot_key_up(slot, key)
 			if g_wl_state.repeat_active && g_wl_state.repeat_code == code {
 				g_wl_state.repeat_active = false
 			}

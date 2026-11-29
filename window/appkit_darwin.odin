@@ -375,13 +375,31 @@ on_window_backing_or_screen_changed :: proc(notification: ^NS.Notification) {
 }
 
 @(private)
+sync_held_modifier_keys :: proc(slot: ^Window_Slot, flags: AK.EventModifierFlags) {
+	if .Shift in flags    { slot_key_down(slot, .Left_Shift) }
+	if .Control in flags  { slot_key_down(slot, .Left_Ctrl) }
+	if .Option in flags   { slot_key_down(slot, .Left_Alt) }
+	if .Command in flags  { slot_key_down(slot, .Left_Super) }
+	if .CapsLock in flags { slot_key_down(slot, .Caps_Lock) }
+}
+
+@(private)
 on_window_did_become_key :: proc(notification: ^NS.Notification) {
 	if notification == nil {
 		return
 	}
 	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
 	if slot != nil {
-		push_event(Event{kind = .Focus, window = handle_for_slot(slot), focused = true})
+		slot_clear_held_keys(slot)
+		flags := AK.Event.modifierFlagsStatic()
+		slot.backend.mod_mask = flags
+		sync_held_modifier_keys(slot, flags)
+		push_event(Event{
+			kind    = .Focus,
+			window  = handle_for_slot(slot),
+			focused = true,
+			mods    = modifiers_from_ns(flags),
+		})
 	}
 }
 
@@ -392,6 +410,8 @@ on_window_did_resign_key :: proc(notification: ^NS.Notification) {
 	}
 	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
 	if slot != nil {
+		slot_clear_held_keys(slot)
+		slot.backend.mod_mask = {}
 		push_event(Event{kind = .Focus, window = handle_for_slot(slot), focused = false})
 	}
 }
@@ -873,6 +893,7 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 
 	case .KeyDown:
 		key := macos_keycode_to_key(u16(ev->keyCode()))
+		slot_key_down(slot, key)
 		push_event(Event{
 			kind   = .Key_Down,
 			window = handle,
@@ -908,6 +929,7 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 
 	case .KeyUp:
 		key := macos_keycode_to_key(u16(ev->keyCode()))
+		slot_key_up(slot, key)
 		push_event(Event{
 			kind   = .Key_Up,
 			window = handle,
@@ -922,8 +944,16 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 			if is_down != was_down {
 				if is_down {
 					b.mod_mask += {flag}
+					slot_key_down(slot, key)
 				} else {
 					b.mod_mask -= {flag}
+					slot_key_up(slot, key)
+					#partial switch flag {
+					case .Shift:   slot_key_up(slot, .Left_Shift); slot_key_up(slot, .Right_Shift)
+					case .Control: slot_key_up(slot, .Left_Ctrl); slot_key_up(slot, .Right_Ctrl)
+					case .Option:  slot_key_up(slot, .Left_Alt); slot_key_up(slot, .Right_Alt)
+					case .Command: slot_key_up(slot, .Left_Super); slot_key_up(slot, .Right_Super)
+					}
 				}
 				push_event(Event{
 					kind   = .Key_Down if is_down else .Key_Up,
