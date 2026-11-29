@@ -385,7 +385,17 @@ Texture_Row :: struct {
 	// A view's texture (texture_view), which outlives it; 0 for a texture
 	// of its own.
 	view_of:       Texture,
+	surface:       Surface_Image,
 	using backend: Texture_Backend,
+}
+
+// Whether a texture is a surface's image. No copy writes one, and only a
+// headless surface's is copied from: a window's swapchain image is a colour
+// target only (no TRANSFER_DST on Vulkan, framebufferOnly on Metal).
+Surface_Image :: enum u8 {
+	None,
+	Window,
+	Headless,
 }
 
 Slab_Row :: struct {
@@ -810,6 +820,7 @@ copy_buffer_to_texture :: proc(r: ^Recorder, src: Gpu_Ptr, dst: Texture, region 
 	assert(!r.in_pass)
 	d := r.device
 	tex := &d.textures[slots_check(&d.texture_slots, u32(dst))]
+	assert(tex.surface == .None, "a surface's image isn't copied into: a pass draws to it")
 	slab, offset := slab_of(d, src)
 	_copy_buffer_to_texture(r, slab, offset, tex, copy_region(tex, slab, offset, region))
 }
@@ -820,6 +831,7 @@ copy_texture_to_buffer :: proc(r: ^Recorder, src: Texture, dst: Gpu_Ptr, region 
 	assert(!r.in_pass)
 	d := r.device
 	tex := &d.textures[slots_check(&d.texture_slots, u32(src))]
+	assert(tex.surface != .Window, "only a headless surface's image is copied from")
 	slab, offset := slab_of(d, dst)
 	_copy_texture_to_buffer(r, tex, slab, offset, copy_region(tex, slab, offset, region))
 }
@@ -834,6 +846,8 @@ copy_texture_to_texture :: proc(r: ^Recorder, src: Texture, dst: Texture, region
 	from := &d.textures[slots_check(&d.texture_slots, u32(src))]
 	into := &d.textures[slots_check(&d.texture_slots, u32(dst))]
 	assert(from.format == into.format, "a texture copy keeps its format")
+	assert(from.surface != .Window, "only a headless surface's image is copied from")
+	assert(into.surface == .None, "a surface's image isn't copied into: a pass draws to it")
 	whole := texture_region(from, region)
 	at := at
 	at.width, at.height = whole.width, whole.height
@@ -947,6 +961,7 @@ surface_create :: proc(d: ^Device, desc: Surface_Desc) -> (Surface, Error) {
 	}
 	// A colour target, which a multisampled pass can resolve into.
 	d.textures[tslot].format, d.textures[tslot].levels, d.textures[tslot].samples, d.textures[tslot].usage = row.format, 1, 1, {.Color_Target}
+	d.textures[tslot].surface = .Headless if row.headless else .Window
 	return Surface(h), .None
 }
 
