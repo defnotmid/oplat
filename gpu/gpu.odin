@@ -54,6 +54,7 @@ Error :: enum u8 {
 	Bad_Pipeline,
 	Device_Lost,
 	No_Surface, // the handles make no surface this device can present to
+	In_Use, // another Device is alive in this process
 }
 
 Memory_Kind :: enum u8 {
@@ -418,6 +419,7 @@ Compute_Row :: struct {
 
 Device :: struct {
 	mutex:             sync.Mutex, // slot tables and submits
+	live:              bool, // holds the process's one Device
 	allocator:         runtime.Allocator, // device_init's, for what the device makes later
 	timeline:          u64, // the last point submitted
 	missing:           string, // the feature that failed device_init
@@ -471,8 +473,19 @@ Recorder :: struct {
 	using backend: Recorder_Backend,
 }
 
+// One Device per process, which an app's libraries share (ovg and o3d take
+// the host's): vendor:vulkan keeps its procedures in process-wide globals,
+// which device_init loads, so a second Vulkan device, or two inits at once,
+// would overwrite the first's. Metal keeps the same rule, so code runs the
+// same on both. While another Device is alive, device_init fails with
+// .In_Use.
+@(private)
+g_device_live: bool
+
 device_init :: proc(d: ^Device, desc: Device_Desc, allocator := context.allocator) -> Error {
-	d^ = {allocator = allocator}
+	// Claimed before d is touched, so a call on a live Device leaves it be.
+	if _, ok := sync.atomic_compare_exchange_strong(&g_device_live, false, true); !ok do return .In_Use
+	d^ = {allocator = allocator, live = true}
 	n := desc.max_textures if desc.max_textures > 0 else 4096
 	assert(n <= 65535)
 	slots_init(&d.texture_slots, n, allocator)
@@ -486,7 +499,12 @@ device_init :: proc(d: ^Device, desc: Device_Desc, allocator := context.allocato
 	slots_init(&d.surface_slots, MAX_SURFACES, allocator)
 	d.surfaces = make([]Surface_Row, MAX_SURFACES, allocator)
 	err := _device_init(d, desc)
-	if err != .None do device_destroy(d)
+	if err != .None {
+		// device_destroy clears d; the feature that failed outlives it.
+		missing := d.missing
+		device_destroy(d)
+		d.missing = missing
+	}
 	return err
 }
 
@@ -516,6 +534,7 @@ device_destroy :: proc(d: ^Device) {
 	delete(d.slabs, allocator)
 	delete(d.pipelines, allocator)
 	delete(d.computes, allocator)
+	if d.live do sync.atomic_store(&g_device_live, false)
 	d^ = {}
 }
 

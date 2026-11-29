@@ -5,9 +5,10 @@ import "core:math"
 import "core:os"
 import "core:testing"
 
-// vendor:vulkan's procedures are globals, so these tests run one at a time:
-// make test passes -define:ODIN_TEST_THREADS=1. A lock taking turns would
-// hang every later test once one fails an assertion holding it.
+// A process has one Device (device_init), so these tests run one at a time:
+// make test passes -define:ODIN_TEST_THREADS=1. A test that fails an
+// assertion while its Device is alive leaves every later test failing with
+// .In_Use: read the first failure.
 
 // A wait that fails a test instead of hanging it.
 WAIT_NS :: 10_000_000_000
@@ -279,6 +280,24 @@ open :: proc(t: ^testing.T, d: ^Device) -> bool {
 	}
 	fmt.printfln("gpu tests on %s%s", d.name, " (software)" if d.software else "")
 	return true
+}
+
+// One Device per process: a second device_init fails with .In_Use while the
+// first is alive, and succeeds once it is destroyed; called again on the
+// live Device itself, it fails and leaves that Device as it was.
+@(test)
+test_one_device :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	second: Device
+	library := os.get_env("OPLAT_VULKAN_LIBRARY", context.temp_allocator)
+	testing.expect_value(t, device_init(&second, {vulkan_library = library}), Error.In_Use)
+	name := d.name
+	testing.expect_value(t, device_init(&d, {vulkan_library = library}), Error.In_Use)
+	testing.expect(t, d.live && d.name == name, "device_init on a live Device changed it")
+	device_destroy(&d)
+	if !testing.expect_value(t, device_init(&second, {vulkan_library = library}), Error.None) do return
+	device_destroy(&second)
 }
 
 // Draws (optionally) over a clear, copies the target to a CPU-read slab and
