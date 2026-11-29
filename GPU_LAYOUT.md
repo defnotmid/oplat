@@ -172,11 +172,14 @@ caller's build.
 
 Only through 64-bit GPU pointers in the push block: buffer device address on
 Vulkan, `gpuAddress` on Metal. A pointer is aligned to its pointee's
-`align_of`, at least 4: oksl reads through it in 32-bit words, as it reads
-any buffer. A pointee takes what oksl's buffers take: 32-bit scalars, their
-vectors, and structs and fixed arrays of those, and matrices in the layout
-below (oksl's rung for o3d, whose draw, instance and joint matrices sit
-behind pointers). No bools.
+`align_of`, at least 4, and a shader assumes no more. In SPIR-V, oksl makes
+each pointee type a block of its Odin layout, `struct { T w[]; }` with an
+ArrayStride of `size_of(T)`, NonWritable behind `readonly T*` and NonReadable
+behind `writeonly T*`, and loads and stores each scalar, vector or matrix
+column with `Aligned 4`. A pointee takes what oksl's buffers take: 32-bit
+scalars, their vectors, and structs and fixed arrays of those, and matrices
+in the layout below (oksl's rung for o3d, whose draw, instance and joint
+matrices sit behind pointers). No bools.
 Pointers stored in memory (behind another pointer, or per instance) aren't
 part of the layout yet. In oksl's CPU VM and JITs they would be per-lane
 64-bit values, the one large cost; they wait until a sibling needs them and

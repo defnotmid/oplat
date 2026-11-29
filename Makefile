@@ -8,7 +8,7 @@ ALLOWED := '"(core:|base:|vendor:darwin/|vendor:directx/|vendor:vulkan)'
 # gpu's test shaders, compiled from gpu/testdata/*.vert, *.frag and *.comp by
 # okslc at a pinned oksl tag; the outputs are committed, so check and test
 # need no oksl.
-OKSL_TAG := v0.1.10
+OKSL_TAG := v0.1.13
 OKSL_REPO ?= ../oksl
 OKSL_OUT := out/oksl-$(OKSL_TAG)
 SHADERS = $(wildcard gpu/testdata/*.vert gpu/testdata/*.frag gpu/testdata/*.comp)
