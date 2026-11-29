@@ -147,6 +147,7 @@ test_chrome_eval_hit_test :: proc(t: ^testing.T) {
 	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 10), Hit_Test.Draggable)
 
 	// With titlebar_height, resize_border, and client_rects configured.
+	// Cutout wins over the top-right resize corner it overlaps.
 	cutouts := [1]Rect{{x = 720, y = 0, w = 80, h = 32}}
 	set_chrome(h, {
 		titlebar_height = 32,
@@ -154,7 +155,7 @@ test_chrome_eval_hit_test :: proc(t: ^testing.T) {
 		client_rects    = cutouts[:],
 	})
 	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 2), Hit_Test.Resize_Top_Left)
-	testing.expect_value(t, eval_hit_test(&g_windows[1], 798, 2), Hit_Test.Resize_Top_Right)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 798, 2), Hit_Test.Normal)
 	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 598), Hit_Test.Resize_Bottom_Left)
 	testing.expect_value(t, eval_hit_test(&g_windows[1], 798, 598), Hit_Test.Resize_Bottom_Right)
 	testing.expect_value(t, eval_hit_test(&g_windows[1], 400, 2), Hit_Test.Resize_Top)
@@ -164,6 +165,15 @@ test_chrome_eval_hit_test :: proc(t: ^testing.T) {
 	testing.expect_value(t, eval_hit_test(&g_windows[1], 100, 16), Hit_Test.Draggable)
 	testing.expect_value(t, eval_hit_test(&g_windows[1], 750, 16), Hit_Test.Normal)
 	testing.expect_value(t, eval_hit_test(&g_windows[1], 100, 100), Hit_Test.Normal)
+
+	// Without a cutout covering the top-right corner, it reports Resize_Top_Right.
+	set_chrome(h, {titlebar_height = 32, resize_border = 6})
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 798, 2), Hit_Test.Resize_Top_Right)
+	set_chrome(h, {
+		titlebar_height = 32,
+		resize_border   = 6,
+		client_rects    = cutouts[:],
+	})
 
 	// Maximized suppresses resize edges while keeping titlebar drag and cutouts.
 	g_windows[1].maximized = true
@@ -179,6 +189,53 @@ test_chrome_eval_hit_test :: proc(t: ^testing.T) {
 
 	// Zero handle set_chrome is a safe no-op.
 	set_chrome(0, {titlebar_height = 24})
+}
+
+@(test)
+test_hit_test_pure :: proc(t: ^testing.T) {
+	cutouts := [2]Rect{
+		{x = 720, y = 0, w = 80, h = 32},   // overlaps top-right corner and titlebar
+		{x = 100, y = 590, w = 60, h = 10}, // overlaps bottom resize edge
+	}
+	chrome := Chrome{
+		titlebar_height = 32,
+		resize_border   = 6,
+		client_rects    = cutouts[:],
+	}
+
+	// All 10 Hit_Test values in order.
+	testing.expect_value(t, hit_test(chrome, 800, 600, 400, 300), Hit_Test.Normal)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 400, 16), Hit_Test.Draggable)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 2), Hit_Test.Resize_Top_Left)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 400, 2), Hit_Test.Resize_Top)
+	testing.expect_value(t, hit_test(Chrome{titlebar_height = 32, resize_border = 6}, 800, 600, 798, 2), Hit_Test.Resize_Top_Right)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 798, 300), Hit_Test.Resize_Right)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 798, 598), Hit_Test.Resize_Bottom_Right)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 400, 598), Hit_Test.Resize_Bottom)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 598), Hit_Test.Resize_Bottom_Left)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 300), Hit_Test.Resize_Left)
+
+	// client_rects beats resize edges, corners, and titlebar.
+	testing.expect_value(t, hit_test(chrome, 800, 600, 798, 2), Hit_Test.Normal)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 740, 16), Hit_Test.Normal)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 120, 598), Hit_Test.Normal)
+
+	// Resize edges beat titlebar when not covered by client_rects.
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 20), Hit_Test.Resize_Left)
+
+	// resizable = false disables resize edges while keeping titlebar.
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 2, resizable = false), Hit_Test.Draggable)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 300, resizable = false), Hit_Test.Normal)
+
+	// maximized = true disables resize edges while keeping titlebar and client_rects.
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 2, resizable = true, maximized = true), Hit_Test.Draggable)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 798, 2, resizable = true, maximized = true), Hit_Test.Normal)
+
+	// Zero resize_border, zero titlebar_height, empty chrome, and invalid dimensions.
+	testing.expect_value(t, hit_test({titlebar_height = 32, resize_border = 0}, 800, 600, 2, 300), Hit_Test.Normal)
+	testing.expect_value(t, hit_test({titlebar_height = 0, resize_border = 6}, 800, 600, 400, 16), Hit_Test.Normal)
+	testing.expect_value(t, hit_test({}, 800, 600, 400, 16), Hit_Test.Normal)
+	testing.expect_value(t, hit_test(chrome, 0, 600, 2, 2), Hit_Test.Normal)
 }
 
 @(test)

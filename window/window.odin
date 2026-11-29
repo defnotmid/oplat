@@ -36,7 +36,7 @@ Flag :: enum u8 {
 
 Flags :: bit_set[Flag; u32]
 
-@(private)
+// Hit_Test classifies a pointer position in logical pixels for borderless chrome.
 Hit_Test :: enum u8 {
 	Normal,
 	Draggable,
@@ -407,17 +407,24 @@ clear_chrome :: proc(slot: ^Window_Slot) {
 	slot.chrome_client_rect_count = 0
 }
 
-@(private)
-eval_hit_test :: proc(slot: ^Window_Slot, x, y: f32) -> Hit_Test {
-	if !(.Borderless in slot.flags) || slot.fullscreen {
+// hit_test classifies logical coordinates (x, y) in a window of size width x height.
+// Evaluation order: client_rects (.Normal), then resize edges/corners when resizable
+// and not maximized (.Resize_*), then titlebar (.Draggable), otherwise .Normal.
+hit_test :: proc(chrome: Chrome, width, height: f32, x, y: f32, resizable := true, maximized := false) -> Hit_Test {
+	if width <= 0 || height <= 0 {
 		return .Normal
 	}
-	if (.Resizable in slot.flags) && !slot.maximized && slot.chrome_resize_border > 0 {
-		b := slot.chrome_resize_border
+	for r in chrome.client_rects {
+		if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+			return .Normal
+		}
+	}
+	if resizable && !maximized && chrome.resize_border > 0 {
+		b := chrome.resize_border
 		left := x < b
-		right := x >= f32(slot.width) - b
+		right := x >= width - b
 		top := y < b
-		bottom := y >= f32(slot.height) - b
+		bottom := y >= height - b
 		if top && left     { return .Resize_Top_Left }
 		if top && right    { return .Resize_Top_Right }
 		if bottom && left  { return .Resize_Bottom_Left }
@@ -427,15 +434,23 @@ eval_hit_test :: proc(slot: ^Window_Slot, x, y: f32) -> Hit_Test {
 		if left            { return .Resize_Left }
 		if right           { return .Resize_Right }
 	}
-	if slot.chrome_titlebar_height > 0 && y >= 0 && y < slot.chrome_titlebar_height {
-		for r in slot.chrome_client_rects[:slot.chrome_client_rect_count] {
-			if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
-				return .Normal
-			}
-		}
+	if chrome.titlebar_height > 0 && x >= 0 && x < width && y >= 0 && y < chrome.titlebar_height {
 		return .Draggable
 	}
 	return .Normal
+}
+
+@(private)
+eval_hit_test :: proc(slot: ^Window_Slot, x, y: f32) -> Hit_Test {
+	if !(.Borderless in slot.flags) || slot.fullscreen {
+		return .Normal
+	}
+	chrome := Chrome{
+		titlebar_height = slot.chrome_titlebar_height,
+		resize_border   = slot.chrome_resize_border,
+		client_rects    = slot.chrome_client_rects[:slot.chrome_client_rect_count],
+	}
+	return hit_test(chrome, f32(slot.width), f32(slot.height), x, y, .Resizable in slot.flags, slot.maximized)
 }
 
 @(private)
