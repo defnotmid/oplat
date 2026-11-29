@@ -299,10 +299,12 @@ handle_for_slot :: proc(slot: ^Window_Slot) -> Window {
 	return pack_handle(u16(idx), slot.gen)
 }
 
+// Only coalescable or regenerable events may be dropped/evicted on ring overflow;
+// text input (.Text) must survive like .Key_Down and .Key_Up.
 @(private)
 is_droppable_event :: proc(kind: Event_Kind) -> bool {
 	#partial switch kind {
-	case .Mouse_Move, .Scroll, .Frame, .Text:
+	case .Mouse_Move, .Scroll, .Frame:
 		return true
 	}
 	return false

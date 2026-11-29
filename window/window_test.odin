@@ -67,23 +67,26 @@ test_event_ring_coalesce_and_priority :: proc(t: ^testing.T) {
 	testing.expect_value(t, got[1].dy, f32(-3))
 	testing.expect_value(t, got[2].kind, Event_Kind.Frame)
 
-	// Critical events (Key_Down/Key_Up/Close) must not be evicted by droppable floods.
+	// Critical events (Key_Down/Text/Key_Up/Close) must not be evicted by droppable floods.
 	ring = {}
 	ring_push(&ring, Event{kind = .Key_Down, window = 1, key = .A})
+	ring_push(&ring, Event{kind = .Text, window = 1, text_len = 1})
 	for i := 0; i < EVENT_RING_CAP + 20; i += 1 {
 		ring_push(&ring, Event{kind = .Mouse_Move, window = 1, x = f32(i)})
-		ring_push(&ring, Event{kind = .Text, window = 1, text_len = 1})
+		ring_push(&ring, Event{kind = .Frame, window = 1})
 	}
 	ring_push(&ring, Event{kind = .Key_Up, window = 1, key = .A})
 
 	all: [EVENT_RING_CAP]Event
 	drained := ring_drain(&ring, all[:])
-	has_down, has_up := false, false
+	has_down, has_text, has_up := false, false, false
 	for ev in drained {
 		if ev.kind == .Key_Down && ev.key == .A do has_down = true
+		if ev.kind == .Text && ev.text_len == 1 do has_text = true
 		if ev.kind == .Key_Up && ev.key == .A do has_up = true
 	}
-	testing.expect(t, has_down, "Key_Down must survive Mouse_Move/Text flood")
+	testing.expect(t, has_down, "Key_Down must survive droppable flood")
+	testing.expect(t, has_text, "Text must survive droppable flood and never drop on overflow")
 	testing.expect(t, has_up, "Key_Up must evict a droppable event instead of being dropped")
 }
 
