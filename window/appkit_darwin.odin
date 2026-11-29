@@ -71,6 +71,12 @@ Backend_Window :: struct {
 	in_key_down:               bool,
 	text_inserted_in_key_down: bool,
 	current_key_mods:          Modifiers,
+	chrome_mouse_down:         bool,
+	tl_laid_out:               bool,
+	tl_titlebar_height:        f32,
+	tl_width:                  i32,
+	tl_height:                 i32,
+	tl_fullscreen:             bool,
 }
 
 @(private)
@@ -422,6 +428,7 @@ on_window_did_resign_key :: proc(notification: ^NS.Notification) {
 	if slot != nil {
 		slot_clear_held_keys(slot)
 		slot.backend.mod_mask = {}
+		slot.backend.chrome_mouse_down = false
 		slot.backend.has_marked_text = false
 		slot.backend.marked_len = 0
 		slot.backend.marked_utf16_len = 0
@@ -437,6 +444,7 @@ on_window_did_enter_fullscreen :: proc(notification: ^NS.Notification) {
 	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
 	if slot != nil {
 		slot.fullscreen = true
+		slot.backend.tl_laid_out = false
 	}
 }
 
@@ -448,7 +456,7 @@ on_window_did_exit_fullscreen :: proc(notification: ^NS.Notification) {
 	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
 	if slot != nil {
 		slot.fullscreen = false
-		layout_traffic_lights(slot)
+		layout_traffic_lights(slot, true)
 	}
 }
 
@@ -993,11 +1001,21 @@ modifier_key_from_code :: proc(code: u16) -> (Key, AK.EventModifierFlag, bool) {
 }
 
 @(private)
-layout_traffic_lights :: proc(slot: ^Window_Slot) {
-	ns_win := slot.backend.ns_window
+layout_traffic_lights :: proc(slot: ^Window_Slot, force := false) {
+	b := &slot.backend
+	ns_win := b.ns_window
 	if ns_win == nil || !(.Borderless in slot.flags) || slot.fullscreen {
 		return
 	}
+	if !force &&
+		b.tl_laid_out &&
+		b.tl_titlebar_height == slot.chrome_titlebar_height &&
+		b.tl_width == slot.width &&
+		b.tl_height == slot.height &&
+		b.tl_fullscreen == slot.fullscreen {
+		return
+	}
+
 	ns_win->setTitlebarAppearsTransparent(true)
 	ns_win->setTitleVisibility(.Hidden)
 
@@ -1007,6 +1025,12 @@ layout_traffic_lights :: proc(slot: ^Window_Slot) {
 			btn->setHidden(false)
 		}
 	}
+
+	b.tl_laid_out = true
+	b.tl_titlebar_height = slot.chrome_titlebar_height
+	b.tl_width = slot.width
+	b.tl_height = slot.height
+	b.tl_fullscreen = slot.fullscreen
 
 	if slot.chrome_titlebar_height <= 0 {
 		return
@@ -1147,11 +1171,9 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 	case .LeftMouseDown, .RightMouseDown, .OtherMouseDown:
 		lx, ly := event_view_coords(slot, ev)
 		if ev_type == .LeftMouseDown {
-			if event_hits_traffic_lights(slot, ev) {
-				g_ak.app->sendEvent(ev)
-				return
-			}
-			if !(.Borderless in slot.flags) && ly < 0 {
+			outside_view := lx < 0 || ly < 0 || lx >= f32(slot.width) || ly >= f32(slot.height)
+			if event_hits_traffic_lights(slot, ev) || outside_view {
+				b.chrome_mouse_down = true
 				g_ak.app->sendEvent(ev)
 				return
 			}
@@ -1164,6 +1186,10 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 					}
 					return
 				}
+			}
+			b.chrome_mouse_down = false
+			if !b.ns_window->isKeyWindow() {
+				b.ns_window->makeKeyAndOrderFront(nil)
 			}
 		}
 		btn: Mouse_Button = .Left
@@ -1183,6 +1209,11 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 		push_event(Event{kind = .Mouse_Down, window = handle, x = lx, y = ly, button = btn, mods = mods})
 
 	case .LeftMouseUp, .RightMouseUp, .OtherMouseUp:
+		if ev_type == .LeftMouseUp && b.chrome_mouse_down {
+			b.chrome_mouse_down = false
+			g_ak.app->sendEvent(ev)
+			return
+		}
 		lx, ly := event_view_coords(slot, ev)
 		btn: Mouse_Button = .Left
 		#partial switch ev_type {
@@ -1201,16 +1232,26 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 		push_event(Event{kind = .Mouse_Up, window = handle, x = lx, y = ly, button = btn, mods = mods})
 
 	case .MouseMoved, .LeftMouseDragged, .RightMouseDragged, .OtherMouseDragged:
+		if ev_type == .LeftMouseDragged && b.chrome_mouse_down {
+			g_ak.app->sendEvent(ev)
+			return
+		}
 		lx, ly := event_view_coords(slot, ev)
 		push_event(Event{kind = .Mouse_Move, window = handle, x = lx, y = ly, mods = mods})
 		g_ak.app->sendEvent(ev)
 
 	case .MouseEntered:
-		lx, ly := event_view_coords(slot, ev)
-		push_event(Event{kind = .Mouse_Enter, window = handle, x = lx, y = ly, mods = mods})
+		g_ak.app->sendEvent(ev)
+		if b.tracking_area == nil || ev->trackingArea() == b.tracking_area {
+			lx, ly := event_view_coords(slot, ev)
+			push_event(Event{kind = .Mouse_Enter, window = handle, x = lx, y = ly, mods = mods})
+		}
 
 	case .MouseExited:
-		push_event(Event{kind = .Mouse_Leave, window = handle, mods = mods})
+		g_ak.app->sendEvent(ev)
+		if b.tracking_area == nil || ev->trackingArea() == b.tracking_area {
+			push_event(Event{kind = .Mouse_Leave, window = handle, mods = mods})
+		}
 
 	case .ScrollWheel:
 		lx, ly := event_view_coords(slot, ev)
@@ -1439,7 +1480,7 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 	slot.backend.display_link = dl
 	slot.backend.locked_slot = -1
 	sync_slot_size(slot)
-	layout_traffic_lights(slot)
+	layout_traffic_lights(slot, true)
 
 	if .Maximized in desc.flags {
 		ns_win->zoom(nil)
