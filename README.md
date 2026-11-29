@@ -51,6 +51,8 @@ several libraries share, such as table slots.
   caller declares between stages. A pass has several colour targets, each
   with its own blend, an optional depth target, load, clear and store per
   target, optional 4x MSAA with a resolve, and the mip level it draws into.
+  A pass can be timed: `pass_ticks` reads the GPU clock at its start and end
+  once the submit is done.
 - A submit returns a point on one timeline. The CPU waits on it, or another
   submit waits for it on the GPU; freeing memory, fences and ordering work
   across threads all use it. Any thread can record, and submit takes a lock.
@@ -75,6 +77,14 @@ or on the command buffer, as does `useResource`, including a texture added
 while an earlier command buffer is in flight. Without any residency the same
 work still passes, and only Metal's shader validation turns it into zeros, so
 the tests run under `MTL_SHADER_VALIDATION=1`.
+
+Timestamps on the M4 (2026-11-29) come only at stage boundaries, not at
+draws, blits or dispatches, so a pass is what gets timed. The GPU's clock is
+the CPU's, in nanoseconds. A pass's fragment-stage samples can land after
+its command buffer's later commands: a blit resolving them read the previous
+submit's in 35 of 300 rounds, even from a second command buffer waiting on
+the first, and the CPU reading them once the submit's point was done never
+did. A pass with no draws samples no fragment stage.
 
 ## Order
 

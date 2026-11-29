@@ -371,6 +371,71 @@ test_timeline :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
+// Timed passes' ticks: the GPU's clock at each one's start and end, read
+// once the submit is done. A pass drawing a large triangle a hundred times
+// over takes longer than one only clearing, an untimed pass between them
+// takes no ticks, and each round's ticks come after the last round's (on
+// Metal a resolve on the GPU read stale fragment samples). Beginning again
+// drops them. A device with no timestamps keeps none.
+@(test)
+test_pass_ticks :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	if d.tick_ns == 0 {
+		fmt.printfln("no timestamps on %s: skipped", d.name)
+		return
+	}
+	SIZE :: 512
+	target, terr := texture_create(&d, {width = SIZE, height = SIZE, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, target)
+	pipeline, perr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, perr, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	tri := Tri{color = {1, 0.5, 0.25, 1}, offset = {-1, -1}, size = 2}
+	last: u64
+	for round in 0 ..< 20 {
+		begin(&r)
+		pass := Pass{timed = true}
+		pass.colors[0] = {texture = target, load = .Clear, clear = {0, 0, 0, 1}}
+		pass_begin(&r, pass)
+		pass_end(&r)
+		barrier(&r, {.Color_Output}, {.Color_Output})
+		pass.timed = false
+		pass_begin(&r, pass)
+		draw(&r, pipeline, &tri, 3)
+		pass_end(&r)
+		barrier(&r, {.Color_Output}, {.Color_Output})
+		pass.timed = true
+		pass.colors[0].load = .Load
+		pass_begin(&r, pass)
+		draw(&r, pipeline, &tri, 3, 100)
+		pass_end(&r)
+		if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+		ticks: [3][2]u64
+		if !testing.expect_value(t, pass_ticks(&r, ticks[:]), 2) do return
+		clear_ns := f64(ticks[0][1] - ticks[0][0]) * d.tick_ns
+		draw_ns := f64(ticks[1][1] - ticks[1][0]) * d.tick_ns
+		if round < 3 do fmt.printfln("%s round %d: clear pass %.1f µs, 100 triangles %.1f µs (%.3f ns a tick)", d.name, round, clear_ns / 1000, draw_ns / 1000, d.tick_ns)
+		for p in ticks[:2] {
+			testing.expectf(t, p[0] > last && p[1] >= p[0], "round %d: ticks %v, after %d", round, p, last)
+			testing.expectf(t, f64(p[1] - p[0]) * d.tick_ns < 1e9, "round %d: a pass of %v ticks", round, p[1] - p[0])
+		}
+		testing.expectf(t, draw_ns > clear_ns, "round %d: 100 triangles in %.1f µs, a clear in %.1f µs", round, draw_ns / 1000, clear_ns / 1000)
+		last = ticks[1][1]
+	}
+	begin(&r)
+	ticks: [2][2]u64
+	testing.expect_value(t, pass_ticks(&r, ticks[:]), 0)
+	testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out")
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
 // Two triangles from one pipeline, each placed and coloured by its own push
 // block: the vertex stage reads offset and size, the fragment stage color.
 @(test)

@@ -40,6 +40,8 @@ Device_Backend :: struct {
 	tables:       ^MTL.Buffer, // the Tables header: ten pointers to ids
 	sampler_ids:  ^MTL.Buffer,
 	samplers:     [MAX_SAMPLERS]^MTL.SamplerState,
+	// The timestamp counters, where passes can sample them; nil: none.
+	timestamps:   ^MTL.CounterSet,
 	name_storage: [256]u8,
 }
 
@@ -82,6 +84,9 @@ Recorder_Backend :: struct {
 	wait_from: int,
 	wait_to:   int,
 	waited:    u64, // the timeline point this command buffer already waits for
+	// Three timestamps per timed pass, made with the first one: its vertex
+	// stage's start and end, and its fragment stage's end.
+	counters:  ^MTL.CounterSampleBuffer,
 }
 
 MTL_FORMAT := [Format]MTL.PixelFormat {
@@ -191,7 +196,34 @@ _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
 	d.queue->addResidencySet(d.residency)
 	d.event = d.mtl->newSharedEvent()
 	d.present_wait = true
-	return tables_init(d)
+	// Timestamps at a pass's stage boundaries, after Apple's "Converting GPU
+	// timestamps into CPU time": the CPU's clock counts nanoseconds, and
+	// both clocks sampled twice, here and after the tables, give the GPU's
+	// tick. Apple GPUs keep the CPU's clock (1 ns); others vary theirs, so
+	// there it is the tick at the start.
+	cpu, gpu: [2]MTL.Timestamp
+	if d.mtl->supportsCounterSampling(.AtStageBoundary) {
+		sets := d.mtl->counterSets()
+		for i in 0 ..< sets->count() {
+			counters := (^MTL.CounterSet)(sets->objectAtIndex(i))
+			if counters->name()->isEqualToString(MTL.CommonCounterSetTimestamp) {
+				d.timestamps = counters
+				counters->retain()
+			}
+		}
+	}
+	if d.timestamps != nil do d.mtl->sampleTimestamps(&cpu[0], &gpu[0])
+	terr := tables_init(d)
+	if d.timestamps != nil {
+		d.mtl->sampleTimestamps(&cpu[1], &gpu[1])
+		// A millisecond apart at least.
+		if cpu[1] - cpu[0] < 1_000_000 {
+			time.sleep(time.Duration(1_000_000 - (cpu[1] - cpu[0])))
+			d.mtl->sampleTimestamps(&cpu[1], &gpu[1])
+		}
+		if gpu[1] > gpu[0] do d.tick_ns = f64(cpu[1] - cpu[0]) / f64(gpu[1] - gpu[0])
+	}
+	return terr
 }
 
 // Slot 0's texture of zeros in every texture entry, the Tables header, and
@@ -264,6 +296,7 @@ _device_wait_idle :: proc(d: ^Device) {
 _device_destroy :: proc(d: ^Device) {
 	for smp in d.samplers do if smp != nil do smp->release()
 	for b in ([3]^MTL.Buffer{d.ids, d.tables, d.sampler_ids}) do if b != nil do b->release()
+	if d.timestamps != nil do d.timestamps->release()
 	if d.event != nil do d.event->release()
 	if d.queue != nil do d.queue->release()
 	if d.residency != nil do d.residency->release()
@@ -457,6 +490,7 @@ _recorder_destroy :: proc(r: ^Recorder) {
 	drop(r)
 	for f in r.fences do f->release()
 	delete(r.fences)
+	if r.counters != nil do r.counters->release()
 }
 
 // Drops a command buffer begun and never submitted, ending its open
@@ -577,6 +611,28 @@ _pass_begin :: proc(r: ^Recorder, pass: Pass) {
 		a->setLoadAction(MTL_LOAD[pass.depth.load])
 		a->setStoreAction(.Store if pass.depth.store == .Store else .DontCare)
 		a->setClearDepth(f64(pass.depth.clear))
+	}
+	if r.pass_timed {
+		if r.counters == nil {
+			csd := MTL.CounterSampleBufferDescriptor.alloc()->init()
+			defer csd->release()
+			csd->setCounterSet(d.timestamps)
+			csd->setSampleCount(3 * MAX_TIMED_PASSES)
+			// Resolved by the CPU once the GPU is done, as Apple's "Sampling GPU
+			// data into counter sample buffers" does: a pass's fragment-stage
+			// samples can land after its command buffer's later commands (on
+			// the M4 a blit resolving them read the last submit's in 35 of 300
+			// rounds, even from a second command buffer waiting on the first).
+			csd->setStorageMode(.Shared)
+			err: ^NS.Error
+			r.counters, err = d.mtl->newCounterSampleBufferWithDescriptor(csd)
+			assert(r.counters != nil, "newCounterSampleBufferWithDescriptor failed")
+		}
+		a := rpd->sampleBufferAttachments()->object(0)
+		a->setSampleBuffer(r.counters)
+		a->setStartOfVertexSampleIndex(NS.UInteger(3 * r.timed_n))
+		a->setEndOfVertexSampleIndex(NS.UInteger(3 * r.timed_n + 1))
+		a->setEndOfFragmentSampleIndex(NS.UInteger(3 * r.timed_n + 2))
 	}
 	r.render = r.cmd->renderCommandEncoderWithDescriptor(rpd)
 	r.render->retain()
@@ -708,6 +764,21 @@ _submit :: proc(r: ^Recorder, point: u64) {
 		(^NS.Object)(row.drawable)->release()
 		row.drawable = nil
 		d.textures[slots_check(&d.texture_slots, u32(row.texture))].texture = nil
+	}
+}
+
+// Each timed pass's start and end: its fragment stage's end, or its vertex
+// stage's where no fragment stage ran (a pass with no draws), whose sample
+// is then 0, Metal's error value, or one left from an earlier submit.
+_pass_ticks :: proc(r: ^Recorder, out: [][2]u64) {
+	pool := NS.scoped_autoreleasepool()
+	_ = pool
+	data := r.counters->resolveCounterRange(NS._NSRange{location = 0, length = NS.UInteger(3 * len(out))})
+	assert(data != nil && int(data->length()) >= 3 * len(out) * size_of(u64), "resolveCounterRange failed")
+	samples := ([^]u64)(data->bytes())[:3 * len(out)]
+	for &o, i in out {
+		start, vertex_end, fragment_end := samples[3 * i], samples[3 * i + 1], samples[3 * i + 2]
+		o = {start, fragment_end if fragment_end >= start && fragment_end != max(u64) else vertex_end}
 	}
 }
 

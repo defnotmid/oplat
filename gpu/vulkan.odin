@@ -94,8 +94,10 @@ Compute_Backend :: struct {
 }
 
 Recorder_Backend :: struct {
-	pool: vk.CommandPool,
-	cmd:  vk.CommandBuffer,
+	pool:    vk.CommandPool,
+	cmd:     vk.CommandBuffer,
+	// Two timestamps per timed pass, made with the first one.
+	queries: vk.QueryPool,
 }
 
 // Each is a mandatory sampled, filtered, colour-attachment and blended
@@ -343,7 +345,7 @@ pick_device :: proc(d: ^Device) -> Error {
 			missing = m
 			continue
 		}
-		if _, ok := queue_family(p); !ok do continue
+		if _, _, ok := queue_family(p); !ok do continue
 		rank: int
 		#partial switch props.deviceType {
 		case .DISCRETE_GPU:
@@ -360,7 +362,8 @@ pick_device :: proc(d: ^Device) -> Error {
 		return .Missing_Feature if missing != "" else .No_Device
 	}
 	d.physical = physicals[best]
-	d.family, _ = queue_family(d.physical)
+	family: vk.QueueFamilyProperties
+	d.family, family, _ = queue_family(d.physical)
 	props: vk.PhysicalDeviceProperties
 	vk.GetPhysicalDeviceProperties(d.physical, &props)
 	copy(d.name_storage[:], props.deviceName[:])
@@ -368,19 +371,21 @@ pick_device :: proc(d: ^Device) -> Error {
 	d.software = props.deviceType == .CPU
 	d.max_group = props.limits.maxComputeWorkGroupSize
 	d.max_group_invocations = props.limits.maxComputeWorkGroupInvocations
+	// Timestamps where the queue keeps them.
+	if family.timestampValidBits > 0 do d.tick_ns = f64(props.limits.timestampPeriod)
 	vk.GetPhysicalDeviceMemoryProperties(d.physical, &d.memory)
 	return .None
 }
 
 @(private = "file")
-queue_family :: proc(p: vk.PhysicalDevice) -> (u32, bool) {
+queue_family :: proc(p: vk.PhysicalDevice) -> (u32, vk.QueueFamilyProperties, bool) {
 	n: u32
 	vk.GetPhysicalDeviceQueueFamilyProperties(p, &n, nil)
 	families := make([]vk.QueueFamilyProperties, n, context.temp_allocator)
 	vk.GetPhysicalDeviceQueueFamilyProperties(p, &n, raw_data(families))
 	want := vk.QueueFlags{.GRAPHICS, .COMPUTE}
-	for f, i in families do if want <= f.queueFlags do return u32(i), true
-	return 0, false
+	for f, i in families do if want <= f.queueFlags do return u32(i), f, true
+	return 0, {}, false
 }
 
 _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
@@ -1097,6 +1102,7 @@ _recorder_init :: proc(r: ^Recorder) -> Error {
 }
 
 _recorder_destroy :: proc(r: ^Recorder) {
+	if r.queries != 0 do vk.DestroyQueryPool(r.device.vk_device, r.queries, nil)
 	if r.pool != 0 do vk.DestroyCommandPool(r.device.vk_device, r.pool, nil)
 }
 
@@ -1154,6 +1160,20 @@ _pass_begin :: proc(r: ^Recorder, pass: Pass) {
 		}
 		ri.pDepthAttachment = &depth
 	}
+	if r.pass_timed {
+		if r.queries == 0 {
+			qci := vk.QueryPoolCreateInfo {
+				sType      = .QUERY_POOL_CREATE_INFO,
+				queryType  = .TIMESTAMP,
+				queryCount = 2 * MAX_TIMED_PASSES,
+			}
+			err := check(vk.CreateQueryPool(d.vk_device, &qci, nil, &r.queries))
+			assert(err == .None, "vkCreateQueryPool failed")
+		}
+		// Reset once per recording, before its first timed pass.
+		if r.timed_n == 0 do vk.CmdResetQueryPool(r.cmd, r.queries, 0, 2 * MAX_TIMED_PASSES)
+		vk.CmdWriteTimestamp2(r.cmd, {.TOP_OF_PIPE}, r.queries, u32(2 * r.timed_n))
+	}
 	vk.CmdBeginRendering(r.cmd, &ri)
 	_viewport(r, {0, 0, i32(w), i32(h)})
 	scissor := vk.Rect2D {
@@ -1164,6 +1184,8 @@ _pass_begin :: proc(r: ^Recorder, pass: Pass) {
 
 _pass_end :: proc(r: ^Recorder) {
 	vk.CmdEndRendering(r.cmd)
+	// Written once everything before it is done.
+	if r.pass_timed do vk.CmdWriteTimestamp2(r.cmd, {.BOTTOM_OF_PIPE}, r.queries, u32(2 * r.timed_n + 1))
 }
 
 // +Y up: the viewport starts at the rectangle's bottom row and runs upward.
@@ -1373,6 +1395,13 @@ _submit :: proc(r: ^Recorder, point: u64) {
 			d.surfaces[slots_check(&d.surface_slots, u32(r.acquired[i]))].stale = true
 		}
 	}
+}
+
+// The submit is done, so its timestamps are there.
+_pass_ticks :: proc(r: ^Recorder, out: [][2]u64) {
+	n := u32(2 * len(out))
+	err := check(vk.GetQueryPoolResults(r.device.vk_device, r.queries, 0, n, int(n) * 8, raw_data(out), 8, {._64, .WAIT}))
+	assert(err == .None, "vkGetQueryPoolResults failed")
 }
 
 _wait :: proc(d: ^Device, point: u64, timeout_ns: u64) -> bool {

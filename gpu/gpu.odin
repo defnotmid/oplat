@@ -17,6 +17,8 @@ MAX_SLABS :: 64
 MAX_SURFACES :: 8
 // The surfaces one recorder may acquire before its submit.
 MAX_ACQUIRED :: 4
+// The passes one submit may time (Pass.timed).
+MAX_TIMED_PASSES :: 256
 // A texture's mip levels: enough for 32768 texels a side.
 MAX_LEVELS :: 16
 
@@ -301,6 +303,13 @@ Depth_Target :: struct {
 Pass :: struct {
 	colors: [MAX_COLOR_TARGETS]Color_Target,
 	depth:  Depth_Target,
+	// The GPU's clock is read at the pass's start and at its end, for
+	// pass_ticks: the end minus the start is the pass's GPU time, which may
+	// take in work on either side that overlaps it (none across a barrier).
+	// On Metal a pass with no draws has no fragment stage, and its end is
+	// its vertex stage's. Ignored where the device has no timestamps
+	// (Device.tick_ns is 0).
+	timed:  bool,
 }
 
 // The stages a barrier orders: work in `before` finishes, and its writes are
@@ -409,6 +418,9 @@ Device :: struct {
 	// surface_wait waits for frames to be shown: on Metal always, on Vulkan
 	// where the device has present waits (VK_KHR_present_wait).
 	present_wait:      bool,
+	// Nanoseconds per tick of the GPU clock pass_ticks reads; 0 where the
+	// device has no timestamps, and no pass is timed.
+	tick_ns:           f64,
 	validation_errors: int, // counted while debug is on
 	texture_slots:     Slots,
 	textures:          []Texture_Row,
@@ -441,6 +453,11 @@ Recorder :: struct {
 	acquired:      [MAX_ACQUIRED]Surface,
 	images:        [MAX_ACQUIRED]u32,
 	acquired_n:    int,
+	// The passes timed since begin (the pass in progress, when pass_timed, is
+	// the next), and in the last submit.
+	timed_n:       int,
+	pass_timed:    bool,
+	ticked:        int,
 	using backend: Recorder_Backend,
 }
 
@@ -659,7 +676,7 @@ recorder_destroy :: proc(r: ^Recorder) {
 // dropped.
 begin :: proc(r: ^Recorder) {
 	assert(r.acquired_n == 0, "a recorder that acquired a surface image must submit it")
-	r.bound, r.in_pass = 0, false
+	r.bound, r.in_pass, r.timed_n, r.ticked = 0, false, 0, 0
 	_begin(r)
 }
 
@@ -692,6 +709,8 @@ pass_begin :: proc(r: ^Recorder, pass: Pass) {
 		depth := &d.textures[slots_check(&d.texture_slots, u32(pass.depth.texture))]
 		assert(depth.samples == r.pass_samples && depth.view_of == 0, "a pass's targets have the same samples, and aren't views")
 	}
+	r.pass_timed = pass.timed && d.tick_ns > 0
+	assert(!r.pass_timed || r.timed_n < MAX_TIMED_PASSES, "more timed passes in one submit than MAX_TIMED_PASSES")
 	r.in_pass, r.scissor_empty = true, false
 	// Metal's passes are encoders, each starting with no pipeline bound.
 	r.bound = 0
@@ -720,6 +739,7 @@ pass_end :: proc(r: ^Recorder) {
 	assert(r.in_pass)
 	r.in_pass = false
 	_pass_end(r)
+	if r.pass_timed do r.timed_n += 1
 }
 
 // Draws with `args` as the push block: the caller's struct, which the
@@ -882,8 +902,22 @@ submit :: proc(r: ^Recorder) -> Timeline {
 	_submit(r, d.timeline)
 	for s in r.acquired[:r.acquired_n] do d.surfaces[slots_check(&d.surface_slots, u32(s))].pending = false
 	r.acquired_n = 0
+	r.ticked = r.timed_n
 	r.point = Timeline(d.timeline)
 	return r.point
+}
+
+// The GPU's clock at the start and at the end of each timed pass in the
+// recorder's last submit, in the order recorded, in ticks of Device.tick_ns.
+// Read once that submit's point is done, and before the recorder begins
+// again: the recorder keeps them until then. Writes at most len(out) and
+// returns how many.
+pass_ticks :: proc(r: ^Recorder, out: [][2]u64) -> int {
+	n := min(r.ticked, len(out))
+	if n == 0 do return 0
+	assert(done(r.device, r.point), "a recorder's pass ticks are read once its last submit is done")
+	_pass_ticks(r, out[:n])
+	return n
 }
 
 // The point the device's newest submit returned: a texture another thread
