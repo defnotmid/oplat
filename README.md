@@ -86,6 +86,13 @@ submit's in 35 of 300 rounds, even from a second command buffer waiting on
 the first, and the CPU reading them once the submit's point was done never
 did. A pass with no draws samples no fragment stage.
 
+Metal's shader validation (`MTL_SHADER_VALIDATION=1`) on the M4 (macOS 27)
+gets derivatives wrong inside a function that isn't inlined, and reports
+nothing: `dfdx(gl_FragCoord.x)` read 97.25 where it is 1, and o3d's sprites,
+sampling with such gradients, read their coarsest mip. oksl marks every
+function it emits for oplat `always_inline` (v0.1.16), so images compared
+under shader validation hold.
+
 ## Order
 
 Each step ships, and nothing breaks between steps.
