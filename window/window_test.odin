@@ -1,0 +1,378 @@
+package window
+
+import "core:testing"
+
+@(test)
+test_handle_packing_and_validation :: proc(t: ^testing.T) {
+	testing.expect(t, resolve_slot(0) == nil, "zero window handle must be invalid")
+
+	h := pack_handle(2, 5)
+	idx, gen := unpack_handle(h)
+	testing.expect_value(t, idx, u16(2))
+	testing.expect_value(t, gen, u16(5))
+
+	saved := g_windows[2]
+	defer g_windows[2] = saved
+
+	g_windows[2] = Window_Slot{
+		active       = true,
+		gen          = 5,
+		width        = 800,
+		height       = 600,
+		pixel_width  = 1600,
+		pixel_height = 1200,
+		scale        = 2.0,
+		refresh_hz   = 120.0,
+	}
+	testing.expect(t, resolve_slot(h) == &g_windows[2], "matching generation must resolve")
+	testing.expect(t, resolve_slot(pack_handle(2, 6)) == nil, "stale generation must fail")
+
+	w, h_sz := size(h)
+	testing.expect_value(t, w, i32(800))
+	testing.expect_value(t, h_sz, i32(600))
+	pw, ph := pixel_size(h)
+	testing.expect_value(t, pw, i32(1600))
+	testing.expect_value(t, ph, i32(1200))
+	testing.expect_value(t, scale(h), f32(2.0))
+	testing.expect_value(t, refresh_hz(h), f32(120.0))
+
+	g_windows[2].active = false
+	testing.expect(t, resolve_slot(h) == nil, "inactive slot must fail")
+}
+
+@(test)
+test_event_ring_coalesce_and_priority :: proc(t: ^testing.T) {
+	ring: Event_Ring
+
+	// Consecutive Mouse_Move events coalesce.
+	ring_push(&ring, Event{kind = .Mouse_Move, window = 1, x = 10, y = 20})
+	ring_push(&ring, Event{kind = .Mouse_Move, window = 1, x = 30, y = 40})
+	testing.expect_value(t, ring.count, 1)
+
+	// Consecutive Scroll events accumulate.
+	ring_push(&ring, Event{kind = .Scroll, window = 1, dx = 1, dy = -1})
+	ring_push(&ring, Event{kind = .Scroll, window = 1, dx = 0.5, dy = -2})
+	testing.expect_value(t, ring.count, 2)
+
+	// Consecutive Frame events coalesce.
+	ring_push(&ring, Event{kind = .Frame, window = 1})
+	ring_push(&ring, Event{kind = .Frame, window = 1})
+	testing.expect_value(t, ring.count, 3)
+
+	out: [4]Event
+	got := ring_drain(&ring, out[:])
+	testing.expect_value(t, len(got), 3)
+	testing.expect_value(t, got[0].x, f32(30))
+	testing.expect_value(t, got[1].dx, f32(1.5))
+	testing.expect_value(t, got[1].dy, f32(-3))
+	testing.expect_value(t, got[2].kind, Event_Kind.Frame)
+
+	// Critical events (Key_Down/Key_Up/Close) must not be evicted by droppable floods.
+	ring = {}
+	ring_push(&ring, Event{kind = .Key_Down, window = 1, key = .A})
+	for i := 0; i < EVENT_RING_CAP + 20; i += 1 {
+		ring_push(&ring, Event{kind = .Mouse_Move, window = 1, x = f32(i)})
+		ring_push(&ring, Event{kind = .Text, window = 1, text_len = 1})
+	}
+	ring_push(&ring, Event{kind = .Key_Up, window = 1, key = .A})
+
+	all: [EVENT_RING_CAP]Event
+	drained := ring_drain(&ring, all[:])
+	has_down, has_up := false, false
+	for ev in drained {
+		if ev.kind == .Key_Down && ev.key == .A do has_down = true
+		if ev.kind == .Key_Up && ev.key == .A do has_up = true
+	}
+	testing.expect(t, has_down, "Key_Down must survive Mouse_Move/Text flood")
+	testing.expect(t, has_up, "Key_Up must evict a droppable event instead of being dropped")
+}
+
+@(test)
+test_utf16_surrogate_decode :: proc(t: ^testing.T) {
+	pending: u16
+	r, ok := decode_utf16_unit(&pending, 'A')
+	testing.expect(t, ok && r == 'A' && pending == 0)
+
+	// U+1F600 (GRINNING FACE) = 0xD83D 0xDE00
+	r, ok = decode_utf16_unit(&pending, 0xD83D)
+	testing.expect(t, !ok && pending == 0xD83D)
+	r, ok = decode_utf16_unit(&pending, 0xDE00)
+	testing.expect(t, ok && r == rune(0x1F600) && pending == 0)
+
+	// Lone trailing surrogate is ignored and clears pending.
+	r, ok = decode_utf16_unit(&pending, 0xDE00)
+	testing.expect(t, !ok && pending == 0)
+}
+
+@(test)
+test_rgba_to_xrgb8888_inplace :: proc(t: ^testing.T) {
+	px := [8]u8{
+		0x11, 0x22, 0x33, 0x44,
+		0xAA, 0xBB, 0xCC, 0x00,
+	}
+	rgba_to_xrgb8888_inplace(px[:])
+	testing.expect_value(t, px[0], u8(0x33))
+	testing.expect_value(t, px[1], u8(0x22))
+	testing.expect_value(t, px[2], u8(0x11))
+	testing.expect_value(t, px[3], u8(0xFF))
+	testing.expect_value(t, px[4], u8(0xCC))
+	testing.expect_value(t, px[5], u8(0xBB))
+	testing.expect_value(t, px[6], u8(0xAA))
+	testing.expect_value(t, px[7], u8(0xFF))
+}
+
+@(test)
+test_chrome_eval_hit_test :: proc(t: ^testing.T) {
+	saved := g_windows[1]
+	defer g_windows[1] = saved
+
+	h := pack_handle(1, 7)
+	g_windows[1] = Window_Slot{
+		active = true,
+		gen    = 7,
+		width  = 800,
+		height = 600,
+		flags  = {.Resizable},
+	}
+
+	// Non-borderless windows always report .Normal.
+	apply_chrome(&g_windows[1], {titlebar_height = 32, resize_border = 6})
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 100, 10), Hit_Test.Normal)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 2), Hit_Test.Normal)
+
+	// resize_border == 0 disables custom resize edges even when .Resizable.
+	g_windows[1].flags = {.Borderless, .Resizable}
+	apply_chrome(&g_windows[1], {titlebar_height = 32, resize_border = 0})
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 300), Hit_Test.Normal)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 10), Hit_Test.Draggable)
+
+	// With titlebar_height, resize_border, and client_rects configured.
+	cutouts := [1]Rect{{x = 720, y = 0, w = 80, h = 32}}
+	set_chrome(h, {
+		titlebar_height = 32,
+		resize_border   = 6,
+		client_rects    = cutouts[:],
+	})
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 2), Hit_Test.Resize_Top_Left)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 798, 2), Hit_Test.Resize_Top_Right)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 598), Hit_Test.Resize_Bottom_Left)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 798, 598), Hit_Test.Resize_Bottom_Right)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 400, 2), Hit_Test.Resize_Top)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 400, 598), Hit_Test.Resize_Bottom)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 300), Hit_Test.Resize_Left)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 798, 300), Hit_Test.Resize_Right)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 100, 16), Hit_Test.Draggable)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 750, 16), Hit_Test.Normal)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 100, 100), Hit_Test.Normal)
+
+	// Maximized suppresses resize edges while keeping titlebar drag and cutouts.
+	g_windows[1].maximized = true
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 10), Hit_Test.Draggable)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 750, 2), Hit_Test.Normal)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 300), Hit_Test.Normal)
+
+	// Fullscreen disables custom chrome hit-testing.
+	g_windows[1].maximized = false
+	g_windows[1].fullscreen = true
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 100, 16), Hit_Test.Normal)
+	testing.expect_value(t, eval_hit_test(&g_windows[1], 2, 2), Hit_Test.Normal)
+
+	// Zero handle set_chrome is a safe no-op.
+	set_chrome(0, {titlebar_height = 24})
+}
+
+@(test)
+test_key_and_cursor_mappings :: proc(t: ^testing.T) {
+	testing.expect_value(t, hit_test_to_cursor(.Resize_Top), Cursor.Resize_NS)
+	testing.expect_value(t, hit_test_to_cursor(.Resize_Left), Cursor.Resize_EW)
+
+	when ODIN_OS == .Linux {
+		testing.expect_value(t, evdev_to_key(1), Key.Escape)
+		testing.expect_value(t, evdev_to_key(30), Key.A)
+		testing.expect_value(t, evdev_to_key(57), Key.Space)
+		testing.expect_value(t, evdev_to_key(71), Key.Numpad_7)
+		testing.expect_value(t, evdev_to_key(96), Key.Numpad_Enter)
+		testing.expect_value(t, evdev_to_key(99), Key.Print_Screen)
+		testing.expect_value(t, evdev_to_key(105), Key.Left)
+		testing.expect_value(t, evdev_to_key(125), Key.Left_Super)
+		testing.expect_value(t, evdev_to_key(139), Key.Menu)
+		testing.expect_value(t, evdev_to_key(9999), Key.Unknown)
+
+		testing.expect_value(t, hit_test_to_xdg_edge(.Normal), u32(0))
+		testing.expect_value(t, hit_test_to_xdg_edge(.Resize_Top_Left), u32(5))
+		testing.expect_value(t, hit_test_to_xdg_edge(.Resize_Bottom_Right), u32(10))
+
+		testing.expect_value(t, cursor_to_wp_shape(.Default), u32(1))
+		testing.expect_value(t, cursor_to_wp_shape(.Pointer), u32(4))
+	}
+
+	when ODIN_OS == .Windows {
+		testing.expect_value(t, win32_scancode_to_key(0x01, false), Key.Escape)
+		testing.expect_value(t, win32_scancode_to_key(0x1E, false), Key.A)
+		testing.expect_value(t, win32_scancode_to_key(0x36, false), Key.Right_Shift)
+		testing.expect_value(t, win32_scancode_to_key(0x1C, false), Key.Enter)
+		testing.expect_value(t, win32_scancode_to_key(0x1C, true), Key.Numpad_Enter)
+		testing.expect_value(t, win32_scancode_to_key(0x4B, false), Key.Numpad_4)
+		testing.expect_value(t, win32_scancode_to_key(0x4B, true), Key.Left)
+		testing.expect_value(t, win32_scancode_to_key(0x5B, true), Key.Left_Super)
+		testing.expect_value(t, win32_scancode_to_key(0x5D, true), Key.Menu)
+	}
+
+	when ODIN_OS == .Darwin {
+		testing.expect_value(t, macos_keycode_to_key(0x35), Key.Escape)
+		testing.expect_value(t, macos_keycode_to_key(0x00), Key.A)
+		testing.expect_value(t, macos_keycode_to_key(0x31), Key.Space)
+		testing.expect_value(t, macos_keycode_to_key(0x24), Key.Enter)
+		testing.expect_value(t, macos_keycode_to_key(0x4C), Key.Numpad_Enter)
+		testing.expect_value(t, macos_keycode_to_key(0x7B), Key.Left)
+		testing.expect_value(t, macos_keycode_to_key(0x37), Key.Left_Super)
+		testing.expect_value(t, macos_keycode_to_key(0x7A), Key.F1)
+		testing.expect_value(t, macos_keycode_to_key(0xFFFF), Key.Unknown)
+	}
+}
+
+@(test)
+test_invalid_window_operations :: proc(t: ^testing.T) {
+	_, err := open({width = -1, height = 100})
+	testing.expect_value(t, err, Error.Invalid_Param)
+
+	frame, ferr := begin_frame(0)
+	testing.expect_value(t, ferr, Error.Invalid_Window)
+	testing.expect_value(t, end_frame(0, frame), Error.Invalid_Window)
+
+	w, h := size(0)
+	testing.expect_value(t, w, i32(0))
+	testing.expect_value(t, h, i32(0))
+	testing.expect_value(t, scale(0), f32(1.0))
+	testing.expect_value(t, refresh_hz(0), f32(0.0))
+	testing.expect(t, !is_maximized(0))
+	testing.expect(t, !is_fullscreen(0))
+
+	nh := native_handle(0)
+	testing.expect(t, nh.display == nil && nh.surface == nil)
+
+	request_frame(0)
+	show(0)
+	hide(0)
+	set_title(0, "ignored")
+	set_cursor(0, .Pointer)
+	set_min_size(0, 100, 100)
+	minimize(0)
+	maximize(0)
+	unmaximize(0)
+	set_fullscreen(0, true)
+	close(0)
+}
+
+@(test)
+test_win32_hidden_smoke :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		w, err := open({
+			title  = "oplat win32 test",
+			width  = 320,
+			height = 240,
+			flags  = {.Hidden, .Resizable},
+		})
+		testing.expect_value(t, err, Error.None)
+		if err != .None do return
+		defer shutdown()
+
+		nh := native_handle(w)
+		testing.expect(t, nh.display != nil, "HINSTANCE must be non-nil")
+		testing.expect(t, nh.surface != nil, "HWND must be non-nil")
+		testing.expect(t, scale(w) >= 1.0, "scale must be positive")
+		testing.expect(t, refresh_hz(w) > 0, "refresh_hz must be positive")
+
+		frame, ferr := begin_frame(w)
+		testing.expect_value(t, ferr, Error.None)
+		if ferr == .None {
+			testing.expect(t, len(frame.pixels) == int(frame.width) * int(frame.height) * 4)
+			slot := resolve_slot(w)
+			testing.expect(t, slot != nil)
+			if slot != nil {
+				testing.expect(t, slot.backend.dib_rgba, "BI_BITFIELDS RGBA DIB should succeed on Windows")
+			}
+			testing.expect_value(t, end_frame(w, frame), Error.None)
+		}
+
+		evs: [16]Event
+		_ = poll(evs[:])
+		close(w)
+
+		bw, berr := open({
+			title  = "oplat win32 borderless test",
+			width  = 320,
+			height = 240,
+			flags  = {.Hidden, .Borderless, .Resizable},
+		})
+		testing.expect_value(t, berr, Error.None)
+		if berr == .None {
+			bslot := resolve_slot(bw)
+			testing.expect(t, bslot != nil)
+			if bslot != nil {
+				testing.expect(t, !win32_has_caption_style(bslot), "borderless window must not carry WS_CAPTION")
+				win_w, win_h := win32_window_rect_size(bslot)
+				pw, ph := pixel_size(bw)
+				testing.expect_value(t, win_w, pw)
+				testing.expect_value(t, win_h, ph)
+			}
+			bframe, bferr := begin_frame(bw)
+			testing.expect_value(t, bferr, Error.None)
+			if bferr == .None {
+				testing.expect_value(t, end_frame(bw, bframe), Error.None)
+			}
+			close(bw)
+		}
+	}
+}
+
+@(test)
+test_appkit_hidden_smoke :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin {
+		w, err := open({
+			title  = "oplat appkit test",
+			width  = 320,
+			height = 240,
+			flags  = {.Hidden, .Resizable},
+		})
+		if err == .Unsupported || err == .Connect_Failed || err == .Create_Failed {
+			return
+		}
+		testing.expect_value(t, err, Error.None)
+		if err != .None do return
+		defer shutdown()
+
+		nh := native_handle(w)
+		testing.expect(t, nh.display != nil, "NSWindow must be non-nil")
+		testing.expect(t, nh.surface != nil, "content NSView must be non-nil")
+		testing.expect(t, scale(w) >= 1.0, "scale must be positive")
+		testing.expect(t, refresh_hz(w) > 0, "refresh_hz must be positive")
+
+		frame, ferr := begin_frame(w)
+		testing.expect_value(t, ferr, Error.None)
+		if ferr == .None {
+			testing.expect(t, len(frame.pixels) == int(frame.width) * int(frame.height) * 4)
+			testing.expect_value(t, end_frame(w, frame), Error.None)
+		}
+
+		evs: [16]Event
+		_ = poll(evs[:])
+		close(w)
+
+		bw, berr := open({
+			title  = "oplat appkit borderless test",
+			width  = 320,
+			height = 240,
+			flags  = {.Hidden, .Borderless, .Resizable},
+		})
+		testing.expect_value(t, berr, Error.None)
+		if berr == .None {
+			bframe, bferr := begin_frame(bw)
+			testing.expect_value(t, bferr, Error.None)
+			if bferr == .None {
+				testing.expect_value(t, end_frame(bw, bframe), Error.None)
+			}
+			close(bw)
+		}
+	}
+}

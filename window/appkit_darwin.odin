@@ -1,0 +1,1200 @@
+package window
+
+// macOS AppKit window backend built on AppKit (NSApplication, NSWindow,
+// NSView, NSEvent, NSCursor, NSPasteboard), QuartzCore (CALayer, CATransaction,
+// CADisplayLink), CoreGraphics (CGDisplayMode, IOSurfaceRef), and IOSurface
+// (triple-buffered zero-copy WindowServer presentation).
+//
+// Native_Handle exposes display = NSWindow (^AppKit.Window) and
+// surface = content NSView (^AppKit.View). View layer-backing (setWantsLayer)
+// is deferred until CPU begin_frame so gpu/ can attach CAMetalLayer directly.
+
+import "base:runtime"
+import "core:c"
+import "core:math"
+import "core:mem"
+import CF "core:sys/darwin/CoreFoundation"
+import CG "core:sys/darwin/CoreGraphics"
+import NS "core:sys/darwin/Foundation"
+import ObjC "core:sys/darwin/ObjectiveC"
+import AK "vendor:darwin/AppKit"
+import CA "vendor:darwin/QuartzCore"
+
+foreign import iosurface_lib "system:IOSurface.framework"
+
+@(default_calling_convention = "c")
+foreign iosurface_lib {
+	kIOSurfaceWidth:           CF.StringRef
+	kIOSurfaceHeight:          CF.StringRef
+	kIOSurfaceBytesPerElement: CF.StringRef
+	kIOSurfacePixelFormat:     CF.StringRef
+	kIOSurfaceColorSpace:      CF.StringRef
+
+	IOSurfaceCreate         :: proc(properties: CF.DictionaryRef) -> CG.IOSurfaceRef ---
+	IOSurfaceLock           :: proc(buffer: CG.IOSurfaceRef, options: u32, seed: ^u32) -> i32 ---
+	IOSurfaceUnlock         :: proc(buffer: CG.IOSurfaceRef, options: u32, seed: ^u32) -> i32 ---
+	IOSurfaceGetBaseAddress :: proc(buffer: CG.IOSurfaceRef) -> rawptr ---
+	IOSurfaceGetBytesPerRow :: proc(buffer: CG.IOSurfaceRef) -> c.size_t ---
+	IOSurfaceIsInUse        :: proc(buffer: CG.IOSurfaceRef) -> CF.Boolean ---
+	IOSurfaceSetValue       :: proc(buffer: CG.IOSurfaceRef, key: CF.StringRef, value: CF.TypeRef) ---
+}
+
+@(private)
+DEFAULT_DISPLAY_HZ :: f32(60.0)
+@(private)
+IOSURFACE_COUNT :: 3
+// 'BGRA' (kCVPixelFormatType_32BGRA): native WindowServer format for CALayer.contents.
+@(private)
+IOSURFACE_PIXEL_FORMAT_BGRA :: i32(0x42475241)
+
+@(private)
+Backend_Window :: struct {
+	ns_window:       ^AK.Window,
+	ns_view:         ^AK.View,
+	tracking_area:   ^AK.TrackingArea,
+	surfaces:        [IOSURFACE_COUNT]CG.IOSurfaceRef,
+	surface_w:       i32,
+	surface_h:       i32,
+	locked_slot:     i8,
+	frame_in_use:    bool,
+	frame_pending:   bool,
+	wants_layer_set: bool,
+	display_link:    ^CA.DisplayLink,
+	cursor:          Cursor,
+	mod_mask:        AK.EventModifierFlags,
+}
+
+@(private)
+AppKit_State :: struct {
+	initialized: bool,
+	app:         ^AK.Application,
+	delegate:    ^AK.WindowDelegate,
+	dl_target:   ^NS.Object,
+	dl_sel:      AK.SEL,
+	cursors:     [Cursor]^AK.Cursor,
+}
+
+@(private)
+g_ak: AppKit_State
+
+@(private)
+slot_from_ns_window :: proc(win: ^AK.Window) -> ^Window_Slot {
+	if win == nil {
+		return nil
+	}
+	for i := 1; i < MAX_WINDOWS; i += 1 {
+		if g_windows[i].active && g_windows[i].backend.ns_window == win {
+			return &g_windows[i]
+		}
+	}
+	return nil
+}
+
+@(private)
+slot_from_display_link :: proc(link: ^CA.DisplayLink) -> ^Window_Slot {
+	if link == nil {
+		return nil
+	}
+	for i := 1; i < MAX_WINDOWS; i += 1 {
+		if g_windows[i].active && g_windows[i].backend.display_link == link {
+			return &g_windows[i]
+		}
+	}
+	return nil
+}
+
+@(private)
+modifiers_from_ns :: proc(flags: AK.EventModifierFlags) -> Modifiers {
+	m: Modifiers
+	if .Shift in flags    { m += {.Shift} }
+	if .Control in flags  { m += {.Ctrl} }
+	if .Option in flags   { m += {.Alt} }
+	if .Command in flags  { m += {.Super} }
+	if .CapsLock in flags { m += {.Caps_Lock} }
+	return m
+}
+
+@(private)
+query_refresh_hz :: proc(win: ^AK.Window) -> f32 {
+	if win != nil {
+		if scr := win->screen(); scr != nil {
+			fps := scr->maximumFramesPerSecond()
+			if fps > 0 {
+				return f32(fps)
+			}
+		}
+	}
+	mode := CG.DisplayCopyDisplayMode(CG.MainDisplayID())
+	if mode != nil {
+		hz := CG.DisplayModeGetRefreshRate(mode)
+		CG.DisplayModeRelease(mode)
+		if hz > 1.0 {
+			return f32(hz)
+		}
+	}
+	return DEFAULT_DISPLAY_HZ
+}
+
+@(private)
+query_scale :: proc(win: ^AK.Window) -> f32 {
+	if win != nil {
+		sc := f32(win->backingScaleFactor())
+		if sc > 0 {
+			return sc
+		}
+	}
+	return 1.0
+}
+
+@(private)
+macos_keycode_to_key :: proc(code: u16) -> Key {
+	switch AK.kVK(code) {
+	case .ANSI_A:            return .A
+	case .ANSI_S:            return .S
+	case .ANSI_D:            return .D
+	case .ANSI_F:            return .F
+	case .ANSI_H:            return .H
+	case .ANSI_G:            return .G
+	case .ANSI_Z:            return .Z
+	case .ANSI_X:            return .X
+	case .ANSI_C:            return .C
+	case .ANSI_V:            return .V
+	case .ANSI_B:            return .B
+	case .ANSI_Q:            return .Q
+	case .ANSI_W:            return .W
+	case .ANSI_E:            return .E
+	case .ANSI_R:            return .R
+	case .ANSI_Y:            return .Y
+	case .ANSI_T:            return .T
+	case .ANSI_1:            return .Num_1
+	case .ANSI_2:            return .Num_2
+	case .ANSI_3:            return .Num_3
+	case .ANSI_4:            return .Num_4
+	case .ANSI_6:            return .Num_6
+	case .ANSI_5:            return .Num_5
+	case .ANSI_Equal:        return .Equal
+	case .ANSI_9:            return .Num_9
+	case .ANSI_7:            return .Num_7
+	case .ANSI_Minus:        return .Minus
+	case .ANSI_8:            return .Num_8
+	case .ANSI_0:            return .Num_0
+	case .ANSI_RightBracket: return .Right_Bracket
+	case .ANSI_O:            return .O
+	case .ANSI_U:            return .U
+	case .ANSI_LeftBracket:  return .Left_Bracket
+	case .ANSI_I:            return .I
+	case .ANSI_P:            return .P
+	case .Return:            return .Enter
+	case .ANSI_L:            return .L
+	case .ANSI_J:            return .J
+	case .ANSI_Quote:        return .Apostrophe
+	case .ANSI_K:            return .K
+	case .ANSI_Semicolon:    return .Semicolon
+	case .ANSI_Backslash:    return .Backslash
+	case .ANSI_Comma:        return .Comma
+	case .ANSI_Slash:        return .Slash
+	case .ANSI_N:            return .N
+	case .ANSI_M:            return .M
+	case .ANSI_Period:       return .Period
+	case .Tab:               return .Tab
+	case .Space:             return .Space
+	case .ANSI_Grave:        return .Grave
+	case .Delete:            return .Backspace
+	case .Escape:            return .Escape
+	case .RightCommand:      return .Right_Super
+	case .Command:           return .Left_Super
+	case .Shift:             return .Left_Shift
+	case .CapsLock:          return .Caps_Lock
+	case .Option:            return .Left_Alt
+	case .Control:           return .Left_Ctrl
+	case .RightShift:        return .Right_Shift
+	case .RightOption:       return .Right_Alt
+	case .RightControl:      return .Right_Ctrl
+	case .ANSI_KeypadDecimal:  return .Numpad_Decimal
+	case .ANSI_KeypadMultiply: return .Numpad_Multiply
+	case .ANSI_KeypadPlus:     return .Numpad_Plus
+	case .ANSI_KeypadClear:    return .Num_Lock
+	case .ANSI_KeypadDivide:   return .Numpad_Divide
+	case .ANSI_KeypadEnter:    return .Numpad_Enter
+	case .ANSI_KeypadMinus:    return .Numpad_Minus
+	case .ANSI_KeypadEquals:   return .Numpad_Equal
+	case .ANSI_Keypad0:        return .Numpad_0
+	case .ANSI_Keypad1:        return .Numpad_1
+	case .ANSI_Keypad2:        return .Numpad_2
+	case .ANSI_Keypad3:        return .Numpad_3
+	case .ANSI_Keypad4:        return .Numpad_4
+	case .ANSI_Keypad5:        return .Numpad_5
+	case .ANSI_Keypad6:        return .Numpad_6
+	case .ANSI_Keypad7:        return .Numpad_7
+	case .ANSI_Keypad8:        return .Numpad_8
+	case .ANSI_Keypad9:        return .Numpad_9
+	case .F5:                return .F5
+	case .F6:                return .F6
+	case .F7:                return .F7
+	case .F3:                return .F3
+	case .F8:                return .F8
+	case .F9:                return .F9
+	case .F11:               return .F11
+	case .F10:               return .F10
+	case .F12:               return .F12
+	case .Help:              return .Insert
+	case .Home:              return .Home
+	case .PageUp:            return .Page_Up
+	case .ForwardDelete:     return .Delete
+	case .F4:                return .F4
+	case .End:               return .End
+	case .F2:                return .F2
+	case .PageDown:          return .Page_Down
+	case .F1:                return .F1
+	case .LeftArrow:         return .Left
+	case .RightArrow:        return .Right
+	case .DownArrow:         return .Down
+	case .UpArrow:           return .Up
+	case .Function, .F17, .VolumeUp, .VolumeDown, .Mute, .F18, .F19, .F20, .F13, .F16, .F14, .F15,
+	     .JIS_Yen, .JIS_Underscore, .JIS_KeypadComma, .JIS_Eisu, .JIS_Kana, .ISO_Section:
+		return .Unknown
+	}
+	return .Unknown
+}
+
+@(private)
+window_style_mask_from_flags :: proc(flags: Flags) -> AK.WindowStyleMask {
+	mask := AK.WindowStyleMask{.Titled, .Closable, .Miniaturizable}
+	if .Borderless in flags {
+		mask += {.FullSizeContentView}
+	}
+	if .Resizable in flags {
+		mask += {.Resizable}
+	}
+	return mask
+}
+
+@(private)
+sync_slot_size :: proc(slot: ^Window_Slot) {
+	b := &slot.backend
+	if b.ns_window == nil || b.ns_view == nil {
+		return
+	}
+	bounds := b.ns_view->bounds()
+	cw := max(i32(math.round(f64(bounds.size.width))), 1)
+	ch := max(i32(math.round(f64(bounds.size.height))), 1)
+	sc := query_scale(b.ns_window)
+	pw, ph := compute_pixel_size(cw, ch, sc)
+	slot.width = cw
+	slot.height = ch
+	slot.scale = sc
+	slot.pixel_width = pw
+	slot.pixel_height = ph
+	slot.maximized = b.ns_window->isZoomed()
+	slot.refresh_hz = query_refresh_hz(b.ns_window)
+}
+
+@(private)
+on_display_link :: proc "c" (self: AK.id, cmd: AK.SEL, link: ^CA.DisplayLink) {
+	_ = self
+	_ = cmd
+	if link == nil {
+		return
+	}
+	link->setPaused(true)
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_display_link(link)
+	if slot == nil || !slot.active || slot.hidden {
+		return
+	}
+	slot.backend.frame_pending = false
+	push_event(Event{kind = .Frame, window = handle_for_slot(slot)})
+	if g_ak.app != nil {
+		wake := AK.Event.otherEventWithType(.ApplicationDefined, {}, {}, 0, 0, nil, 0, 0, 0)
+		if wake != nil {
+			g_ak.app->postEvent(wake, false)
+		}
+	}
+}
+
+@(private)
+on_window_should_close :: proc(sender: ^AK.Window) -> bool {
+	slot := slot_from_ns_window(sender)
+	if slot != nil {
+		push_event(Event{kind = .Close, window = handle_for_slot(slot)})
+	}
+	return false
+}
+
+@(private)
+on_window_did_resize :: proc(notification: ^NS.Notification) {
+	if notification == nil {
+		return
+	}
+	ns_win := cast(^AK.Window)notification->object()
+	slot := slot_from_ns_window(ns_win)
+	if slot == nil {
+		return
+	}
+	sync_slot_size(slot)
+	handle := handle_for_slot(slot)
+	push_event(Event{
+		kind         = .Resize,
+		window       = handle,
+		width        = slot.width,
+		height       = slot.height,
+		pixel_width  = slot.pixel_width,
+		pixel_height = slot.pixel_height,
+		scale        = slot.scale,
+	})
+	if slot.backend.ns_view != nil && slot.backend.ns_view->inLiveResize() && slot.on_paint != nil {
+		slot.on_paint(handle, slot.on_paint_data)
+	}
+}
+
+@(private)
+on_window_backing_or_screen_changed :: proc(notification: ^NS.Notification) {
+	if notification == nil {
+		return
+	}
+	ns_win := cast(^AK.Window)notification->object()
+	slot := slot_from_ns_window(ns_win)
+	if slot == nil {
+		return
+	}
+	old_scale := slot.scale
+	sync_slot_size(slot)
+	if slot.scale != old_scale {
+		push_event(Event{
+			kind         = .Scale_Change,
+			window       = handle_for_slot(slot),
+			width        = slot.width,
+			height       = slot.height,
+			pixel_width  = slot.pixel_width,
+			pixel_height = slot.pixel_height,
+			scale        = slot.scale,
+		})
+	}
+}
+
+@(private)
+on_window_did_become_key :: proc(notification: ^NS.Notification) {
+	if notification == nil {
+		return
+	}
+	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
+	if slot != nil {
+		push_event(Event{kind = .Focus, window = handle_for_slot(slot), focused = true})
+	}
+}
+
+@(private)
+on_window_did_resign_key :: proc(notification: ^NS.Notification) {
+	if notification == nil {
+		return
+	}
+	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
+	if slot != nil {
+		push_event(Event{kind = .Focus, window = handle_for_slot(slot), focused = false})
+	}
+}
+
+@(private)
+on_window_did_enter_fullscreen :: proc(notification: ^NS.Notification) {
+	if notification == nil {
+		return
+	}
+	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
+	if slot != nil {
+		slot.fullscreen = true
+	}
+}
+
+@(private)
+on_window_did_exit_fullscreen :: proc(notification: ^NS.Notification) {
+	if notification == nil {
+		return
+	}
+	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
+	if slot != nil {
+		slot.fullscreen = false
+	}
+}
+
+@(private)
+init_appkit :: proc() -> Error {
+	if g_ak.initialized {
+		return .None
+	}
+	if !NS.Thread.isMainThreadStatic() {
+		return .Unsupported
+	}
+
+	app := AK.Application.sharedApplication()
+	if app == nil {
+		return .Connect_Failed
+	}
+	_ = app->setActivationPolicy(.Regular)
+	app->finishLaunching()
+
+	if g_ak.delegate == nil {
+		tmpl := AK.WindowDelegateTemplate{
+			windowShouldClose                = on_window_should_close,
+			windowDidResize                  = on_window_did_resize,
+			windowDidChangeBackingProperties = on_window_backing_or_screen_changed,
+			windowDidChangeScreen            = on_window_backing_or_screen_changed,
+			windowDidBecomeKey               = on_window_did_become_key,
+			windowDidResignKey               = on_window_did_resign_key,
+			windowDidEnterFullScreen         = on_window_did_enter_fullscreen,
+			windowDidExitFullScreen          = on_window_did_exit_fullscreen,
+		}
+		g_ak.delegate = AK.window_delegate_register_and_alloc(tmpl, "OplatWindowDelegate", runtime.default_context())
+		if g_ak.delegate == nil {
+			return .Create_Failed
+		}
+	}
+
+	if g_ak.dl_target == nil {
+		ns_obj := ObjC.objc_getClass("NSObject")
+		cls := ObjC.objc_allocateClassPair(ns_obj, "OplatDisplayLinkTarget", 0)
+		if cls == nil {
+			cls = ObjC.objc_lookUpClass("OplatDisplayLinkTarget")
+		}
+		if cls == nil {
+			return .Create_Failed
+		}
+		sel := ObjC.sel_registerName("onDisplayLink:")
+		_ = ObjC.class_addMethod(cls, sel, auto_cast on_display_link, "v@:@")
+		ObjC.objc_registerClassPair(cls)
+		inst := ObjC.class_createInstance(cls, 0)
+		if inst == nil {
+			return .Create_Failed
+		}
+		g_ak.dl_target = cast(^NS.Object)inst
+		g_ak.dl_sel = sel
+	}
+
+	g_ak.cursors[.Default] = AK.Cursor.arrowCursor()
+	g_ak.cursors[.Pointer] = AK.Cursor.pointingHandCursor()
+	g_ak.cursors[.Text] = AK.Cursor.IBeamCursor()
+	g_ak.cursors[.Crosshair] = AK.Cursor.crosshairCursor()
+	g_ak.cursors[.Move] = AK.Cursor.openHandCursor()
+	g_ak.cursors[.Not_Allowed] = AK.Cursor.operationNotAllowedCursor()
+	g_ak.cursors[.Grab] = AK.Cursor.openHandCursor()
+	g_ak.cursors[.Grabbing] = AK.Cursor.closedHandCursor()
+	g_ak.cursors[.Resize_NS] = AK.Cursor.resizeUpDownCursor()
+	g_ak.cursors[.Resize_EW] = AK.Cursor.resizeLeftRightCursor()
+	g_ak.cursors[.Resize_NESW] = AK.Cursor.frameResizeCursorFromPosition(AK.CursorFrameResizePosition_TopRight, AK.CursorFrameResizeDirections_All)
+	g_ak.cursors[.Resize_NWSE] = AK.Cursor.frameResizeCursorFromPosition(AK.CursorFrameResizePosition_TopLeft, AK.CursorFrameResizeDirections_All)
+	g_ak.cursors[.Wait] = AK.Cursor.arrowCursor()
+
+	g_ak.app = app
+	g_ak.initialized = true
+	return .None
+}
+
+@(private)
+create_iosurface :: proc(w, h: i32) -> CG.IOSurfaceRef {
+	vw := w
+	vh := h
+	vbpe := i32(4)
+	vfmt := IOSURFACE_PIXEL_FORMAT_BGRA
+	nw := CF.NumberCreate(nil, .SInt32Type, &vw)
+	nh := CF.NumberCreate(nil, .SInt32Type, &vh)
+	nbpe := CF.NumberCreate(nil, .SInt32Type, &vbpe)
+	nfmt := CF.NumberCreate(nil, .SInt32Type, &vfmt)
+	defer {
+		if nw != nil { CF.Release(CF.TypeRef(nw)) }
+		if nh != nil { CF.Release(CF.TypeRef(nh)) }
+		if nbpe != nil { CF.Release(CF.TypeRef(nbpe)) }
+		if nfmt != nil { CF.Release(CF.TypeRef(nfmt)) }
+	}
+	if nw == nil || nh == nil || nbpe == nil || nfmt == nil {
+		return nil
+	}
+
+	keys := [4]rawptr{
+		rawptr(kIOSurfaceWidth),
+		rawptr(kIOSurfaceHeight),
+		rawptr(kIOSurfaceBytesPerElement),
+		rawptr(kIOSurfacePixelFormat),
+	}
+	vals := [4]rawptr{
+		rawptr(nw),
+		rawptr(nh),
+		rawptr(nbpe),
+		rawptr(nfmt),
+	}
+	dict := CF.DictionaryCreate(nil, &keys[0], &vals[0], 4, &CF.kTypeDictionaryKeyCallBacks, &CF.kTypeDictionaryValueCallBacks)
+	if dict == nil {
+		return nil
+	}
+	defer CF.Release(CF.TypeRef(dict))
+
+	surf := IOSurfaceCreate(dict)
+	if surf != nil {
+		IOSurfaceSetValue(surf, kIOSurfaceColorSpace, CF.TypeRef(CG.ColorSpaceSRGB))
+	}
+	return surf
+}
+
+@(private)
+destroy_surfaces :: proc(b: ^Backend_Window) {
+	if b.locked_slot >= 0 && b.locked_slot < IOSURFACE_COUNT && b.surfaces[b.locked_slot] != nil {
+		_ = IOSurfaceUnlock(b.surfaces[b.locked_slot], 0, nil)
+	}
+	b.locked_slot = -1
+	b.frame_in_use = false
+	if b.wants_layer_set && b.ns_view != nil {
+		if layer := b.ns_view->layer(); layer != nil {
+			CA.Transaction.begin()
+			CA.Transaction.setDisableActions(true)
+			layer->setContents(nil)
+			CA.Transaction.commit()
+			CA.Transaction.flush()
+		}
+	}
+	for i := 0; i < IOSURFACE_COUNT; i += 1 {
+		if b.surfaces[i] != nil {
+			CF.Release(CF.TypeRef(b.surfaces[i]))
+			b.surfaces[i] = nil
+		}
+	}
+	b.surface_w = 0
+	b.surface_h = 0
+}
+
+@(private)
+ensure_surfaces :: proc(b: ^Backend_Window, w, h: i32) -> bool {
+	if b.surface_w == w && b.surface_h == h && b.surfaces[0] != nil {
+		return true
+	}
+	destroy_surfaces(b)
+	for i := 0; i < IOSURFACE_COUNT; i += 1 {
+		surf := create_iosurface(w, h)
+		if surf == nil {
+			destroy_surfaces(b)
+			return false
+		}
+		b.surfaces[i] = surf
+	}
+	b.surface_w = w
+	b.surface_h = h
+	b.locked_slot = -1
+	return true
+}
+
+@(private)
+event_view_coords :: proc(slot: ^Window_Slot, ev: ^AK.Event) -> (f32, f32) {
+	b := &slot.backend
+	pt := ev->locationInWindow()
+	if b.ns_view == nil {
+		return f32(pt.x), f32(pt.y)
+	}
+	vp := b.ns_view->convertPoint_fromView(pt, nil)
+	bounds := b.ns_view->bounds()
+	return f32(vp.x), f32(bounds.size.height) - f32(vp.y)
+}
+
+@(private)
+modifier_key_from_code :: proc(code: u16) -> (Key, AK.EventModifierFlag, bool) {
+	#partial switch AK.kVK(code) {
+	case .Shift:        return .Left_Shift, .Shift, true
+	case .RightShift:   return .Right_Shift, .Shift, true
+	case .Control:      return .Left_Ctrl, .Control, true
+	case .RightControl: return .Right_Ctrl, .Control, true
+	case .Option:       return .Left_Alt, .Option, true
+	case .RightOption:  return .Right_Alt, .Option, true
+	case .Command:      return .Left_Super, .Command, true
+	case .RightCommand: return .Right_Super, .Command, true
+	case .CapsLock:     return .Caps_Lock, .CapsLock, true
+	case:               return .Unknown, .CapsLock, false
+	}
+}
+
+@(private)
+handle_nsevent :: proc(ev: ^AK.Event) {
+	if ev == nil {
+		return
+	}
+	ev_type := ev->type()
+	if ev_type == .ApplicationDefined {
+		return
+	}
+
+	slot := slot_from_ns_window(ev->window())
+	if slot == nil {
+		g_ak.app->sendEvent(ev)
+		return
+	}
+	handle := handle_for_slot(slot)
+	b := &slot.backend
+	flags := ev->modifierFlags()
+	mods := modifiers_from_ns(flags)
+
+	#partial switch ev_type {
+	case .LeftMouseDown, .RightMouseDown, .OtherMouseDown:
+		lx, ly := event_view_coords(slot, ev)
+		if ev_type == .LeftMouseDown && (.Borderless in slot.flags) && !slot.fullscreen {
+			if eval_hit_test(slot, lx, ly) == .Draggable {
+				b.ns_window->performWindowDragWithEvent(ev)
+				return
+			}
+		}
+		btn: Mouse_Button = .Left
+		#partial switch ev_type {
+		case .LeftMouseDown:  btn = .Left
+		case .RightMouseDown: btn = .Right
+		case .OtherMouseDown:
+			bn := ev->buttonNumber()
+			if bn == 2 {
+				btn = .Middle
+			} else if bn == 3 {
+				btn = .Back
+			} else {
+				btn = .Forward
+			}
+		}
+		push_event(Event{kind = .Mouse_Down, window = handle, x = lx, y = ly, button = btn, mods = mods})
+
+	case .LeftMouseUp, .RightMouseUp, .OtherMouseUp:
+		lx, ly := event_view_coords(slot, ev)
+		btn: Mouse_Button = .Left
+		#partial switch ev_type {
+		case .LeftMouseUp:  btn = .Left
+		case .RightMouseUp: btn = .Right
+		case .OtherMouseUp:
+			bn := ev->buttonNumber()
+			if bn == 2 {
+				btn = .Middle
+			} else if bn == 3 {
+				btn = .Back
+			} else {
+				btn = .Forward
+			}
+		}
+		push_event(Event{kind = .Mouse_Up, window = handle, x = lx, y = ly, button = btn, mods = mods})
+
+	case .MouseMoved, .LeftMouseDragged, .RightMouseDragged, .OtherMouseDragged:
+		lx, ly := event_view_coords(slot, ev)
+		push_event(Event{kind = .Mouse_Move, window = handle, x = lx, y = ly, mods = mods})
+		g_ak.app->sendEvent(ev)
+
+	case .MouseEntered:
+		lx, ly := event_view_coords(slot, ev)
+		push_event(Event{kind = .Mouse_Enter, window = handle, x = lx, y = ly, mods = mods})
+
+	case .MouseExited:
+		push_event(Event{kind = .Mouse_Leave, window = handle, mods = mods})
+
+	case .ScrollWheel:
+		lx, ly := event_view_coords(slot, ev)
+		sx, sy := ev->scrollingDelta()
+		if ev->hasPreciseScrollingDeltas() {
+			sx /= 10.0
+			sy /= 10.0
+		}
+		push_event(Event{
+			kind   = .Scroll,
+			window = handle,
+			x      = lx,
+			y      = ly,
+			dx     = f32(sx),
+			dy     = f32(sy),
+			mods   = mods,
+		})
+
+	case .KeyDown:
+		key := macos_keycode_to_key(u16(ev->keyCode()))
+		push_event(Event{
+			kind   = .Key_Down,
+			window = handle,
+			key    = key,
+			mods   = mods,
+			repeat = ev->isARepeat(),
+		})
+		if !(.Ctrl in mods) && !(.Super in mods) {
+			if chars := ev->characters(); chars != nil {
+				s := NS.tmp_to_odin_string(chars)
+				for r in s {
+					if r < 0x20 || r == 0x7F || (r >= 0xE000 && r <= 0xF8FF) {
+						continue
+					}
+					enc, n := encode_rune_utf8(r)
+					if n > 0 {
+						tev := Event{
+							kind     = .Text,
+							window   = handle,
+							mods     = mods,
+							text_len = u8(n),
+						}
+						mem.copy(&tev.text_buf[0], &enc[0], n)
+						push_event(tev)
+					}
+				}
+			}
+		}
+		// Forward Command shortcuts to menu/system, swallow regular keys to avoid alert beep.
+		if .Super in mods {
+			g_ak.app->sendEvent(ev)
+		}
+
+	case .KeyUp:
+		key := macos_keycode_to_key(u16(ev->keyCode()))
+		push_event(Event{
+			kind   = .Key_Up,
+			window = handle,
+			key    = key,
+			mods   = mods,
+		})
+
+	case .FlagsChanged:
+		if key, flag, ok := modifier_key_from_code(u16(ev->keyCode())); ok {
+			is_down := flag in flags
+			was_down := flag in b.mod_mask
+			if is_down != was_down {
+				if is_down {
+					b.mod_mask += {flag}
+				} else {
+					b.mod_mask -= {flag}
+				}
+				push_event(Event{
+					kind   = .Key_Down if is_down else .Key_Up,
+					window = handle,
+					key    = key,
+					mods   = mods,
+				})
+			}
+		}
+
+	case:
+		g_ak.app->sendEvent(ev)
+	}
+}
+
+@(private)
+encode_rune_utf8 :: proc(r: rune) -> ([4]u8, int) {
+	buf: [4]u8
+	c := u32(r)
+	if c <= 0x7F {
+		buf[0] = u8(c)
+		return buf, 1
+	} else if c <= 0x7FF {
+		buf[0] = 0xC0 | u8(c >> 6)
+		buf[1] = 0x80 | u8(c & 0x3F)
+		return buf, 2
+	} else if c <= 0xFFFF {
+		buf[0] = 0xE0 | u8(c >> 12)
+		buf[1] = 0x80 | u8((c >> 6) & 0x3F)
+		buf[2] = 0x80 | u8(c & 0x3F)
+		return buf, 3
+	} else if c <= 0x10FFFF {
+		buf[0] = 0xF0 | u8(c >> 18)
+		buf[1] = 0x80 | u8((c >> 12) & 0x3F)
+		buf[2] = 0x80 | u8((c >> 6) & 0x3F)
+		buf[3] = 0x80 | u8(c & 0x3F)
+		return buf, 4
+	}
+	return buf, 0
+}
+
+@(private)
+emit_fallback_frames :: proc() {
+	for i := 1; i < MAX_WINDOWS; i += 1 {
+		slot := &g_windows[i]
+		if slot.active && !slot.hidden && slot.backend.frame_pending && slot.backend.display_link == nil {
+			slot.backend.frame_pending = false
+			push_event(Event{kind = .Frame, window = pack_handle(u16(i), slot.gen)})
+		}
+	}
+}
+
+@(private)
+any_fallback_frame_pending :: proc() -> bool {
+	for i := 1; i < MAX_WINDOWS; i += 1 {
+		if g_windows[i].active && !g_windows[i].hidden && g_windows[i].backend.frame_pending && g_windows[i].backend.display_link == nil {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
+pump_events :: proc() {
+	if g_ak.app == nil {
+		return
+	}
+	past := NS.Date.distantPast()
+	for {
+		ev := g_ak.app->nextEventMatchingMask(AK.EventMaskAny, past, NS.DefaultRunLoopMode, true)
+		if ev == nil {
+			break
+		}
+		handle_nsevent(ev)
+	}
+	emit_fallback_frames()
+}
+
+@(private)
+backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
+	_ = handle
+	NS.scoped_autoreleasepool()
+	if err := init_appkit(); err != .None {
+		return err
+	}
+
+	mask := window_style_mask_from_flags(desc.flags)
+	content_rect := NS.Rect{
+		origin = {0, 0},
+		size   = {CG.Float(desc.width), CG.Float(desc.height)},
+	}
+	ns_win := AK.Window.alloc()->initWithContentRect(content_rect, mask, .Buffered, false)
+	if ns_win == nil {
+		return .Create_Failed
+	}
+
+	ns_view := ns_win->contentView()
+	if ns_view == nil {
+		ns_win->close()
+		return .Create_Failed
+	}
+
+	ns_win->setReleasedWhenClosed(false)
+	ns_win->setAcceptsMouseMovedEvents(true)
+	ns_win->setDelegate(g_ak.delegate)
+
+	title_ns := NS.to_ns_string(desc.title)
+	defer title_ns->release()
+	ns_win->setTitle(title_ns)
+
+	if .Borderless in desc.flags {
+		ns_win->setTitlebarAppearsTransparent(true)
+		ns_win->setTitleVisibility(.Hidden)
+		for btn_kind in ([3]AK.WindowButton{.CloseButton, .MiniaturizeButton, .ZoomButton}) {
+			if btn := ns_win->standardWindowButton(btn_kind); btn != nil {
+				btn->setHidden(true)
+			}
+		}
+	}
+
+	if desc.min_width > 0 || desc.min_height > 0 {
+		mw := max(desc.min_width, 1)
+		mh := max(desc.min_height, 1)
+		ns_win->setContentMinSize(NS.Size{CG.Float(mw), CG.Float(mh)})
+	}
+
+	ta_opts := AK.TrackingAreaOptions{.MouseEnteredAndExited, .ActiveAlways, .InVisibleRect}
+	ta := AK.TrackingArea.alloc()->initWithRect(NS.Rect{}, ta_opts, cast(AK.id)ns_view, nil)
+	if ta != nil {
+		ns_view->addTrackingArea(ta)
+	}
+
+	ns_win->center()
+
+	dl := ns_view->displayLinkWithTarget(cast(AK.id)g_ak.dl_target, g_ak.dl_sel)
+	if dl != nil {
+		dl->retain()
+		dl->setPaused(true)
+		dl->addToRunLoop(NS.RunLoop.mainRunLoop(), NS.RunLoopCommonModes)
+	}
+
+	slot.backend.ns_window = ns_win
+	slot.backend.ns_view = ns_view
+	slot.backend.tracking_area = ta
+	slot.backend.display_link = dl
+	slot.backend.locked_slot = -1
+	sync_slot_size(slot)
+
+	if .Maximized in desc.flags {
+		ns_win->zoom(nil)
+	}
+	if .Fullscreen in desc.flags {
+		slot.fullscreen = true
+		ns_win->toggleFullScreen(nil)
+	}
+	if !(.Hidden in desc.flags) {
+		ns_win->makeKeyAndOrderFront(nil)
+		g_ak.app->activateIgnoringOtherApps(true)
+	}
+	return .None
+}
+
+@(private)
+backend_close :: proc(slot: ^Window_Slot) {
+	NS.scoped_autoreleasepool()
+	b := &slot.backend
+	if b.display_link != nil {
+		b.display_link->invalidate()
+		b.display_link->release()
+		b.display_link = nil
+	}
+	destroy_surfaces(b)
+	if b.tracking_area != nil {
+		if b.ns_view != nil {
+			b.ns_view->removeTrackingArea(b.tracking_area)
+		}
+		b.tracking_area->release()
+	}
+	if b.ns_window != nil {
+		b.ns_window->setDelegate(nil)
+		b.ns_window->orderOut(nil)
+		b.ns_window->close()
+		b.ns_window->release()
+	}
+	b^ = {}
+}
+
+@(private)
+backend_poll :: proc() {
+	NS.scoped_autoreleasepool()
+	pump_events()
+}
+
+@(private)
+backend_wait :: proc(timeout_ms: i32) {
+	NS.scoped_autoreleasepool()
+	pump_events()
+	if g_events.count > 0 {
+		return
+	}
+	if g_ak.app == nil {
+		return
+	}
+
+	if any_fallback_frame_pending() {
+		exp := NS.Date.dateWithTimeIntervalSinceNow(0.016)
+		ev := g_ak.app->nextEventMatchingMask(AK.EventMaskAny, exp, NS.DefaultRunLoopMode, true)
+		if ev != nil {
+			handle_nsevent(ev)
+		}
+		pump_events()
+		return
+	}
+
+	if timeout_ms == 0 {
+		return
+	}
+	exp := NS.Date.distantFuture() if timeout_ms < 0 else NS.Date.dateWithTimeIntervalSinceNow(NS.TimeInterval(f64(timeout_ms) / 1000.0))
+	ev := g_ak.app->nextEventMatchingMask(AK.EventMaskAny, exp, NS.DefaultRunLoopMode, true)
+	if ev != nil {
+		handle_nsevent(ev)
+	}
+	pump_events()
+}
+
+@(private)
+backend_set_title :: proc(slot: ^Window_Slot, title: string) {
+	if slot.backend.ns_window == nil {
+		return
+	}
+	NS.scoped_autoreleasepool()
+	s := NS.to_ns_string(title)
+	defer s->release()
+	slot.backend.ns_window->setTitle(s)
+}
+
+@(private)
+backend_set_cursor :: proc(slot: ^Window_Slot, cursor: Cursor) {
+	slot.backend.cursor = cursor
+	if cur := g_ak.cursors[cursor]; cur != nil {
+		cur->set()
+	}
+}
+
+@(private)
+backend_set_min_size :: proc(slot: ^Window_Slot, width, height: i32) {
+	if slot.backend.ns_window == nil {
+		return
+	}
+	slot.backend.ns_window->setContentMinSize(NS.Size{CG.Float(max(width, 1)), CG.Float(max(height, 1))})
+}
+
+@(private)
+backend_show :: proc(slot: ^Window_Slot) {
+	if slot.backend.ns_window != nil {
+		slot.backend.ns_window->makeKeyAndOrderFront(nil)
+	}
+}
+
+@(private)
+backend_hide :: proc(slot: ^Window_Slot) {
+	if slot.backend.ns_window != nil {
+		slot.backend.ns_window->orderOut(nil)
+	}
+}
+
+@(private)
+backend_minimize :: proc(slot: ^Window_Slot) {
+	if slot.backend.ns_window != nil {
+		slot.backend.ns_window->miniaturize(nil)
+	}
+}
+
+@(private)
+backend_set_maximized :: proc(slot: ^Window_Slot, enabled: bool) {
+	if slot.backend.ns_window == nil {
+		return
+	}
+	if slot.backend.ns_window->isZoomed() != enabled {
+		slot.backend.ns_window->zoom(nil)
+	}
+}
+
+@(private)
+backend_set_fullscreen :: proc(slot: ^Window_Slot, enabled: bool) {
+	if slot.backend.ns_window == nil || slot.fullscreen == enabled {
+		return
+	}
+	slot.fullscreen = enabled
+	slot.backend.ns_window->toggleFullScreen(nil)
+}
+
+@(private)
+backend_request_frame :: proc(slot: ^Window_Slot) {
+	if slot.hidden {
+		return
+	}
+	slot.backend.frame_pending = true
+	if slot.backend.display_link != nil {
+		slot.backend.display_link->setPaused(false)
+	}
+}
+
+@(private)
+backend_native_handle :: proc(slot: ^Window_Slot) -> Native_Handle {
+	return Native_Handle{
+		display = rawptr(slot.backend.ns_window),
+		surface = rawptr(slot.backend.ns_view),
+	}
+}
+
+@(private)
+backend_clipboard_set :: proc(text: string) -> bool {
+	NS.scoped_autoreleasepool()
+	pb := AK.Pasteboard.generalPasteboard()
+	if pb == nil {
+		return false
+	}
+	pb->clearContents()
+	s := NS.to_ns_string(text)
+	defer s->release()
+	return pb->setString(s, AK.PasteboardTypeString)
+}
+
+@(private)
+backend_clipboard_get :: proc(allocator := context.allocator) -> (string, bool) {
+	NS.scoped_autoreleasepool()
+	pb := AK.Pasteboard.generalPasteboard()
+	if pb == nil {
+		return "", false
+	}
+	s := pb->stringForType(AK.PasteboardTypeString)
+	if s == nil {
+		return "", false
+	}
+	return NS.to_odin_string(s, allocator), true
+}
+
+@(private)
+backend_begin_frame :: proc(slot: ^Window_Slot, width, height: i32) -> (Frame, Error) {
+	b := &slot.backend
+	if b.ns_window == nil || b.ns_view == nil {
+		return {}, .Invalid_Window
+	}
+	if b.frame_in_use {
+		return {}, .Busy
+	}
+	if !b.wants_layer_set {
+		b.ns_view->setWantsLayer(true)
+		b.wants_layer_set = true
+	}
+	if !ensure_surfaces(b, width, height) {
+		return {}, .Present_Failed
+	}
+
+	chosen := -1
+	for i := 0; i < IOSURFACE_COUNT; i += 1 {
+		if b.surfaces[i] != nil && !bool(IOSurfaceIsInUse(b.surfaces[i])) {
+			chosen = i
+			break
+		}
+	}
+	if chosen < 0 {
+		return {}, .Busy
+	}
+
+	surf := b.surfaces[chosen]
+	if IOSurfaceLock(surf, 0, nil) != 0 {
+		return {}, .Present_Failed
+	}
+	base := IOSurfaceGetBaseAddress(surf)
+	stride := i32(IOSurfaceGetBytesPerRow(surf))
+	if base == nil || stride < width * 4 {
+		_ = IOSurfaceUnlock(surf, 0, nil)
+		return {}, .Present_Failed
+	}
+
+	b.frame_in_use = true
+	b.locked_slot = i8(chosen)
+	return Frame{
+		pixels       = ([^]u8)(base)[:int(stride) * int(height)],
+		width        = width,
+		height       = height,
+		stride_bytes = stride,
+		slot_index   = i8(chosen),
+	}, .None
+}
+
+@(private)
+backend_end_frame :: proc(slot: ^Window_Slot, frame: Frame) -> Error {
+	b := &slot.backend
+	if b.ns_window == nil || b.ns_view == nil {
+		return .Invalid_Window
+	}
+	idx := int(frame.slot_index)
+	if !b.frame_in_use || idx != int(b.locked_slot) || idx < 0 || idx >= IOSURFACE_COUNT {
+		return .Invalid_Param
+	}
+	surf := b.surfaces[idx]
+	if surf == nil || frame.width <= 0 || frame.height <= 0 {
+		return .Invalid_Param
+	}
+
+	row_bytes := int(frame.width) * 4
+	stride := int(frame.stride_bytes)
+	if stride < row_bytes || len(frame.pixels) < stride * int(frame.height) {
+		return .Invalid_Param
+	}
+	for y := 0; y < int(frame.height); y += 1 {
+		off := y * stride
+		rgba_to_xrgb8888_inplace(frame.pixels[off : off + row_bytes])
+	}
+
+	_ = IOSurfaceUnlock(surf, 0, nil)
+	b.frame_in_use = false
+	b.locked_slot = -1
+
+	layer := b.ns_view->layer()
+	if layer == nil {
+		return .Present_Failed
+	}
+
+	CA.Transaction.begin()
+	CA.Transaction.setDisableActions(true)
+	layer->setContentsScale(CG.Float(slot.scale if slot.scale > 0 else 1.0))
+	layer->setOpaque(true)
+	layer->setContents(cast(AK.id)surf)
+	CA.Transaction.commit()
+
+	backend_request_frame(slot)
+	return .None
+}
+
+@(private)
+backend_shutdown :: proc() {
+	// Preserve delegate and display link target because ObjC class registration
+	// persists for the lifetime of the process.
+	del := g_ak.delegate
+	dl_target := g_ak.dl_target
+	dl_sel := g_ak.dl_sel
+	g_ak = {}
+	g_ak.delegate = del
+	g_ak.dl_target = dl_target
+	g_ak.dl_sel = dl_sel
+}

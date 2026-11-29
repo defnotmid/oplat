@@ -1,0 +1,745 @@
+// The Metal 3 backend, after Apple's Metal documentation
+// (https://developer.apple.com/documentation/metal) and the Metal Shading
+// Language Specification, version 3.0.
+//
+// - Every texture and slab is in one residency set on the queue (macOS 15),
+//   so memory reached only through a pointer or a table is resident.
+// - The timeline is one MTLSharedEvent: each command buffer signals its point.
+// - Clip space is Metal's own +Y up (GPU_LAYOUT.md), so nothing flips.
+// - Metal orders encoders that name the same tracked texture or buffer, but
+//   not reads through the tables or pointers, so a barrier is the caller's:
+//   each encoder updates a fence of its own when done, and every encoder
+//   after a barrier waits for the fences of the encoders between the barrier
+//   before and it. Across command buffers a barrier also waits on the
+//   timeline event for the last point submitted before it was recorded.
+// - The tables (GPU_LAYOUT.md): [[buffer(1)]] is the Tables header, every
+//   field the address of one MTLResourceID per texture slot, sampled or
+//   stored, and [[buffer(2)]] the MAX_SAMPLERS samplers' IDs; each pass binds
+//   both for both stages, and each compute encoder for its kernels.
+// - Compute encoders dispatch concurrently, as Vulkan does: dispatches with
+//   no barrier between them may overlap.
+// - Objects Metal hands out autoreleased are retained while gpu holds them,
+//   so no caller needs an autorelease pool.
+package gpu
+
+import "base:intrinsics"
+import "core:fmt"
+import "core:sync"
+import CG "core:sys/darwin/CoreGraphics"
+import NS "core:sys/darwin/Foundation"
+import MTL "vendor:darwin/Metal"
+import CA "vendor:darwin/QuartzCore"
+
+Device_Backend :: struct {
+	mtl:          ^MTL.Device,
+	queue:        ^MTL.CommandQueue,
+	event:        ^MTL.SharedEvent,
+	residency:    ^MTL.ResidencySet,
+	ids:          ^MTL.Buffer, // an MTLResourceID per texture slot
+	tables:       ^MTL.Buffer, // the Tables header: ten pointers to ids
+	sampler_ids:  ^MTL.Buffer,
+	samplers:     [MAX_SAMPLERS]^MTL.SamplerState,
+	name_storage: [256]u8,
+}
+
+// GPU_LAYOUT.md's Tables struct: ten typed views, one address.
+TABLE_VIEWS :: 10
+
+Texture_Backend :: struct {
+	texture: ^MTL.Texture,
+}
+
+Slab_Backend :: struct {
+	buffer: ^MTL.Buffer,
+}
+
+Pipeline_Backend :: struct {
+	pipeline: ^MTL.RenderPipelineState,
+	depth:    ^MTL.DepthStencilState, // nil without a depth target
+	// Encoder state on Metal, set with the pipeline.
+	cull:     MTL.CullMode,
+	winding:  MTL.Winding,
+}
+
+Compute_Backend :: struct {
+	pipeline: ^MTL.ComputePipelineState,
+}
+
+Recorder_Backend :: struct {
+	cmd:       ^MTL.CommandBuffer,
+	render:    ^MTL.RenderCommandEncoder,
+	// Copies share one blit encoder, and dispatches one compute encoder, until
+	// a pass, a barrier, the other kind or the submit.
+	blit:      ^MTL.BlitCommandEncoder,
+	compute:   ^MTL.ComputeCommandEncoder,
+	// Fences, made as needed and reused from each begin: fences[:used] were
+	// updated by this command buffer's encoders, fences[epoch:used] since the
+	// last barrier, and each new encoder waits for fences[wait_from:wait_to].
+	fences:    [dynamic]^MTL.Fence,
+	used:      int,
+	epoch:     int,
+	wait_from: int,
+	wait_to:   int,
+	waited:    u64, // the timeline point this command buffer already waits for
+}
+
+MTL_FORMAT := [Format]MTL.PixelFormat {
+	.Invalid      = .Invalid,
+	.RGBA8_Unorm  = .RGBA8Unorm,
+	.BGRA8_Unorm  = .BGRA8Unorm,
+	.R8_Unorm     = .R8Unorm,
+	.R16_Float    = .R16Float,
+	.RG16_Float   = .RG16Float,
+	.RGBA16_Float = .RGBA16Float,
+	.R32_Float    = .R32Float,
+	.D32_Float    = .Depth32Float,
+}
+
+MTL_BLEND := [Blend_Factor]MTL.BlendFactor {
+	.Zero                = .Zero,
+	.One                 = .One,
+	.Src_Color           = .SourceColor,
+	.One_Minus_Src_Color = .OneMinusSourceColor,
+	.Dst_Color           = .DestinationColor,
+	.One_Minus_Dst_Color = .OneMinusDestinationColor,
+	.Src_Alpha           = .SourceAlpha,
+	.One_Minus_Src_Alpha = .OneMinusSourceAlpha,
+	.Dst_Alpha           = .DestinationAlpha,
+	.One_Minus_Dst_Alpha = .OneMinusDestinationAlpha,
+	.Src_Alpha_Saturate  = .SourceAlphaSaturated,
+}
+
+MTL_COMPARE := [Compare]MTL.CompareFunction {
+	.Always        = .Always,
+	.Greater       = .Greater,
+	.Greater_Equal = .GreaterEqual,
+}
+
+MTL_INDEX := [Index_Type]MTL.IndexType {
+	.U16 = .UInt16,
+	.U32 = .UInt32,
+}
+
+MTL_LOAD := [Load]MTL.LoadAction {
+	.Load      = .Load,
+	.Clear     = .Clear,
+	.Dont_Care = .DontCare,
+}
+
+// A CAMetalLayer, on the window's NSView or in no view. The view gets it with
+// two plain messages (setLayer:, setWantsLayer:), so gpu links no AppKit.
+Surface_Backend :: struct {
+	layer:         ^CA.MetalLayer,
+	view:          ^NS.Object, // the NSView it sits on; nil when headless
+	drawable:      ^CA.MetalDrawable, // this frame's, retained until submit
+	width, height: u32,
+}
+
+_device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
+	pool := NS.scoped_autoreleasepool()
+	_ = pool
+	d.mtl = MTL.CreateSystemDefaultDevice()
+	if d.mtl == nil do return .No_Device
+	if !d.mtl->supportsFamily(.Metal3) {
+		d.missing = "Metal3"
+		return .Missing_Feature
+	}
+	name := d.mtl->name()->odinString()
+	n := copy(d.name_storage[:], name)
+	d.name = string(d.name_storage[:n])
+	rsd := MTL.ResidencySetDescriptor.alloc()->init()
+	defer rsd->release()
+	set, err := d.mtl->newResidencySetWithDescriptor(rsd)
+	if set == nil {
+		_ = err
+		d.missing = "MTLResidencySet (macOS 15)"
+		return .Missing_Feature
+	}
+	d.residency = set
+	d.queue = d.mtl->newCommandQueue()
+	d.queue->addResidencySet(d.residency)
+	d.event = d.mtl->newSharedEvent()
+	return tables_init(d)
+}
+
+// Slot 0's texture of zeros in every texture entry, the Tables header, and
+// the samplers. All three buffers are resident with the rest.
+@(private = "file")
+tables_init :: proc(d: ^Device) -> Error {
+	n := NS.UInteger(len(d.textures))
+	d.ids = d.mtl->newBufferWithLength(n * size_of(MTL.ResourceID), {})
+	d.tables = d.mtl->newBufferWithLength(TABLE_VIEWS * size_of(u64), {})
+	d.sampler_ids = d.mtl->newBufferWithLength(MAX_SAMPLERS * size_of(MTL.ResourceID), {})
+	if d.ids == nil || d.tables == nil || d.sampler_ids == nil do return .Out_Of_Memory
+	for b in ([3]^MTL.Buffer{d.ids, d.tables, d.sampler_ids}) do d.residency->addAllocation((^MTL.Allocation)(b))
+	header := ([^]u64)(d.tables->contents())[:TABLE_VIEWS]
+	for &field in header do field = u64(d.ids->gpuAddress())
+
+	// A shared texture, so the CPU writes its zeros.
+	td := MTL.TextureDescriptor.alloc()->init()
+	defer td->release()
+	td->setTextureType(._2D)
+	td->setPixelFormat(.RGBA8Unorm)
+	td->setWidth(1)
+	td->setHeight(1)
+	td->setUsage({.ShaderRead})
+	td->setStorageMode(.Shared)
+	zero := &d.textures[0]
+	zero^ = {width = 1, height = 1, format = .RGBA8_Unorm, usage = {.Sampled}, levels = 1}
+	zero.texture = d.mtl->newTextureWithDescriptor(td)
+	if zero.texture == nil do return .Out_Of_Memory
+	texel: [4]u8
+	zero.texture->replaceRegion(MTL.Region{{0, 0, 0}, {1, 1, 1}}, 0, &texel, 4)
+	d.residency->addAllocation((^MTL.Allocation)(zero.texture))
+	ids := ([^]MTL.ResourceID)(d.ids->contents())[:n]
+	for &id in ids do id = zero.texture->gpuResourceID()
+
+	sampler_ids := ([^]MTL.ResourceID)(d.sampler_ids->contents())[:MAX_SAMPLERS]
+	for &smp, i in d.samplers {
+		desc := sampler_desc(i)
+		filter := MTL.SamplerMinMagFilter.Linear if desc.filter == .Linear else MTL.SamplerMinMagFilter.Nearest
+		address := [Address]MTL.SamplerAddressMode {
+			.Clamp  = .ClampToEdge,
+			.Repeat = .Repeat,
+		}
+		sd := MTL.SamplerDescriptor.alloc()->init()
+		defer sd->release()
+		sd->setMinFilter(filter)
+		sd->setMagFilter(filter)
+		sd->setMipFilter(.Linear)
+		sd->setSAddressMode(address[desc.address_u])
+		sd->setTAddressMode(address[desc.address_v])
+		sd->setRAddressMode(.ClampToEdge)
+		sd->setSupportArgumentBuffers(true)
+		smp = d.mtl->newSamplerStateWithDescriptor(sd)
+		if smp == nil do return .Out_Of_Memory
+		sampler_ids[i] = smp->gpuResourceID()
+	}
+	d.residency->commit()
+	return .None
+}
+
+// Points a texture slot's table entry at a texture. Called with d.mutex
+// held: the caller isn't using the slot in work still in flight.
+_table_set :: proc(d: ^Device, slot: int, row: ^Texture_Row) {
+	([^]MTL.ResourceID)(d.ids->contents())[slot] = row.texture->gpuResourceID()
+}
+
+_device_wait_idle :: proc(d: ^Device) {
+	if d.event != nil do d.event->waitUntilSignaledValue(d.timeline, max(u64))
+}
+
+_device_destroy :: proc(d: ^Device) {
+	for smp in d.samplers do if smp != nil do smp->release()
+	for b in ([3]^MTL.Buffer{d.ids, d.tables, d.sampler_ids}) do if b != nil do b->release()
+	if d.event != nil do d.event->release()
+	if d.queue != nil do d.queue->release()
+	if d.residency != nil do d.residency->release()
+	if d.mtl != nil do d.mtl->release()
+}
+
+_texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Error {
+	td := MTL.TextureDescriptor.alloc()->init()
+	defer td->release()
+	td->setTextureType(._2DMultisample if row.samples > 1 else ._2DArray if row.layers > 0 else ._2D)
+	td->setSampleCount(NS.UInteger(row.samples))
+	td->setArrayLength(NS.UInteger(max(row.layers, 1)))
+	td->setPixelFormat(MTL_FORMAT[desc.format])
+	td->setWidth(NS.UInteger(desc.width))
+	td->setHeight(NS.UInteger(desc.height))
+	td->setMipmapLevelCount(NS.UInteger(row.levels))
+	usage := MTL.TextureUsage{}
+	if .Color_Target in desc.usage || .Depth_Target in desc.usage do usage += {.RenderTarget}
+	if .Sampled in desc.usage do usage += {.ShaderRead}
+	// A writeonly uimage2D is read through a read_write view (GPU_LAYOUT.md).
+	if .Storage in desc.usage do usage += {.ShaderRead, .ShaderWrite}
+	td->setUsage(usage)
+	td->setStorageMode(.Private)
+	row.texture = d.mtl->newTextureWithDescriptor(td)
+	if row.texture == nil do return .Out_Of_Memory
+	d.residency->addAllocation((^MTL.Allocation)(row.texture))
+	d.residency->commit()
+	return .None
+}
+
+// A view of one level of `of`, every layer. It shares `of`'s memory, which
+// is resident already.
+_texture_view :: proc(d: ^Device, row: ^Texture_Row, of: ^Texture_Row, level: u32) -> Error {
+	layers := NS.UInteger(max(of.layers, 1))
+	row.texture = of.texture->newTextureViewWithPixelFormat(MTL_FORMAT[of.format], ._2DArray if of.layers > 0 else ._2D, {NS.UInteger(level), 1}, {0, layers})
+	return .None if row.texture != nil else .Out_Of_Memory
+}
+
+_texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
+	if row.texture == nil do return
+	if row.view_of == 0 {
+		d.residency->removeAllocation((^MTL.Allocation)(row.texture))
+		d.residency->commit()
+	}
+	row.texture->release()
+	row.backend = {}
+}
+
+_slab_create :: proc(d: ^Device, row: ^Slab_Row) -> Error {
+	options: MTL.ResourceOptions
+	switch row.kind {
+	case .Gpu_Only:
+		options = {.StorageModePrivate}
+	case .Cpu_Write:
+		options = {.CPUCacheModeWriteCombined} // shared, write-combined
+	case .Cpu_Read:
+		options = {} // shared, cached
+	}
+	row.buffer = d.mtl->newBufferWithLength(NS.UInteger(row.size), options)
+	if row.buffer == nil do return .Out_Of_Memory
+	row.gpu = Gpu_Ptr(row.buffer->gpuAddress())
+	if row.kind != .Gpu_Only do row.cpu = ([^]u8)(row.buffer->contents())
+	d.residency->addAllocation((^MTL.Allocation)(row.buffer))
+	d.residency->commit()
+	return .None
+}
+
+_slab_destroy :: proc(d: ^Device, row: ^Slab_Row) {
+	if row.buffer == nil do return
+	d.residency->removeAllocation((^MTL.Allocation)(row.buffer))
+	d.residency->commit()
+	row.buffer->release()
+	row.backend = {}
+	row.cpu = nil
+}
+
+@(private = "file")
+function :: proc(d: ^Device, s: Shader) -> (^MTL.Function, Error) {
+	if s.msl == "" || s.msl_entry == "" do return nil, .Bad_Shader
+	options := MTL.CompileOptions.alloc()->init()
+	defer options->release()
+	options->setLanguageVersion(._3_0)
+	source := NS.String.alloc()->initWithOdinString(s.msl)
+	defer source->release()
+	lib, err := d.mtl->newLibraryWithSource(source, options)
+	if lib == nil {
+		if err != nil do fmt.eprintln("gpu (MSL):", err->localizedDescription()->odinString())
+		return nil, .Bad_Shader
+	}
+	defer lib->release()
+	entry := NS.String.alloc()->initWithOdinString(s.msl_entry)
+	defer entry->release()
+	f := lib->newFunctionWithName(entry)
+	if f == nil do return nil, .Bad_Shader
+	return f, .None
+}
+
+_pipeline_create :: proc(d: ^Device, row: ^Pipeline_Row, desc: Graphics_Pipeline_Desc) -> Error {
+	pool := NS.scoped_autoreleasepool()
+	_ = pool
+	vs := function(d, desc.vertex) or_return
+	defer vs->release()
+	fs := function(d, desc.fragment) or_return
+	defer fs->release()
+	rpd := MTL.RenderPipelineDescriptor.alloc()->init()
+	defer rpd->release()
+	rpd->setVertexFunction(vs)
+	rpd->setFragmentFunction(fs)
+	rpd->setRasterSampleCount(NS.UInteger(row.samples))
+	for c, i in desc.colors {
+		if c.format == .Invalid do break
+		a := rpd->colorAttachments()->object(NS.UInteger(i))
+		a->setPixelFormat(MTL_FORMAT[c.format])
+		a->setBlendingEnabled(c.blend)
+		a->setSourceRGBBlendFactor(MTL_BLEND[c.src_color])
+		a->setDestinationRGBBlendFactor(MTL_BLEND[c.dst_color])
+		a->setRgbBlendOperation(.Add)
+		a->setSourceAlphaBlendFactor(MTL_BLEND[c.src_alpha])
+		a->setDestinationAlphaBlendFactor(MTL_BLEND[c.dst_alpha])
+		a->setAlphaBlendOperation(.Add)
+		write: MTL.ColorWriteMasks
+		if .R not_in c.keep do write += {.Red}
+		if .G not_in c.keep do write += {.Green}
+		if .B not_in c.keep do write += {.Blue}
+		if .A not_in c.keep do write += {.Alpha}
+		a->setWriteMask(write)
+	}
+	if desc.depth_format != .Invalid {
+		rpd->setDepthAttachmentPixelFormat(MTL_FORMAT[desc.depth_format])
+		dsd := MTL.DepthStencilDescriptor.alloc()->init()
+		defer dsd->release()
+		dsd->setDepthCompareFunction(MTL_COMPARE[desc.depth.compare])
+		dsd->setDepthWriteEnabled(desc.depth.write)
+		row.depth = d.mtl->newDepthStencilStateWithDescriptor(dsd)
+	}
+	pso, err := d.mtl->newRenderPipelineStateWithDescriptor(rpd)
+	if pso == nil {
+		if err != nil do fmt.eprintln("gpu (Metal pipeline):", err->localizedDescription()->odinString())
+		return .Bad_Pipeline
+	}
+	row.pipeline = pso
+	cull := [Cull]MTL.CullMode {
+		.None  = .None,
+		.Back  = .Back,
+		.Front = .Front,
+	}
+	row.cull = cull[desc.cull]
+	row.winding = .CounterClockwise if desc.front == .Counter_Clockwise else .Clockwise
+	return .None
+}
+
+_pipeline_destroy :: proc(d: ^Device, row: ^Pipeline_Row) {
+	if row.pipeline != nil do row.pipeline->release()
+	if row.depth != nil do row.depth->release()
+	row.backend = {}
+}
+
+_compute_create :: proc(d: ^Device, row: ^Compute_Row, desc: Compute_Pipeline_Desc) -> Error {
+	pool := NS.scoped_autoreleasepool()
+	_ = pool
+	cs := function(d, desc.shader) or_return
+	defer cs->release()
+	pso, err := d.mtl->newComputePipelineStateWithFunction(cs)
+	if pso == nil {
+		if err != nil do fmt.eprintln("gpu (Metal compute pipeline):", err->localizedDescription()->odinString())
+		return .Bad_Pipeline
+	}
+	row.pipeline = pso
+	// The device's per-axis limit, and what this kernel's registers allow in
+	// all, which can be fewer.
+	size, axes := desc.group_size, d.mtl->maxThreadsPerThreadgroup()
+	total := u64(pso->maxTotalThreadsPerThreadgroup())
+	if u64(size.x) > u64(axes.width) || u64(size.y) > u64(axes.height) || u64(size.z) > u64(axes.depth) || u64(size.x) * u64(size.y) * u64(size.z) > total {
+		fmt.eprintfln("gpu: workgroup size %v is past this kernel's limits (%v, %d threads)", size, axes, total)
+		return .Bad_Pipeline
+	}
+	return .None
+}
+
+_compute_destroy :: proc(d: ^Device, row: ^Compute_Row) {
+	if row.pipeline != nil do row.pipeline->release()
+	row.backend = {}
+}
+
+_recorder_init :: proc(r: ^Recorder) -> Error {
+	r.fences = make([dynamic]^MTL.Fence, 0, 8)
+	return .None
+}
+
+_recorder_destroy :: proc(r: ^Recorder) {
+	drop(r)
+	for f in r.fences do f->release()
+	delete(r.fences)
+}
+
+// Drops a command buffer begun and never submitted, ending its open
+// encoder: Metal asserts on one released while still encoding.
+@(private = "file")
+drop :: proc(r: ^Recorder) {
+	if r.cmd == nil do return
+	if r.render != nil {
+		r.render->endEncoding()
+		r.render->release()
+		r.render = nil
+	}
+	if r.blit != nil {
+		r.blit->endEncoding()
+		r.blit->release()
+		r.blit = nil
+	}
+	if r.compute != nil {
+		r.compute->endEncoding()
+		r.compute->release()
+		r.compute = nil
+	}
+	r.cmd->release()
+	r.cmd = nil
+}
+
+_begin :: proc(r: ^Recorder) {
+	pool := NS.scoped_autoreleasepool()
+	_ = pool
+	drop(r)
+	r.cmd = r.device.queue->commandBuffer()
+	r.cmd->retain()
+	r.used, r.epoch, r.wait_from, r.wait_to, r.waited = 0, 0, 0, 0, 0
+}
+
+// The fence the encoder ending now updates.
+@(private = "file")
+next_fence :: proc(r: ^Recorder) -> ^MTL.Fence {
+	if r.used == len(r.fences) do append(&r.fences, r.device.mtl->newFence())
+	r.used += 1
+	return r.fences[r.used - 1]
+}
+
+// The open blit encoder, or a new one that waits for the last barrier.
+@(private = "file")
+blit_encoder :: proc(r: ^Recorder) -> ^MTL.BlitCommandEncoder {
+	if r.blit == nil {
+		end_encoder(r)
+		pool := NS.scoped_autoreleasepool()
+		_ = pool
+		r.blit = r.cmd->blitCommandEncoder()
+		r.blit->retain()
+		for f in r.fences[r.wait_from:r.wait_to] do r.blit->waitForFence(f)
+	}
+	return r.blit
+}
+
+// The open compute encoder, or a new one that waits for the last barrier,
+// with the tables bound.
+@(private = "file")
+compute_encoder :: proc(r: ^Recorder) -> ^MTL.ComputeCommandEncoder {
+	if r.compute == nil {
+		end_encoder(r)
+		pool := NS.scoped_autoreleasepool()
+		_ = pool
+		r.compute = r.cmd->computeCommandEncoderWithDispatchType(.Concurrent)
+		r.compute->retain()
+		for f in r.fences[r.wait_from:r.wait_to] do r.compute->waitForFence(f)
+		MTL.ComputeCommandEncoder_setBuffer_offset_atIndex(r.compute, r.device.tables, 0, 1)
+		MTL.ComputeCommandEncoder_setBuffer_offset_atIndex(r.compute, r.device.sampler_ids, 0, 2)
+	}
+	return r.compute
+}
+
+// Ends the open blit or compute encoder, which updates a fence of its own.
+@(private = "file")
+end_encoder :: proc(r: ^Recorder) {
+	if r.blit != nil {
+		r.blit->updateFence(next_fence(r))
+		r.blit->endEncoding()
+		r.blit->release()
+		r.blit = nil
+	}
+	if r.compute != nil {
+		r.compute->updateFence(next_fence(r))
+		r.compute->endEncoding()
+		r.compute->release()
+		r.compute = nil
+	}
+}
+
+_pass_begin :: proc(r: ^Recorder, pass: Pass) {
+	pool := NS.scoped_autoreleasepool()
+	_ = pool
+	end_encoder(r)
+	d := r.device
+	rpd := MTL.RenderPassDescriptor.renderPassDescriptor()
+	for c, i in pass.colors {
+		if c.texture == 0 do break
+		tex := &d.textures[slots_check(&d.texture_slots, u32(c.texture))]
+		a := rpd->colorAttachments()->object(NS.UInteger(i))
+		a->setTexture(tex.texture)
+		a->setLevel(NS.UInteger(c.level))
+		a->setSlice(NS.UInteger(c.layer))
+		a->setLoadAction(MTL_LOAD[c.load])
+		if c.resolve != 0 {
+			a->setResolveTexture(d.textures[slots_check(&d.texture_slots, u32(c.resolve))].texture)
+			a->setStoreAction(.StoreAndMultisampleResolve if c.store == .Store else .MultisampleResolve)
+		} else {
+			a->setStoreAction(.Store if c.store == .Store else .DontCare)
+		}
+		a->setClearColor(MTL.ClearColor{f64(c.clear[0]), f64(c.clear[1]), f64(c.clear[2]), f64(c.clear[3])})
+	}
+	if pass.depth.texture != 0 {
+		tex := &d.textures[slots_check(&d.texture_slots, u32(pass.depth.texture))]
+		a := rpd->depthAttachment()
+		a->setTexture(tex.texture)
+		a->setLoadAction(MTL_LOAD[pass.depth.load])
+		a->setStoreAction(.Store if pass.depth.store == .Store else .DontCare)
+		a->setClearDepth(f64(pass.depth.clear))
+	}
+	r.render = r.cmd->renderCommandEncoderWithDescriptor(rpd)
+	r.render->retain()
+	// Both stages: a pass with no draws still loads, clears and stores its
+	// targets, which a vertex-stage wait wouldn't hold back.
+	for f in r.fences[r.wait_from:r.wait_to] do r.render->waitForFence(f, {.StageVertex, .StageFragment})
+	MTL.RenderCommandEncoder_setVertexBuffer_offset_atIndex(r.render, d.tables, 0, 1)
+	MTL.RenderCommandEncoder_setFragmentBuffer(r.render, d.tables, 0, 1)
+	MTL.RenderCommandEncoder_setVertexBuffer_offset_atIndex(r.render, d.sampler_ids, 0, 2)
+	MTL.RenderCommandEncoder_setFragmentBuffer(r.render, d.sampler_ids, 0, 2)
+}
+
+// Metal's clip space is +Y up already, its viewport's origin top left.
+_viewport :: proc(r: ^Recorder, rect: Rect) {
+	r.render->setViewport(MTL.Viewport{f64(rect.x), f64(rect.y), f64(rect.width), f64(rect.height), 0, 1})
+}
+
+_scissor :: proc(r: ^Recorder, x, y, width, height: u32) {
+	r.render->setScissorRect(MTL.ScissorRect{NS.UInteger(x), NS.UInteger(y), NS.UInteger(width), NS.UInteger(height)})
+}
+
+_pass_end :: proc(r: ^Recorder) {
+	r.render->updateFence(next_fence(r), {.StageFragment})
+	r.render->endEncoding()
+	r.render->release()
+	r.render = nil
+}
+
+// Binds the pipeline (and its depth state) when it changed, and the push
+// block for both stages.
+@(private = "file")
+bind_push :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8) {
+	if bind {
+		r.render->setRenderPipelineState(row.pipeline)
+		if row.depth != nil do r.render->setDepthStencilState(row.depth)
+		r.render->setCullMode(row.cull)
+		r.render->setFrontFacingWinding(row.winding)
+	}
+	if len(push) > 0 {
+		MTL.RenderCommandEncoder_setVertexBytes_length_atIndex(r.render, raw_data(push), NS.UInteger(len(push)), 0)
+		MTL.RenderCommandEncoder_setFragmentBytes_(r.render, raw_data(push), NS.UInteger(len(push)), 0)
+	}
+}
+
+_draw :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, vertex_count, instance_count, first_vertex, first_instance: u32) {
+	bind_push(r, row, bind, push)
+	MTL.RenderCommandEncoder_drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+		r.render, .Triangle, NS.UInteger(first_vertex), NS.UInteger(vertex_count), NS.UInteger(instance_count), NS.UInteger(first_instance))
+}
+
+_draw_indexed :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, slab: ^Slab_Row, offset: int, index_type: Index_Type, index_count, instance_count: u32, base_vertex: i32, first_instance: u32) {
+	bind_push(r, row, bind, push)
+	MTL.RenderCommandEncoder_drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
+		r.render, .Triangle, NS.UInteger(index_count), MTL_INDEX[index_type], slab.buffer, NS.UInteger(offset),
+		NS.UInteger(instance_count), NS.Integer(base_vertex), NS.UInteger(first_instance))
+}
+
+_dispatch :: proc(r: ^Recorder, row: ^Compute_Row, push: []u8, groups: [3]u32) {
+	enc := compute_encoder(r)
+	enc->setComputePipelineState(row.pipeline)
+	if len(push) > 0 do MTL.ComputeCommandEncoder_setBytes_length_atIndex(enc, raw_data(push), NS.UInteger(len(push)), 0)
+	size := row.group_size
+	enc->dispatchThreadgroups(
+		MTL.Size{NS.UInteger(groups.x), NS.UInteger(groups.y), NS.UInteger(groups.z)},
+		MTL.Size{NS.UInteger(size.x), NS.UInteger(size.y), NS.UInteger(size.z)})
+}
+
+// The CPU's writes are visible to the GPU at commit, and the GPU's to the
+// CPU once the point is done (shared memory), so a barrier with the host on
+// one side orders nothing more.
+_barrier :: proc(r: ^Recorder, before, after: Stages) {
+	if before <= {.Host} || after <= {.Host} do return
+	end_encoder(r)
+	d := r.device
+	last: u64
+	{
+		sync.guard(&d.mutex)
+		last = d.timeline
+	}
+	if last > r.waited {
+		r.cmd->encodeWaitForEvent((^MTL.Event)(d.event), last)
+		r.waited = last
+	}
+	// Two barriers with no encoder between them wait for the same fences.
+	if r.used > r.epoch do r.wait_from, r.wait_to, r.epoch = r.epoch, r.used, r.used
+}
+
+_copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Slab_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
+	row_bytes := NS.UInteger(region.width) * NS.UInteger(FORMAT_SIZE[tex.format])
+	MTL.BlitCommandEncoder_copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+		blit_encoder(r), slab.buffer, NS.UInteger(offset), row_bytes, row_bytes * NS.UInteger(region.height),
+		MTL.Size{NS.UInteger(region.width), NS.UInteger(region.height), 1}, tex.texture, NS.UInteger(region.layer), NS.UInteger(region.level),
+		MTL.Origin{NS.UInteger(region.x), NS.UInteger(region.y), 0})
+}
+
+_copy_texture_to_texture :: proc(r: ^Recorder, from: ^Texture_Row, region: Texture_Region, into: ^Texture_Row, at: Texture_Region) {
+	MTL.BlitCommandEncoder_copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+		blit_encoder(r), from.texture, NS.UInteger(region.layer), NS.UInteger(region.level), MTL.Origin{NS.UInteger(region.x), NS.UInteger(region.y), 0},
+		MTL.Size{NS.UInteger(region.width), NS.UInteger(region.height), 1},
+		into.texture, NS.UInteger(at.layer), NS.UInteger(at.level), MTL.Origin{NS.UInteger(at.x), NS.UInteger(at.y), 0})
+}
+
+_copy_buffer_to_buffer :: proc(r: ^Recorder, from: ^Slab_Row, from_at: int, into: ^Slab_Row, into_at: int, size: int) {
+	MTL.BlitCommandEncoder_copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
+		blit_encoder(r), from.buffer, NS.UInteger(from_at), into.buffer, NS.UInteger(into_at), NS.UInteger(size))
+}
+
+_copy_texture_to_buffer :: proc(r: ^Recorder, tex: ^Texture_Row, slab: ^Slab_Row, offset: int, region: Texture_Region) {
+	row_bytes := NS.UInteger(region.width) * NS.UInteger(FORMAT_SIZE[tex.format])
+	MTL.BlitCommandEncoder_copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+		blit_encoder(r), tex.texture, NS.UInteger(region.layer), NS.UInteger(region.level), MTL.Origin{NS.UInteger(region.x), NS.UInteger(region.y), 0},
+		MTL.Size{NS.UInteger(region.width), NS.UInteger(region.height), 1}, slab.buffer, NS.UInteger(offset), row_bytes, row_bytes * NS.UInteger(region.height))
+}
+
+_submit :: proc(r: ^Recorder, point: u64) {
+	d := r.device
+	end_encoder(r)
+	for i in 0 ..< r.acquired_n {
+		row := &d.surfaces[slots_check(&d.surface_slots, u32(r.acquired[i]))]
+		MTL.CommandBuffer_presentDrawable_(r.cmd, row.drawable)
+	}
+	r.cmd->encodeSignalEvent((^MTL.Event)(d.event), point)
+	r.cmd->commit()
+	r.cmd->release()
+	r.cmd = nil
+	// The command buffer holds each drawable until it is presented.
+	for i in 0 ..< r.acquired_n {
+		row := &d.surfaces[slots_check(&d.surface_slots, u32(r.acquired[i]))]
+		(^NS.Object)(row.drawable)->release()
+		row.drawable = nil
+		d.textures[slots_check(&d.texture_slots, u32(row.texture))].texture = nil
+	}
+}
+
+_wait :: proc(d: ^Device, point: u64, timeout_ns: u64) -> bool {
+	ms := max(u64) if timeout_ns == max(u64) else (timeout_ns + 999_999) / 1_000_000
+	return d.event->waitUntilSignaledValue(point, ms)
+}
+
+_completed :: proc(d: ^Device) -> u64 {
+	return d.event->signaledValue()
+}
+
+_surface_create :: proc(d: ^Device, row: ^Surface_Row, desc: Surface_Desc) -> Error {
+	pool := NS.scoped_autoreleasepool()
+	_ = pool
+	layer := CA.MetalLayer.alloc()->init() // owned: released by _surface_destroy
+	if layer == nil do return .No_Surface
+	row.layer = layer
+	layer->setDevice(d.mtl)
+	layer->setPixelFormat(.BGRA8Unorm)
+	// A window's images keep their compression; a headless surface's can be
+	// copied out (tests).
+	layer->setFramebufferOnly(!row.headless)
+	layer->setOpaque(true)
+	layer->setMaximumDrawableCount(3)
+	// During a live resize Core Animation shows the layer's last frame at
+	// the window's new size until one drawn at that size is presented,
+	// scaled by default, so the content seems to shrink and spring back;
+	// pinned at the top left, a late frame keeps its size.
+	(^CA.Layer)(layer)->setContentsGravity(CA.GravityTopLeft)
+	// Mailbox has no Metal counterpart: it waits for the display, as Fifo.
+	layer->setDisplaySyncEnabled(desc.present != .Immediate)
+	if desc.surface != nil {
+		view := (^NS.Object)(desc.surface) // an NSView; sent by selector
+		row.view = view
+		intrinsics.objc_send(nil, view, "setLayer:", layer)
+		intrinsics.objc_send(nil, view, "setWantsLayer:", NS.BOOL(true))
+	}
+	row.format = .BGRA8_Unorm
+	return .None
+}
+
+_surface_destroy :: proc(d: ^Device, row: ^Surface_Row) {
+	_device_wait_idle(d)
+	if row.drawable != nil do (^NS.Object)(row.drawable)->release()
+	// The view would otherwise keep the old layer.
+	if row.view != nil do intrinsics.objc_send(nil, row.view, "setLayer:", (^CA.Layer)(nil))
+	if row.layer != nil do (^NS.Object)(row.layer)->release()
+	row.backend = {}
+}
+
+_acquire :: proc(r: ^Recorder, row: ^Surface_Row, tex: ^Texture_Row, width, height: u32) -> (u32, bool) {
+	pool := NS.scoped_autoreleasepool()
+	_ = pool
+	if row.width != width || row.height != height {
+		row.layer->setDrawableSize(CG.Size{CG.Float(width), CG.Float(height)})
+		row.width, row.height = width, height
+	}
+	drawable := row.layer->nextDrawable()
+	if drawable == nil do return 0, false
+	(^NS.Object)(drawable)->retain()
+	row.drawable = drawable
+	tex.texture = drawable->texture()
+	// The drawable's own size: AppKit may change drawableSize during layout.
+	tex.width, tex.height, tex.format = u32(tex.texture->width()), u32(tex.texture->height()), row.format
+	return 0, true
+}

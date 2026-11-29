@@ -1,0 +1,2000 @@
+package gpu
+
+import "core:fmt"
+import "core:math"
+import "core:os"
+import "core:testing"
+
+// vendor:vulkan's procedures are globals, so these tests run one at a time:
+// make test passes -define:ODIN_TEST_THREADS=1. A lock taking turns would
+// hang every later test once one fails an assertion holding it.
+
+// A wait that fails a test instead of hanging it.
+WAIT_NS :: 10_000_000_000
+
+@(private = "file")
+CORNER :: Shader {
+	spirv       = #load("testdata/corner.vert.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/corner.vert.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+GREEN :: Shader {
+	spirv       = #load("testdata/green.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/green.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+TRI_VERT :: Shader {
+	spirv       = #load("testdata/tri.vert.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/tri.vert.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+TRI_FRAG :: Shader {
+	spirv       = #load("testdata/tri.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/tri.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+QUAD_VERT :: Shader {
+	spirv       = #load("testdata/quad.vert.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/quad.vert.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+QUAD_FRAG :: Shader {
+	spirv       = #load("testdata/quad.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/quad.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+VERTS_VERT :: Shader {
+	spirv       = #load("testdata/verts.vert.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/verts.vert.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+VERTS_FRAG :: Shader {
+	spirv       = #load("testdata/verts.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/verts.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+RECORD_FRAG :: Shader {
+	spirv       = #load("testdata/record.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/record.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+SPRITE_VERT :: Shader {
+	spirv       = #load("testdata/sprite.vert.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/sprite.vert.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+SPRITE_FRAG :: Shader {
+	spirv       = #load("testdata/sprite.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/sprite.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+SCREEN_VERT :: Shader {
+	spirv       = #load("testdata/screen.vert.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/screen.vert.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+NV12 :: Shader {
+	spirv       = #load("testdata/nv12.comp.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/nv12.comp.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+STORAGE_IMAGE :: Shader {
+	spirv       = #load("testdata/storage_image.comp.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/storage_image.comp.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+TWO_FRAG :: Shader {
+	spirv       = #load("testdata/two.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/two.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+MASK_FRAG :: Shader {
+	spirv       = #load("testdata/mask.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/mask.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+MATERIAL_VERT :: Shader {
+	spirv       = #load("testdata/material.vert.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/material.vert.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+MATERIAL_FRAG :: Shader {
+	spirv       = #load("testdata/material.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/material.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+LAYERS_VERT :: Shader {
+	spirv       = #load("testdata/layers.vert.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/layers.vert.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
+LAYERS_FRAG :: Shader {
+	spirv       = #load("testdata/layers.frag.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/layers.frag.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+// quad.vert's and quad.frag's push block; push_layout_test.odin checks it.
+Quad :: struct {
+	color:  [4]f32,
+	offset: [2]f32,
+	size:   f32,
+	depth:  f32,
+}
+
+// tri.vert's and tri.frag's push block, field for field; push_layout_test.odin
+// checks it.
+Tri :: struct {
+	color:  [4]f32,
+	offset: [2]f32,
+	size:   f32,
+}
+
+// verts.vert's pointee and the push block it shares with verts.frag.
+Vertex :: struct {
+	pos: [3]f32,
+	uv:  [2]f32,
+}
+
+Draw :: struct {
+	view_proj: matrix[4, 4]f32,
+	verts:     Gpu_Ptr,
+	tint:      [4]f32,
+}
+
+// layers.vert's and layers.frag's push block: a layer of an array, at a
+// mip level.
+Layers :: struct {
+	verts:      Gpu_Ptr,
+	tex:        Texture,
+	smp:        Sampler,
+	layer, lod: f32,
+}
+
+// material.vert's and material.frag's: a texture and a sampler handle, and
+// a tint, behind the push block's pointer.
+Material :: struct {
+	albedo: Texture,
+	smp:    Sampler,
+	tint:   [4]f32,
+}
+
+Material_Draw :: struct {
+	mat:   Gpu_Ptr,
+	verts: Gpu_Ptr,
+}
+
+// mask.frag's push block.
+Mask :: struct {
+	color: [4]f32,
+	mask:  u32,
+}
+
+// sprite.vert's and sprite.frag's push block: the vertices, and a texture
+// and the sampler to read it with.
+Sprite :: struct {
+	verts: Gpu_Ptr,
+	tex:   Texture,
+	smp:   Sampler,
+}
+
+// record.frag's pointee and push block.
+Params :: struct {
+	scale: [2]f32,
+	tint:  [4]f32,
+}
+
+Record :: struct {
+	params: Gpu_Ptr,
+}
+
+// nv12.comp's push block (oksl's port of onimite's rgba_to_nv12.comp) and
+// storage_image.comp's, each with its workgroup size.
+Nv12Push :: struct {
+	source:      Texture,
+	destination: Gpu_Ptr,
+	ky, ku, kv:  [4]i32, // R, G and B weights, then the y bias, the chroma bias, the chroma max
+	size:        [4]u32, // width, height, y_stride (bytes), uv plane offset (bytes)
+}
+Nv12Push_GROUP_SIZE :: [3]u32{8, 8, 1}
+
+StorageImageFill :: struct {
+	dst:  Texture,
+	size: [2]u32,
+	tint: [4]f32,
+}
+StorageImageFill_GROUP_SIZE :: [3]u32{8, 8, 1}
+
+W :: 64
+H :: 48
+
+@(private = "file")
+open :: proc(t: ^testing.T, d: ^Device) -> bool {
+	// OPLAT_VULKAN_LIBRARY names a Vulkan library to use instead of the
+	// loader, such as SwiftShader on the Windows VM, which has no GPU and
+	// whose loader ignores VK_DRIVER_FILES in an elevated ssh session.
+	library := os.get_env("OPLAT_VULKAN_LIBRARY", context.temp_allocator)
+	err := device_init(d, {debug = true, vulkan_library = library})
+	if err != .None {
+		testing.expectf(t, false, "device_init: %v %s", err, d.missing)
+		return false
+	}
+	fmt.printfln("gpu tests on %s%s", d.name, " (software)" if d.software else "")
+	return true
+}
+
+// Draws (optionally) over a clear, copies the target to a CPU-read slab and
+// returns its pixels. With no triangles it draws one, with push as its push
+// block. `written`: the stages in which earlier submits wrote the textures
+// the draw samples, which a barrier orders it after.
+@(private = "file")
+render :: proc(t: ^testing.T, d: ^Device, clear: [4]f32, pipeline: Graphics_Pipeline, tris: []Tri = nil, push: []u8 = nil, written: Stages = {}) -> (pixels: [W * H][4]u8, ok: bool) {
+	target, terr := texture_create(d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	testing.expect_value(t, terr, Error.None) or_return
+	defer texture_destroy(d, target)
+	slab, serr := slab_create(d, .Cpu_Read, W * H * 4)
+	testing.expect_value(t, serr, Error.None) or_return
+	defer slab_destroy(d, slab)
+	r: Recorder
+	testing.expect_value(t, recorder_init(d, &r), Error.None) or_return
+	defer recorder_destroy(&r)
+
+	begin(&r)
+	if written != {} do barrier(&r, written, {.Fragment})
+	pass := Pass{}
+	pass.colors[0] = {texture = target, load = .Clear, clear = clear}
+	pass_begin(&r, pass)
+	if pipeline != 0 && len(tris) == 0 do draw_bytes(&r, pipeline, push, 3)
+	for &tri in tris do draw(&r, pipeline, &tri, 3)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, target, slab_gpu(d, slab))
+	barrier(&r, {.Copy}, {.Host})
+	point := submit(&r)
+	testing.expect(t, wait(d, point, WAIT_NS), "wait timed out") or_return
+	testing.expect(t, done(d, point)) or_return
+	copy(([^]u8)(&pixels[0])[:size_of(pixels)], slab_cpu(d, slab))
+	return pixels, true
+}
+
+@(test)
+test_clear_readback :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pixels, ok := render(t, &d, {0, 0, 1, 1}, 0)
+	if !ok do return
+	wrong := 0
+	for p in pixels do if p != {0, 0, 255, 255} do wrong += 1
+	testing.expectf(t, wrong == 0, "%d of %d pixels aren't the clear colour; first is %v", wrong, W * H, pixels[0])
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// The corner triangle covers the top half's left part: +Y is up.
+@(test)
+test_draw_y_up :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {vertex = CORNER, fragment = GREEN, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	pixels, ok := render(t, &d, {0, 0, 1, 1}, pipeline)
+	if !ok do return
+	GREEN_PX :: [4]u8{0, 255, 0, 255}
+	BLUE_PX :: [4]u8{0, 0, 255, 255}
+	testing.expectf(t, pixels[2 * W + 2] == GREEN_PX, "top-left pixel %v, want green", pixels[2 * W + 2])
+	testing.expectf(t, pixels[(H - 3) * W + 2] == BLUE_PX, "bottom-left pixel %v, want the clear colour", pixels[(H - 3) * W + 2])
+	testing.expectf(t, pixels[(H - 3) * W + W - 3] == BLUE_PX, "bottom-right pixel %v, want the clear colour", pixels[(H - 3) * W + W - 3])
+	green := 0
+	for p in pixels do if p == GREEN_PX do green += 1
+	// Half the top half: a quarter of the target, give or take the diagonal.
+	testing.expectf(t, abs(green - W * H / 4) <= W, "%d green pixels, want about %d", green, W * H / 4)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+@(test)
+test_timeline :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	begin(&r)
+	a := submit(&r)
+	testing.expect(t, wait(&d, a, WAIT_NS))
+	begin(&r)
+	b := submit(&r)
+	testing.expect(t, b > a)
+	testing.expect(t, wait(&d, b, WAIT_NS))
+	testing.expect(t, done(&d, a) && done(&d, b))
+	testing.expect(t, done(&d, 0))
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Two triangles from one pipeline, each placed and coloured by its own push
+// block: the vertex stage reads offset and size, the fragment stage color.
+@(test)
+test_push_triangles :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	tris := []Tri {
+		{color = {1, 0, 0, 1}, offset = {-0.9, 0.1}, size = 0.8}, // the top-left quarter
+		{color = {0, 1, 0, 1}, offset = {0.1, -0.9}, size = 0.8}, // the bottom-right quarter
+	}
+	pixels, ok := render(t, &d, {0, 0, 1, 1}, pipeline, tris)
+	if !ok do return
+	RED :: [4]u8{255, 0, 0, 255}
+	GREEN_PX :: [4]u8{0, 255, 0, 255}
+	BLUE_PX :: [4]u8{0, 0, 255, 255}
+	// Clip (-0.7, 0.3) and (0.3, -0.7), inside each triangle; and the other
+	// two quarters' centres, inside neither.
+	at :: proc(p: ^[W * H][4]u8, cx, cy: f32) -> [4]u8 {
+		x := int((cx + 1) / 2 * W)
+		y := int((1 - cy) / 2 * H)
+		return p[y * W + x]
+	}
+	testing.expectf(t, at(&pixels, -0.7, 0.3) == RED, "top-left triangle %v, want red", at(&pixels, -0.7, 0.3))
+	testing.expectf(t, at(&pixels, 0.3, -0.7) == GREEN_PX, "bottom-right triangle %v, want green", at(&pixels, 0.3, -0.7))
+	testing.expectf(t, at(&pixels, 0.5, 0.5) == BLUE_PX, "top-right quarter %v, want the clear colour", at(&pixels, 0.5, 0.5))
+	testing.expectf(t, at(&pixels, -0.5, -0.5) == BLUE_PX, "bottom-left quarter %v, want the clear colour", at(&pixels, -0.5, -0.5))
+	red, green := 0, 0
+	for p in pixels {
+		if p == RED do red += 1
+		if p == GREEN_PX do green += 1
+	}
+	// Each triangle covers 0.32 of a quarter's area, 0.08 of the target.
+	want := W * H * 8 / 100
+	testing.expectf(t, abs(red - want) <= W && abs(green - want) <= W, "%d red and %d green pixels, want about %d each", red, green, want)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// A headless surface (VK_EXT_headless_surface, or a CAMetalLayer in no view):
+// three frames at one size, then three at another, so the swapchain is made
+// again and its images and semaphores rotate. Each frame draws the push
+// triangles into the acquired image and reads it back. A last frame draws
+// them into a 4x target that resolves straight into the acquired image.
+@(test)
+test_surface_headless :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	s, err := surface_create(&d, {})
+	if err == .No_Surface {
+		fmt.println("no headless surface on this device: skipped")
+		return
+	}
+	if !testing.expect_value(t, err, Error.None) do return
+	defer surface_destroy(&d, s)
+	format := surface_format(&d, s)
+	testing.expect(t, format == .BGRA8_Unorm || format == .RGBA8_Unorm)
+	pipeline, perr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = format}, {}, {}, {}}})
+	if !testing.expect_value(t, perr, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	// The bytes of an RGBA colour in the surface's format.
+	bytes :: proc(format: Format, c: [4]u8) -> [4]u8 {
+		return {c[2], c[1], c[0], c[3]} if format == .BGRA8_Unorm else c
+	}
+	tris := []Tri {
+		{color = {1, 0, 0, 1}, offset = {-0.9, 0.1}, size = 0.8},
+		{color = {0, 1, 0, 1}, offset = {0.1, -0.9}, size = 0.8},
+	}
+	sizes := [2][2]u32{{W, H}, {W / 2, H / 2}}
+	for size in sizes {
+		for frame in 0 ..< 3 {
+			begin(&r)
+			tex, ok := acquire(&r, s, size.x, size.y)
+			if !testing.expectf(t, ok, "%dx%d frame %d: no image", size.x, size.y, frame) do return
+			// The surface may set the size itself (SwiftShader's headless one is
+			// 1280x720): read back and check what was acquired.
+			w, h := texture_size(&d, tex)
+			slab, serr := slab_create(&d, .Cpu_Read, int(w * h * 4))
+			if !testing.expect_value(t, serr, Error.None) do return
+			defer slab_destroy(&d, slab)
+			pass := Pass{}
+			pass.colors[0] = {texture = tex, load = .Clear, clear = {0, 0, 1, 1}}
+			pass_begin(&r, pass)
+			for &tri in tris do draw(&r, pipeline, &tri, 3)
+			pass_end(&r)
+			barrier(&r, {.Color_Output}, {.Copy})
+			copy_texture_to_buffer(&r, tex, slab_gpu(&d, slab))
+			barrier(&r, {.Copy}, {.Host})
+			point := submit(&r)
+			if !testing.expect(t, wait(&d, point, WAIT_NS), "wait timed out") do return
+			px := ([^][4]u8)(raw_data(slab_cpu(&d, slab)))[:w * h]
+			at :: proc(px: [][4]u8, w, h: u32, cx, cy: f32) -> [4]u8 {
+				return px[u32((1 - cy) / 2 * f32(h)) * w + u32((cx + 1) / 2 * f32(w))]
+			}
+			testing.expectf(t, at(px, w, h, -0.7, 0.3) == bytes(format, {255, 0, 0, 255}), "%dx%d frame %d: top-left %v", size.x, size.y, frame, at(px, w, h, -0.7, 0.3))
+			testing.expectf(t, at(px, w, h, 0.3, -0.7) == bytes(format, {0, 255, 0, 255}), "%dx%d frame %d: bottom-right %v", size.x, size.y, frame, at(px, w, h, 0.3, -0.7))
+			testing.expectf(t, at(px, w, h, 0.5, 0.5) == bytes(format, {0, 0, 255, 255}), "%dx%d frame %d: top-right %v", size.x, size.y, frame, at(px, w, h, 0.5, 0.5))
+		}
+	}
+
+	multi, merr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = format}, {}, {}, {}}, samples = 4})
+	if !testing.expect_value(t, merr, Error.None) do return
+	defer pipeline_destroy(&d, multi)
+	begin(&r)
+	tex, ok := acquire(&r, s, W, H)
+	if !testing.expect(t, ok, "resolve frame: no image") do return
+	w, h := texture_size(&d, tex)
+	samples, terr := texture_create(&d, {width = w, height = h, format = format, usage = {.Color_Target}, samples = 4})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, samples)
+	slab, serr := slab_create(&d, .Cpu_Read, int(w * h * 4))
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, slab)
+	pass := Pass{}
+	pass.colors[0] = {texture = samples, load = .Clear, store = .Dont_Care, clear = {0, 0, 1, 1}, resolve = tex}
+	pass_begin(&r, pass)
+	for &tri in tris do draw(&r, multi, &tri, 3)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, tex, slab_gpu(&d, slab))
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, slab)))[:w * h]
+	at :: proc(px: [][4]u8, w, h: u32, cx, cy: f32) -> [4]u8 {
+		return px[u32((1 - cy) / 2 * f32(h)) * w + u32((cx + 1) / 2 * f32(w))]
+	}
+	testing.expectf(t, at(px, w, h, -0.7, 0.3) == bytes(format, {255, 0, 0, 255}), "resolve frame: top-left %v", at(px, w, h, -0.7, 0.3))
+	testing.expectf(t, at(px, w, h, 0.5, 0.5) == bytes(format, {0, 0, 255, 255}), "resolve frame: top-right %v", at(px, w, h, 0.5, 0.5))
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Indexed quads with reversed-Z depth. A near quad (0.75) and a far one
+// (0.25) overlap, drawn in both orders from 16- and 32-bit indices at offsets
+// in a CPU-written slab; the near one wins the overlap either way. A third,
+// drawn with base vertex 4, lands one unit right, as gl_VertexID includes
+// the base vertex.
+@(test)
+test_indexed_depth :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {
+		vertex = QUAD_VERT,
+		fragment = QUAD_FRAG,
+		colors = {{format = .RGBA8_Unorm}, {}, {}, {}},
+		depth_format = .D32_Float,
+		depth = {compare = .Greater, write = true},
+	})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	color, cerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, cerr, Error.None) do return
+	defer texture_destroy(&d, color)
+	depth, derr := texture_create(&d, {width = W, height = H, format = .D32_Float, usage = {.Depth_Target}})
+	if !testing.expect_value(t, derr, Error.None) do return
+	defer texture_destroy(&d, depth)
+
+	// 16-bit indices at byte 16 and 32-bit ones at byte 32: one quad, twice.
+	indices, ierr := slab_create(&d, .Cpu_Write, 64)
+	if !testing.expect_value(t, ierr, Error.None) do return
+	defer slab_destroy(&d, indices)
+	cpu := slab_cpu(&d, indices)
+	quad := [6]u32{0, 1, 2, 2, 1, 3}
+	for v, i in quad {
+		([^]u16)(&cpu[16])[i] = u16(v)
+		([^]u32)(&cpu[32])[i] = v
+	}
+	u16_at := slab_gpu(&d, indices) + 16
+	u32_at := slab_gpu(&d, indices) + 32
+
+	readback, rerr := slab_create(&d, .Cpu_Read, W * H * 4)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	near := Quad{color = {1, 0, 0, 1}, offset = {-0.8, -0.5}, size = 1.0, depth = 0.75}
+	far := Quad{color = {0, 1, 0, 1}, offset = {-0.2, -0.5}, size = 1.0, depth = 0.25}
+	shifted := Quad{color = {1, 1, 0, 1}, offset = {-1.0, 0.6}, size = 0.3, depth = 0.5}
+	RED :: [4]u8{255, 0, 0, 255}
+	GREEN_PX :: [4]u8{0, 255, 0, 255}
+	BLUE_PX :: [4]u8{0, 0, 255, 255}
+	YELLOW :: [4]u8{255, 255, 0, 255}
+	at :: proc(px: [][4]u8, cx, cy: f32) -> [4]u8 {
+		return px[int((1 - cy) / 2 * H) * W + int((cx + 1) / 2 * W)]
+	}
+	for order in 0 ..< 2 {
+		begin(&r)
+		pass := Pass{}
+		pass.colors[0] = {texture = color, load = .Clear, clear = {0, 0, 1, 1}}
+		pass.depth = {texture = depth, load = .Clear, clear = 0}
+		pass_begin(&r, pass)
+		if order == 0 {
+			draw_indexed(&r, pipeline, &near, u16_at, .U16, 6)
+			draw_indexed(&r, pipeline, &far, u32_at, .U32, 6)
+		} else {
+			draw_indexed(&r, pipeline, &far, u32_at, .U32, 6)
+			draw_indexed(&r, pipeline, &near, u16_at, .U16, 6)
+		}
+		draw_indexed(&r, pipeline, &shifted, u16_at, .U16, 6, base_vertex = 4)
+		pass_end(&r)
+		barrier(&r, {.Color_Output}, {.Copy})
+		copy_texture_to_buffer(&r, color, slab_gpu(&d, readback))
+		barrier(&r, {.Copy}, {.Host})
+		point := submit(&r)
+		if !testing.expect(t, wait(&d, point, WAIT_NS), "wait timed out") do return
+		px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
+		testing.expectf(t, at(px, 0, 0) == RED, "order %d: the overlap is %v, want the near quad", order, at(px, 0, 0))
+		testing.expectf(t, at(px, -0.6, 0) == RED, "order %d: the near quad alone is %v", order, at(px, -0.6, 0))
+		testing.expectf(t, at(px, 0.6, 0) == GREEN_PX, "order %d: the far quad alone is %v", order, at(px, 0.6, 0))
+		testing.expectf(t, at(px, 0.15, 0.75) == YELLOW, "order %d: base vertex 4 put nothing at x 0.15: %v", order, at(px, 0.15, 0.75))
+		testing.expectf(t, at(px, -0.85, 0.75) == BLUE_PX, "order %d: the base vertex didn't move the quad: %v", order, at(px, -0.85, 0.75))
+	}
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Vertices read through a pointer in the push block (oksl's readonly
+// Vertex*), indexed, with depth: a near quad and a far one pulled from one
+// CPU-written slab at byte 64, the far one by base vertex 4, and moved by a
+// column-major view_proj (x halved, then 0.25 right). The far quad is drawn
+// in a second pass that loads the first's colour and depth after a barrier,
+// and still loses the overlap. Each quad's uv is constant, picking its colour from
+// the tint, so a uv read at the wrong offset (std430's 16 for a vec2 after a
+// vec3, instead of Odin's 12) shows.
+@(test)
+test_vertex_pointer :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {
+		vertex = VERTS_VERT,
+		fragment = VERTS_FRAG,
+		colors = {{format = .RGBA8_Unorm}, {}, {}, {}},
+		depth_format = .D32_Float,
+		depth = {compare = .Greater, write = true},
+	})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	color, cerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, cerr, Error.None) do return
+	defer texture_destroy(&d, color)
+	depth, derr := texture_create(&d, {width = W, height = H, format = .D32_Float, usage = {.Depth_Target}})
+	if !testing.expect_value(t, derr, Error.None) do return
+	defer texture_destroy(&d, depth)
+
+	// Indices at byte 0, vertices at byte 64. In clip space the near quad
+	// spans x -0.8 to 0.2 and the far one -0.2 to 0.8, both y -0.5 to 0.5;
+	// view_proj takes x to x / 2 + 0.25, so the slab holds x * 2 - 0.5.
+	VERTS_AT :: 64
+	slab, serr := slab_create(&d, .Cpu_Write, VERTS_AT + 8 * size_of(Vertex))
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, slab)
+	cpu := slab_cpu(&d, slab)
+	quad := [6]u16{0, 1, 2, 2, 1, 3}
+	copy(cpu, ([^]u8)(&quad)[:size_of(quad)])
+	verts := ([^]Vertex)(&cpu[VERTS_AT])[:8]
+	model :: proc(x: f32) -> f32 {return x * 2 - 0.5}
+	quads := [2]struct {
+		x0, x1, z: f32,
+		uv:        [2]f32,
+	}{{-0.8, 0.2, 0.75, {1, 0}}, {-0.2, 0.8, 0.25, {0, 1}}}
+	for q, i in quads {
+		for c in 0 ..< 4 {
+			x := q.x1 if c & 1 != 0 else q.x0
+			y: f32 = 0.5 if c & 2 != 0 else -0.5
+			verts[i * 4 + c] = {pos = {model(x), y, q.z}, uv = q.uv}
+		}
+	}
+	args := Draw {
+		view_proj = matrix[4, 4]f32{
+			0.5, 0, 0, 0.25,
+			0, 1, 0, 0,
+			0, 0, 1, 0,
+			0, 0, 0, 1,
+		},
+		verts = slab_gpu(&d, slab) + VERTS_AT,
+		tint = {1, 1, 0, 1},
+	}
+
+	readback, rerr := slab_create(&d, .Cpu_Read, W * H * 4)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	begin(&r)
+	pass := Pass{}
+	pass.colors[0] = {texture = color, load = .Clear, clear = {0, 0, 1, 1}}
+	pass.depth = {texture = depth, load = .Clear, clear = 0}
+	pass_begin(&r, pass)
+	draw_indexed(&r, pipeline, &args, slab_gpu(&d, slab), .U16, 6)
+	pass_end(&r)
+	barrier(&r, {.Color_Output, .Depth_Output}, {.Color_Output, .Depth_Output})
+	pass.colors[0].load, pass.depth.load = .Load, .Load
+	pass_begin(&r, pass)
+	draw_indexed(&r, pipeline, &args, slab_gpu(&d, slab), .U16, 6, base_vertex = 4)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, color, slab_gpu(&d, readback))
+	barrier(&r, {.Copy}, {.Host})
+	point := submit(&r)
+	if !testing.expect(t, wait(&d, point, WAIT_NS), "wait timed out") do return
+
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
+	at :: proc(px: [][4]u8, cx, cy: f32) -> [4]u8 {
+		return px[int((1 - cy) / 2 * H) * W + int((cx + 1) / 2 * W)]
+	}
+	RED :: [4]u8{255, 0, 0, 255}
+	GREEN_PX :: [4]u8{0, 255, 0, 255}
+	BLUE_PX :: [4]u8{0, 0, 255, 255}
+	testing.expectf(t, at(px, 0, 0) == RED, "the overlap is %v, want the near quad", at(px, 0, 0))
+	testing.expectf(t, at(px, -0.6, 0) == RED, "the near quad alone is %v", at(px, -0.6, 0))
+	testing.expectf(t, at(px, 0.6, 0) == GREEN_PX, "the far quad alone is %v", at(px, 0.6, 0))
+	testing.expectf(t, at(px, -0.9, 0) == BLUE_PX, "left of both quads is %v: view_proj didn't move them", at(px, -0.9, 0))
+	testing.expectf(t, at(px, 0, 0.7) == BLUE_PX, "above both quads is %v", at(px, 0, 0.7))
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// A fragment shader reading through a pointer: record.frag's record sits at
+// byte 16 of a CPU-written slab, its tint at Odin's offset 8 (std140's would
+// be 16), and the top-left triangle takes its colour from it.
+@(test)
+test_fragment_pointer :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {vertex = CORNER, fragment = RECORD_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	RECORD_AT :: 16
+	slab, serr := slab_create(&d, .Cpu_Write, RECORD_AT + size_of(Params))
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, slab)
+	(^Params)(&slab_cpu(&d, slab)[RECORD_AT])^ = {scale = {1, 0.5}, tint = {0.2, 0.8, 0.4, 1}}
+	push := Record{params = slab_gpu(&d, slab) + RECORD_AT}
+	pixels, ok := render(t, &d, {0, 0, 1, 1}, pipeline, push = ([^]u8)(&push)[:size_of(push)])
+	if !ok do return
+	// tint.rg * scale, tint.ba: 0.2, 0.4, 0.4, 1.
+	want := [4]u8{51, 102, 102, 255}
+	got := pixels[0]
+	near := true
+	for c in 0 ..< 4 do near &&= abs(int(got[c]) - int(want[c])) <= 1
+	testing.expectf(t, near, "top-left pixel %v, want %v from the record", got, want)
+	testing.expectf(t, pixels[(H - 1) * W] == [4]u8{0, 0, 255, 255}, "bottom-left pixel %v, want the clear colour", pixels[(H - 1) * W])
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// An upload and a readback of a texture in both tables, sampled and stored:
+// copied in and out within one submit, with a barrier between the copies;
+// then copied in by one recorder's submit and out by another's, whose
+// barrier orders it after the earlier submit. The data starts at byte 256 of
+// its slab.
+@(test)
+test_upload :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	TW :: 8
+	TH :: 4
+	UP_AT :: 256
+	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Sampled, .Storage}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, tex)
+	up, uerr := slab_create(&d, .Cpu_Write, UP_AT + TW * TH * 4)
+	if !testing.expect_value(t, uerr, Error.None) do return
+	defer slab_destroy(&d, up)
+	down, derr := slab_create(&d, .Cpu_Read, TW * TH * 4)
+	if !testing.expect_value(t, derr, Error.None) do return
+	defer slab_destroy(&d, down)
+	recorders: [2]Recorder
+	for &r in recorders do if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer for &r in recorders do recorder_destroy(&r)
+
+	texels := ([^][4]u8)(&slab_cpu(&d, up)[UP_AT])[:TW * TH]
+	got := ([^][4]u8)(raw_data(slab_cpu(&d, down)))[:TW * TH]
+	for round in 0 ..< 2 {
+		for &p, i in texels do p = {u8(i), u8(255 - i), u8(i * 7 + round), 255}
+		r := &recorders[0]
+		begin(r)
+		copy_buffer_to_texture(r, slab_gpu(&d, up) + UP_AT, tex)
+		if round == 1 {
+			// The readback goes to another recorder's submit, not waited for.
+			_ = submit(r)
+			r = &recorders[1]
+			begin(r)
+		}
+		barrier(r, {.Copy}, {.Copy})
+		copy_texture_to_buffer(r, tex, slab_gpu(&d, down))
+		barrier(r, {.Copy}, {.Host})
+		if !testing.expect(t, wait(&d, submit(r), WAIT_NS), "wait timed out") do return
+		mismatch := -1
+		for p, i in got do if p != texels[i] {
+			mismatch = i
+			break
+		}
+		testing.expectf(t, mismatch < 0, "round %d: texel %d read back %v, uploaded %v", round, mismatch, got[max(mismatch, 0)], texels[max(mismatch, 0)])
+	}
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// What a sampler reads from a texture at texel coordinates (s, t), counted
+// from its top-left corner: Nearest takes the texel they fall in, Linear
+// blends the four whose centres surround them. The texture has one level.
+@(private = "file")
+reference :: proc(texels: [][4]u8, w, h: int, desc: Sampler_Desc, s, t: f32) -> [4]f32 {
+	texel :: proc(texels: [][4]u8, w, h: int, desc: Sampler_Desc, x, y: int) -> [4]f32 {
+		wrap :: proc(i, n: int, a: Address) -> int {
+			return clamp(i, 0, n - 1) if a == .Clamp else (i % n + n) % n
+		}
+		p := texels[wrap(y, h, desc.address_v) * w + wrap(x, w, desc.address_u)]
+		return {f32(p.r), f32(p.g), f32(p.b), f32(p.a)}
+	}
+	if desc.filter == .Nearest do return texel(texels, w, h, desc, int(math.floor(s)), int(math.floor(t)))
+	x, y := math.floor(s - 0.5), math.floor(t - 0.5)
+	fx, fy := s - 0.5 - x, t - 0.5 - y
+	i, j := int(x), int(y)
+	top := texel(texels, w, h, desc, i, j) * (1 - fx) + texel(texels, w, h, desc, i + 1, j) * fx
+	bottom := texel(texels, w, h, desc, i, j + 1) * (1 - fx) + texel(texels, w, h, desc, i + 1, j + 1) * fx
+	return top * (1 - fy) + bottom * fy
+}
+
+// Sampling through the tables. A 4x4 texture is drawn over the target by one
+// triangle, its uv running -1.5 to 2.5 across and -1 to 2 down: a quarter
+// texel a pixel, outside the texture on all four sides, so each sampler's
+// filter and both its address modes show. Every pixel centre is an eighth
+// of a texel past a quarter, so Nearest never reads on a texel's edge and
+// Linear's weights are eighths, and each pixel is checked against the exact
+// value its sampler reads there, rounded either way. Then the zero handle,
+// which reads zeros; a second texture, at slot 2; and that texture's handle
+// once it's destroyed, which reads zeros too.
+@(test)
+test_sampling :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {vertex = SPRITE_VERT, fragment = SPRITE_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	// device_destroy frees the textures left.
+	TW :: 4
+	TH :: 4
+	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Sampled}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	FW :: 2
+	FH :: 2
+	flat, ferr := texture_create(&d, {width = FW, height = FH, format = .RGBA8_Unorm, usage = {.Sampled}})
+	if !testing.expect_value(t, ferr, Error.None) do return
+
+	// The triangle at byte 0, the textures' texels at 64 and 128.
+	TEX_AT :: 64
+	FLAT_AT :: 128
+	slab, serr := slab_create(&d, .Cpu_Write, FLAT_AT + FW * FH * 4)
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, slab)
+	cpu := slab_cpu(&d, slab)
+	verts := ([^]Vertex)(raw_data(cpu))[:3]
+	verts[0] = {pos = {-1, -1, 0}, uv = {-1.5, 2}}
+	verts[1] = {pos = {3, -1, 0}, uv = {6.5, 2}}
+	verts[2] = {pos = {-1, 3, 0}, uv = {-1.5, -4}}
+	// Red and green ramps, and blue in a checkerboard; the second texture is
+	// one colour.
+	texels := ([^][4]u8)(&cpu[TEX_AT])[:TW * TH]
+	for &p, i in texels {
+		x, y := i % TW, i / TW
+		p = {u8(x * 85), u8(y * 85), u8(255 * ((x + y) & 1)), 255}
+	}
+	FLAT :: [4]u8{10, 200, 30, 255}
+	for &p in ([^][4]u8)(&cpu[FLAT_AT])[:FW * FH] do p = FLAT
+
+	up: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &up), Error.None) do return
+	defer recorder_destroy(&up)
+	begin(&up)
+	copy_buffer_to_texture(&up, slab_gpu(&d, slab) + TEX_AT, tex)
+	copy_buffer_to_texture(&up, slab_gpu(&d, slab) + FLAT_AT, flat)
+	// Not waited for: each render's barrier orders its draw after it.
+	_ = submit(&up)
+
+	// Every pixel `want`, or the one first differing.
+	all :: proc(pixels: ^[W * H][4]u8, want: [4]u8) -> (int, [4]u8) {
+		for p, i in pixels do if p != want do return i, p
+		return -1, want
+	}
+	sprite := Sprite{verts = slab_gpu(&d, slab)}
+	pixels, ok := render(t, &d, {0, 0, 1, 1}, pipeline, push = ([^]u8)(&sprite)[:size_of(sprite)])
+	if !ok do return
+	at, got := all(&pixels, {})
+	testing.expectf(t, at < 0, "the zero handle read %v at pixel %d, want zeros", got, at)
+
+	sprite.tex = tex
+	for filter in Filter do for address_u in Address do for address_v in Address {
+		desc := Sampler_Desc{filter, address_u, address_v}
+		sprite.smp = sampler(desc)
+		pixels, ok = render(t, &d, {0, 0, 1, 1}, pipeline, push = ([^]u8)(&sprite)[:size_of(sprite)], written = {.Copy})
+		if !ok do return
+		// The exact value, rounded either way.
+		wrong, first := 0, -1
+		want_first: [4]f32
+		for p, i in pixels {
+			want := reference(texels, TW, TH, desc, f32(i % W) / 4 + 0.125 - 6, f32(i / W) / 4 + 0.125 - 4)
+			near := true
+			for c in 0 ..< 4 do near &&= abs(f32(p[c]) - want[c]) < 1
+			if near do continue
+			if first < 0 do first, want_first = i, want
+			wrong += 1
+		}
+		testing.expectf(t, wrong == 0, "%v: %d of %d pixels off; pixel %d read %v, want %v", desc, wrong, W * H, first, pixels[max(first, 0)], want_first)
+	}
+
+	sprite.tex, sprite.smp = flat, sampler({filter = .Nearest})
+	pixels, ok = render(t, &d, {0, 0, 1, 1}, pipeline, push = ([^]u8)(&sprite)[:size_of(sprite)], written = {.Copy})
+	if !ok do return
+	at, got = all(&pixels, FLAT)
+	testing.expectf(t, at < 0, "the texture at slot 2 read %v at pixel %d, want %v", got, at, FLAT)
+	// render waited for its draw, so the texture can go.
+	texture_destroy(&d, flat)
+	pixels, ok = render(t, &d, {0, 0, 1, 1}, pipeline, push = ([^]u8)(&sprite)[:size_of(sprite)])
+	if !ok do return
+	at, got = all(&pixels, {})
+	testing.expectf(t, at < 0, "a destroyed texture's handle read %v at pixel %d, want zeros", got, at)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// onimite's rgba_to_nv12.comp as oksl ports it (nv12.comp): a frame is
+// uploaded and drawn over, then turned into NV12 planes by a dispatch that
+// reads it through the texture table and writes the planes through a
+// writeonly pointer, after a {Color_Output} -> {Compute, Copy} barrier. The
+// frame is 60x46, so the planes' 64-byte stride runs past its width and the
+// shader clamps its reads to the edge, and onimite's dispatch size leaves
+// whole workgroups outside the planes. The planes are checked byte for byte
+// against the shader's integer math run on the frame's pixels, copied out
+// beside it, with onimite's coefficients (BT.709, limited range).
+@(test)
+test_nv12 :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	tris, err := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, tris)
+	nv12, cerr := compute_pipeline_create(&d, {shader = NV12, group_size = Nv12Push_GROUP_SIZE})
+	if !testing.expect_value(t, cerr, Error.None) do return
+	defer compute_pipeline_destroy(&d, nv12)
+	FW :: 60
+	FH :: 46
+	STRIDE :: (FW + 7) &~ 7
+	PLANES :: STRIDE * FH * 3 / 2
+	PLANES_AT :: 256
+	frame, terr := texture_create(&d, {width = FW, height = FH, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, frame)
+	up, uerr := slab_create(&d, .Cpu_Write, FW * FH * 4)
+	if !testing.expect_value(t, uerr, Error.None) do return
+	defer slab_destroy(&d, up)
+	pixels, perr := slab_create(&d, .Cpu_Read, FW * FH * 4)
+	if !testing.expect_value(t, perr, Error.None) do return
+	defer slab_destroy(&d, pixels)
+	planes, plerr := slab_create(&d, .Cpu_Read, PLANES_AT + PLANES)
+	if !testing.expect_value(t, plerr, Error.None) do return
+	defer slab_destroy(&d, planes)
+	for &p, i in ([^][4]u8)(raw_data(slab_cpu(&d, up)))[:FW * FH] {
+		x, y := i % FW, i / FW
+		p = {u8(x * 4 + y), u8(y * 5), u8((x * 7 + y * 13) % 256), 255}
+	}
+	// Bytes nothing writes show as 0xA5.
+	for &b in slab_cpu(&d, planes) do b = 0xA5
+
+	q16 :: proc(x: f64) -> i32 {return i32(math.round(x * 65536))}
+	KR :: 0.2126
+	KB :: 0.0722
+	YS :: 219.0 / 255
+	CS :: 224.0 / 255
+	CB :: CS / (2 * (1 - KB))
+	CR :: CS / (2 * (1 - KR))
+	push := Nv12Push {
+		source      = frame,
+		destination = slab_gpu(&d, planes) + PLANES_AT,
+		ky          = {q16(KR * YS), q16(YS) - q16(KR * YS) - q16(KB * YS), q16(KB * YS), 16 << 16 + 1 << 15},
+		ku          = {q16(-KR * CB), -q16(-KR * CB) - q16((1 - KB) * CB), q16((1 - KB) * CB), 128 << 18 + 1 << 17},
+		kv          = {q16((1 - KR) * CR), -q16((1 - KR) * CR) - q16(-KB * CR), q16(-KB * CR), 255},
+		size        = {FW, FH, STRIDE, STRIDE * FH},
+	}
+
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	begin(&r)
+	copy_buffer_to_texture(&r, slab_gpu(&d, up), frame)
+	barrier(&r, {.Copy}, {.Color_Output})
+	pass := Pass{}
+	pass.colors[0] = {texture = frame, load = .Load}
+	pass_begin(&r, pass)
+	over := []Tri{{color = {1, 0, 0, 1}, offset = {-0.9, 0.1}, size = 0.8}, {color = {0, 1, 0, 1}, offset = {0.1, -0.9}, size = 0.8}}
+	for &tri in over do draw(&r, tris, &tri, 3)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Compute, .Copy})
+	copy_texture_to_buffer(&r, frame, slab_gpu(&d, pixels))
+	dispatch(&r, nv12, &push, (STRIDE / 8 + 7) / 8, (FH / 2 + 7) / 8)
+	barrier(&r, {.Compute, .Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, pixels)))[:FW * FH]
+	texel :: proc(px: [][4]u8, x, y: int) -> [3]i32 {
+		p := px[min(y, FH - 1) * FW + min(x, FW - 1)]
+		return {i32(p.r), i32(p.g), i32(p.b)}
+	}
+	want: [PLANES]u8
+	for y in 0 ..< FH do for x in 0 ..< STRIDE {
+		c := texel(px, x, y)
+		want[y * STRIDE + x] = u8(clamp((push.ky[0] * c.r + push.ky[1] * c.g + push.ky[2] * c.b + push.ky[3]) >> 16, 0, 255))
+	}
+	for by in 0 ..< FH / 2 do for bx in 0 ..< STRIDE / 2 {
+		s := texel(px, 2 * bx, 2 * by) + texel(px, 2 * bx + 1, 2 * by) + texel(px, 2 * bx, 2 * by + 1) + texel(px, 2 * bx + 1, 2 * by + 1)
+		at := STRIDE * FH + by * STRIDE + 2 * bx
+		want[at] = u8(clamp((push.ku[0] * s.r + push.ku[1] * s.g + push.ku[2] * s.b + push.ku[3]) >> 18, 0, push.kv[3]))
+		want[at + 1] = u8(clamp((push.kv[0] * s.r + push.kv[1] * s.g + push.kv[2] * s.b + push.ku[3]) >> 18, 0, push.kv[3]))
+	}
+	got := slab_cpu(&d, planes)
+	wrong, first := 0, -1
+	for b, i in got[PLANES_AT:] do if b != want[i] {
+		if first < 0 do first = i
+		wrong += 1
+	}
+	testing.expectf(t, wrong == 0, "%d of %d plane bytes differ; byte %d is %d, want %d", wrong, PLANES, first, got[PLANES_AT + max(first, 0)], want[max(first, 0)])
+	before := 0
+	for b in got[:PLANES_AT] do if b != 0xA5 do before += 1
+	testing.expectf(t, before == 0, "%d bytes before the planes were written", before)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// storage_image.comp writes a gradient into a storage texture through the
+// storage table (an rgba8 writeonly image2D), one invocation a texel, in
+// workgroups reaching past the texture's edge. A copy in the same submit
+// reads it out after a {Compute} -> {Copy} barrier, and a draw in the next
+// submit samples it, Nearest at each texel's centre, after a {Compute} ->
+// {Fragment} one. The copy has each texel within a level of the exact value,
+// rounded either way, and the draw has the copy's texels exactly.
+@(test)
+test_storage_image :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	fill, cerr := compute_pipeline_create(&d, {shader = STORAGE_IMAGE, group_size = StorageImageFill_GROUP_SIZE})
+	if !testing.expect_value(t, cerr, Error.None) do return
+	defer compute_pipeline_destroy(&d, fill)
+	sprites, perr := pipeline_create(&d, {vertex = SPRITE_VERT, fragment = SPRITE_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, perr, Error.None) do return
+	defer pipeline_destroy(&d, sprites)
+	image, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage, .Sampled}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, image)
+	verts, verr := slab_create(&d, .Cpu_Write, 3 * size_of(Vertex))
+	if !testing.expect_value(t, verr, Error.None) do return
+	defer slab_destroy(&d, verts)
+	// uv 0 to 1 over the target, texel for pixel.
+	v := ([^]Vertex)(raw_data(slab_cpu(&d, verts)))[:3]
+	v[0] = {pos = {-1, -1, 0}, uv = {0, 1}}
+	v[1] = {pos = {3, -1, 0}, uv = {2, 1}}
+	v[2] = {pos = {-1, 3, 0}, uv = {0, -1}}
+	readback, rerr := slab_create(&d, .Cpu_Read, W * H * 4)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, readback)
+
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	push := StorageImageFill{dst = image, size = {W, H}, tint = {1, 0.5, 0.25, 1}}
+	begin(&r)
+	dispatch(&r, fill, &push, W / 8 + 1, H / 8 + 1)
+	barrier(&r, {.Compute}, {.Copy})
+	copy_texture_to_buffer(&r, image, slab_gpu(&d, readback))
+	barrier(&r, {.Copy}, {.Host})
+	// Not waited for before the draw: its barrier orders it after.
+	filled := submit(&r)
+	sprite := Sprite{verts = slab_gpu(&d, verts), tex = image, smp = sampler({filter = .Nearest})}
+	drawn, ok := render(t, &d, {0, 0, 1, 1}, sprites, push = ([^]u8)(&sprite)[:size_of(sprite)], written = {.Compute})
+	if !ok do return
+	if !testing.expect(t, wait(&d, filled, WAIT_NS), "wait timed out") do return
+
+	copied := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
+	wrong, first := 0, -1
+	for p, i in copied {
+		x, y := i % W, i / W
+		want := [4]f32{(f32(x) + 0.5) / W * push.tint.r, (f32(y) + 0.5) / H * push.tint.g, push.tint.b, push.tint.a} * 255
+		near := true
+		for c in 0 ..< 4 do near &&= abs(f32(p[c]) - want[c]) < 1
+		if !near {
+			if first < 0 do first = i
+			wrong += 1
+		}
+	}
+	testing.expectf(t, wrong == 0, "%d of %d stored texels off; texel %d is %v", wrong, W * H, first, copied[max(first, 0)])
+	differ := 0
+	for p, i in drawn do if p != copied[i] do differ += 1
+	testing.expectf(t, differ == 0, "%d of %d drawn pixels aren't the stored texels; pixel 0 is %v, texel 0 %v", differ, W * H, drawn[0], copied[0])
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// The pixel under clip-space point (cx, cy) of a W x H target.
+@(private = "file")
+pixel_at :: proc(px: [][4]u8, cx, cy: f32) -> [4]u8 {
+	return px[int((1 - cy) / 2 * H) * W + int((cx + 1) / 2 * W)]
+}
+
+// Every channel within a level of `want`, given in 0..1.
+@(private = "file")
+near_unorm :: proc(got: [4]u8, want: [4]f32) -> bool {
+	for c in 0 ..< 4 do if abs(f32(got[c]) - want[c] * 255) > 1 do return false
+	return true
+}
+
+// Blending, per colour target. two.frag writes a triangle's colour to the
+// first target, which blends premultiplied source-over, and its channels in
+// another order to the second, which takes them unblended but keeps its
+// alpha. Two triangles overlap; where both land the second blends over what
+// the first left, as stored (8 bits), and the second target holds only the
+// later triangle's values.
+@(test)
+test_blend :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	over := Color_State{format = .RGBA8_Unorm, blend = true, src_color = .One, dst_color = .One_Minus_Src_Alpha, src_alpha = .One, dst_alpha = .One_Minus_Src_Alpha}
+	pipeline, err := pipeline_create(&d, {vertex = TRI_VERT, fragment = TWO_FRAG, colors = {over, {format = .RGBA8_Unorm, keep = {.A}}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	targets: [2]Texture
+	for &tex in targets {
+		e: Error
+		tex, e = texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+		if !testing.expect_value(t, e, Error.None) do return
+	}
+	defer for tex in targets do texture_destroy(&d, tex)
+	readback, rerr := slab_create(&d, .Cpu_Read, 2 * W * H * 4)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	CLEAR0 :: [4]f32{0, 0, 1, 1}
+	CLEAR1 :: [4]f32{0.2, 0.4, 0.6, 0.8}
+	tris := [2]Tri{{color = {0.4, 0.2, 0, 0.6}, offset = {-0.9, 0.1}, size = 0.8}, {color = {0, 0.25, 0.25, 0.5}, offset = {-0.7, 0.2}, size = 0.8}}
+	begin(&r)
+	pass := Pass{}
+	pass.colors[0] = {texture = targets[0], load = .Clear, clear = CLEAR0}
+	pass.colors[1] = {texture = targets[1], load = .Clear, clear = CLEAR1}
+	pass_begin(&r, pass)
+	for &tri in tris do draw(&r, pipeline, &tri, 3)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	for tex, i in targets do copy_texture_to_buffer(&r, tex, slab_gpu(&d, readback) + Gpu_Ptr(i * W * H * 4))
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:2 * W * H]
+	first, second := px[:W * H], px[W * H:]
+
+	// What the first target stores after blending `src` over `dst`.
+	stored :: proc(src, dst: [4]f32) -> [4]f32 {
+		v := src + dst * (1 - src.a)
+		for &c in v do c = math.round(c * 255) / 255
+		return v
+	}
+	swizzled :: proc(c: [4]f32, keep: f32) -> [4]f32 {return {c.a, c.b, c.g, keep}}
+	only_first := stored(tris[0].color, CLEAR0)
+	cases := [?]struct {
+		name:          string,
+		cx, cy:        f32,
+		want0, want1:  [4]f32,
+	} {
+		{"the first triangle alone", -0.85, 0.15, only_first, swizzled(tris[0].color, CLEAR1.a)},
+		{"both triangles", -0.6, 0.3, stored(tris[1].color, only_first), swizzled(tris[1].color, CLEAR1.a)},
+		{"the second triangle alone", -0.3, 0.45, stored(tris[1].color, CLEAR0), swizzled(tris[1].color, CLEAR1.a)},
+		{"neither", 0.5, -0.5, CLEAR0, CLEAR1},
+	}
+	for c in cases {
+		got0, got1 := pixel_at(first, c.cx, c.cy), pixel_at(second, c.cx, c.cy)
+		testing.expectf(t, near_unorm(got0, c.want0), "%s: the first target is %v, want %v", c.name, got0, c.want0 * 255)
+		testing.expectf(t, near_unorm(got1, c.want1), "%s: the second target is %v, want %v", c.name, got1, c.want1 * 255)
+	}
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Scissor rectangles, clamped to the pass: one running off the left and
+// bottom edges, one inside, and two holding no pixels, whose draws are
+// dropped. A second pass starts with its whole target again.
+@(test)
+test_scissor :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {vertex = SCREEN_VERT, fragment = GREEN, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	target, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, target)
+	readback, rerr := slab_create(&d, .Cpu_Read, 2 * W * H * 4)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	begin(&r)
+	pass := Pass{}
+	pass.colors[0] = {texture = target, load = .Clear, clear = {0, 0, 1, 1}}
+	pass_begin(&r, pass)
+	for rect in ([?]Rect{{-8, 40, 40, 100}, {40, 4, 10, 6}, {10, 10, 0, 5}, {70, 0, 5, 5}}) {
+		scissor(&r, rect)
+		draw_bytes(&r, pipeline, nil, 3)
+	}
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, target, slab_gpu(&d, readback))
+	barrier(&r, {.Copy}, {.Color_Output})
+	pass.colors[0].load = .Load
+	pass_begin(&r, pass)
+	draw_bytes(&r, pipeline, nil, 3)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, target, slab_gpu(&d, readback) + W * H * 4)
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:2 * W * H]
+	GREEN_PX :: [4]u8{0, 255, 0, 255}
+	BLUE_PX :: [4]u8{0, 0, 255, 255}
+	wrong, first := 0, -1
+	for p, i in px[:W * H] {
+		x, y := i % W, i / W
+		inside := (x < 32 && y >= 40) || (x >= 40 && x < 50 && y >= 4 && y < 10)
+		if p != (GREEN_PX if inside else BLUE_PX) {
+			if first < 0 do first = i
+			wrong += 1
+		}
+	}
+	testing.expectf(t, wrong == 0, "%d pixels wrong under the scissors; pixel (%d, %d) is %v", wrong, max(first, 0) % W, max(first, 0) / W, px[max(first, 0)])
+	whole := 0
+	for p in px[W * H:] do if p == GREEN_PX do whole += 1
+	testing.expectf(t, whole == W * H, "the second pass drew %d of %d pixels, want all", whole, W * H)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// The formats beyond RGBA8: each is cleared and drawn into, read back as it
+// stores (unorm bytes, or IEEE halves and floats exactly), then sampled,
+// Nearest, into an RGBA8 target, where its missing channels read
+// (0, 0, 0, 1).
+@(test)
+test_formats :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	sprites, serr := pipeline_create(&d, {vertex = SPRITE_VERT, fragment = SPRITE_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer pipeline_destroy(&d, sprites)
+	view, verr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, verr, Error.None) do return
+	defer texture_destroy(&d, view)
+	slab, slerr := slab_create(&d, .Cpu_Write, 3 * size_of(Vertex))
+	if !testing.expect_value(t, slerr, Error.None) do return
+	defer slab_destroy(&d, slab)
+	v := ([^]Vertex)(raw_data(slab_cpu(&d, slab)))[:3]
+	v[0] = {pos = {-1, -1, 0}, uv = {0, 1}}
+	v[1] = {pos = {3, -1, 0}, uv = {2, 1}}
+	v[2] = {pos = {-1, 3, 0}, uv = {0, -1}}
+	readback, rerr := slab_create(&d, .Cpu_Read, W * H * 8 + W * H * 4)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	// Exact in halves, and none on a unorm half step.
+	CLEAR :: [4]f32{0.25, 0.625, 0.875, 0.75}
+	tri := Tri{color = {1, 0.125, 0.375, 0.875}, offset = {-0.9, 0.1}, size = 0.8}
+	formats := [?]struct {
+		format:   Format,
+		channels: int,
+	}{{.R8_Unorm, 1}, {.R16_Float, 1}, {.RG16_Float, 2}, {.RGBA16_Float, 4}, {.R32_Float, 1}}
+	for f in formats {
+		tris, perr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = f.format}, {}, {}, {}}})
+		if !testing.expect_value(t, perr, Error.None) do return
+		defer pipeline_destroy(&d, tris)
+		tex, terr := texture_create(&d, {width = W, height = H, format = f.format, usage = {.Color_Target, .Sampled}})
+		if !testing.expect_value(t, terr, Error.None) do return
+		defer texture_destroy(&d, tex)
+		begin(&r)
+		pass := Pass{}
+		pass.colors[0] = {texture = tex, load = .Clear, clear = CLEAR}
+		pass_begin(&r, pass)
+		draw(&r, tris, &tri, 3)
+		pass_end(&r)
+		barrier(&r, {.Color_Output}, {.Copy, .Fragment})
+		copy_texture_to_buffer(&r, tex, slab_gpu(&d, readback))
+		pass.colors[0] = {texture = view, load = .Clear}
+		pass_begin(&r, pass)
+		sprite := Sprite{verts = slab_gpu(&d, slab), tex = tex, smp = sampler({filter = .Nearest})}
+		draw(&r, sprites, &sprite, 3)
+		pass_end(&r)
+		barrier(&r, {.Color_Output}, {.Copy})
+		copy_texture_to_buffer(&r, view, slab_gpu(&d, readback) + W * H * 8)
+		barrier(&r, {.Copy}, {.Host})
+		if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+
+		bytes := slab_cpu(&d, readback)
+		viewed := ([^][4]u8)(&bytes[W * H * 8])[:W * H]
+		size := int(FORMAT_SIZE[f.format])
+		for p in ([?][2]f32{{-0.85, 0.15}, {0.5, -0.5}}) {
+			want := tri.color if p.x < 0 else CLEAR
+			i := int((1 - p.y) / 2 * H) * W + int((p.x + 1) / 2 * W)
+			texel := bytes[i * size:][:size]
+			for c in 0 ..< f.channels {
+				if f.format == .R8_Unorm {
+					testing.expectf(t, abs(f32(texel[c]) - want[c] * 255) <= 1, "%v at %v: stored %d, want %v", f.format, p, texel[c], want[c] * 255)
+				} else if f.format == .R32_Float {
+					got := (^f32)(&texel[0])^
+					testing.expectf(t, got == want[c], "%v at %v: stored %v, want %v", f.format, p, got, want[c])
+				} else {
+					half := (^u16)(&texel[2 * c])^
+					testing.expectf(t, half == transmute(u16)f16(want[c]), "%v at %v: channel %d stored %4x, want %4x", f.format, p, c, half, transmute(u16)f16(want[c]))
+				}
+			}
+			sampled := [4]f32{0, 0, 0, 1}
+			for c in 0 ..< f.channels do sampled[c] = want[c]
+			testing.expectf(t, near_unorm(viewed[i], sampled), "%v at %v: sampled %v, want %v", f.format, p, viewed[i], sampled * 255)
+		}
+	}
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Mip levels: a 32x24 texture's three levels, each cleared by a pass into
+// that level, then a region of level 1 and the whole of level 2 uploaded;
+// each level read back on its own. Then the texture is sampled at two
+// texels a pixel, which is level 1, and wraps (Nearest, Repeat), so each
+// pixel takes level 1's texel at its centre.
+@(test)
+test_mips :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	TW :: 32
+	TH :: 24
+	testing.expect_value(t, level_count(TW, TH), 6)
+	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}, levels = 3})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, tex)
+	sprites, serr := pipeline_create(&d, {vertex = SPRITE_VERT, fragment = SPRITE_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer pipeline_destroy(&d, sprites)
+	view, verr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, verr, Error.None) do return
+	defer texture_destroy(&d, view)
+
+	// Uploads: level 1's region at byte 64, level 2's whole at 256; the
+	// triangle's vertices at 0.
+	RX, RY, RW, RH :: 4, 2, 6, 4
+	up, uerr := slab_create(&d, .Cpu_Write, 256 + 8 * 6 * 4)
+	if !testing.expect_value(t, uerr, Error.None) do return
+	defer slab_destroy(&d, up)
+	cpu := slab_cpu(&d, up)
+	region := ([^][4]u8)(&cpu[64])[:RW * RH]
+	for &p, i in region do p = {u8(100 + i), 50, u8(i * 9), 255}
+	level2 := ([^][4]u8)(&cpu[256])[:8 * 6]
+	for &p, i in level2 do p = {u8(i * 5), u8(200 - i), 7, 255}
+	v := ([^]Vertex)(raw_data(cpu))[:3]
+	v[0] = {pos = {-1, -1, 0}, uv = {0, 4}}
+	v[1] = {pos = {3, -1, 0}, uv = {8, 4}}
+	v[2] = {pos = {-1, 3, 0}, uv = {0, -4}}
+	// Each level back at its own offset, then the sampled view.
+	offsets := [3]int{0, TW * TH * 4, TW * TH * 4 + 16 * 12 * 4}
+	VIEW_AT :: TW * TH * 4 + 16 * 12 * 4 + 8 * 6 * 4
+	down, derr := slab_create(&d, .Cpu_Read, VIEW_AT + W * H * 4)
+	if !testing.expect_value(t, derr, Error.None) do return
+	defer slab_destroy(&d, down)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	colors := [3][4]f32{{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}}
+	begin(&r)
+	for l in 0 ..< 3 {
+		pass := Pass{}
+		pass.colors[0] = {texture = tex, level = u32(l), load = .Clear, clear = colors[l]}
+		pass_begin(&r, pass)
+		pass_end(&r)
+	}
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_buffer_to_texture(&r, slab_gpu(&d, up) + 64, tex, {level = 1, x = RX, y = RY, width = RW, height = RH})
+	copy_buffer_to_texture(&r, slab_gpu(&d, up) + 256, tex, {level = 2})
+	barrier(&r, {.Copy}, {.Copy, .Fragment})
+	for l in 0 ..< 3 do copy_texture_to_buffer(&r, tex, slab_gpu(&d, down) + Gpu_Ptr(offsets[l]), {level = u32(l)})
+	pass := Pass{}
+	pass.colors[0] = {texture = view, load = .Clear}
+	pass_begin(&r, pass)
+	sprite := Sprite{verts = slab_gpu(&d, up), tex = tex, smp = sampler({filter = .Nearest, address_u = .Repeat, address_v = .Repeat})}
+	draw(&r, sprites, &sprite, 3)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, view, slab_gpu(&d, down) + VIEW_AT)
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+
+	bytes := slab_cpu(&d, down)
+	// What level l holds at (x, y).
+	want :: proc(l, x, y: int, region, level2: [][4]u8, colors: [3][4]f32) -> [4]u8 {
+		if l == 2 do return level2[y * 8 + x]
+		if l == 1 && x >= RX && x < RX + RW && y >= RY && y < RY + RH do return region[(y - RY) * RW + x - RX]
+		c := colors[l] * 255
+		return {u8(c.r), u8(c.g), u8(c.b), u8(c.a)}
+	}
+	sizes := [3][2]int{{TW, TH}, {16, 12}, {8, 6}}
+	for l in 0 ..< 3 {
+		got := ([^][4]u8)(&bytes[offsets[l]])[:sizes[l].x * sizes[l].y]
+		wrong := 0
+		for p, i in got do if p != want(l, i % sizes[l].x, i / sizes[l].x, region, level2, colors) do wrong += 1
+		testing.expectf(t, wrong == 0, "level %d: %d of %d texels wrong", l, wrong, len(got))
+	}
+	viewed := ([^][4]u8)(&bytes[VIEW_AT])[:W * H]
+	wrong, first := 0, -1
+	for p, i in viewed {
+		w := want(1, i % W % 16, i / W % 12, region, level2, colors)
+		near := true
+		for c in 0 ..< 4 do near &&= abs(int(p[c]) - int(w[c])) <= 1
+		if !near {
+			if first < 0 do first = i
+			wrong += 1
+		}
+	}
+	testing.expectf(t, wrong == 0, "%d of %d sampled pixels aren't level 1's; pixel %d is %v", wrong, W * H, first, viewed[max(first, 0)])
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// 4x multisampling, as o3d's glass path uses it: a first pass draws the near
+// quad into 4x colour and depth targets and stores both, then a second
+// loads them, draws the far quad, which overlaps, and resolves the colour,
+// keeping neither's samples. Inside, the resolve is exactly the quads'
+// colours, the near one winning the overlap through the loaded depth; along
+// an edge that cuts pixels, it blends with the clear.
+@(test)
+test_msaa :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {
+		vertex = QUAD_VERT,
+		fragment = QUAD_FRAG,
+		colors = {{format = .RGBA8_Unorm}, {}, {}, {}},
+		depth_format = .D32_Float,
+		depth = {compare = .Greater, write = true},
+		samples = 4,
+	})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	color, cerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}, samples = 4})
+	if !testing.expect_value(t, cerr, Error.None) do return
+	defer texture_destroy(&d, color)
+	depth, derr := texture_create(&d, {width = W, height = H, format = .D32_Float, usage = {.Depth_Target}, samples = 4})
+	if !testing.expect_value(t, derr, Error.None) do return
+	defer texture_destroy(&d, depth)
+	resolved, rerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer texture_destroy(&d, resolved)
+	indices, ierr := slab_create(&d, .Cpu_Write, 16)
+	if !testing.expect_value(t, ierr, Error.None) do return
+	defer slab_destroy(&d, indices)
+	quad := [6]u16{0, 1, 2, 2, 1, 3}
+	copy(slab_cpu(&d, indices), ([^]u8)(&quad)[:size_of(quad)])
+	readback, berr := slab_create(&d, .Cpu_Read, W * H * 4)
+	if !testing.expect_value(t, berr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	// The near quad's left edge, clip x -0.8, is pixel x 6.4.
+	near := Quad{color = {1, 0, 0, 1}, offset = {-0.8, -0.5}, size = 1.0, depth = 0.75}
+	far := Quad{color = {0, 1, 0, 1}, offset = {-0.2, -0.5}, size = 1.0, depth = 0.25}
+	begin(&r)
+	pass := Pass{}
+	pass.colors[0] = {texture = color, load = .Clear, store = .Store, clear = {0, 0, 1, 1}}
+	pass.depth = {texture = depth, load = .Clear, store = .Store, clear = 0}
+	pass_begin(&r, pass)
+	draw_indexed(&r, pipeline, &near, slab_gpu(&d, indices), .U16, 6)
+	pass_end(&r)
+	barrier(&r, {.Color_Output, .Depth_Output}, {.Color_Output, .Depth_Output})
+	pass.colors[0] = {texture = color, load = .Load, store = .Dont_Care, resolve = resolved}
+	pass.depth = {texture = depth, load = .Load, store = .Dont_Care}
+	pass_begin(&r, pass)
+	draw_indexed(&r, pipeline, &far, slab_gpu(&d, indices), .U16, 6)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, resolved, slab_gpu(&d, readback))
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
+	RED :: [4]u8{255, 0, 0, 255}
+	GREEN_PX :: [4]u8{0, 255, 0, 255}
+	BLUE_PX :: [4]u8{0, 0, 255, 255}
+	testing.expectf(t, pixel_at(px, 0, 0) == RED, "the overlap is %v, want the near quad", pixel_at(px, 0, 0))
+	testing.expectf(t, pixel_at(px, -0.6, 0) == RED, "the near quad alone is %v", pixel_at(px, -0.6, 0))
+	testing.expectf(t, pixel_at(px, 0.6, 0) == GREEN_PX, "the far quad alone is %v", pixel_at(px, 0.6, 0))
+	testing.expectf(t, pixel_at(px, -0.95, 0) == BLUE_PX, "left of both quads is %v", pixel_at(px, -0.95, 0))
+	edge := px[(H / 2) * W + 6]
+	testing.expectf(t, edge.r > 20 && edge.r < 235 && edge.b > 20 && edge.b < 235 && int(edge.r) + int(edge.b) >= 254 && edge.g == 0, "the near quad's edge pixel is %v, want red and blue blended", edge)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// gl_SampleMask, and samples kept from one pass to the next. A 4x target is
+// cleared black and a white screen drawn to sample 0 only, then stored and
+// resolved; a second pass loads the samples and draws to sample 1. The
+// resolves read a quarter, then a half, white everywhere, wherever each API
+// puts its samples.
+@(test)
+test_sample_mask :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {vertex = SCREEN_VERT, fragment = MASK_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}, samples = 4})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	color, cerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}, samples = 4})
+	if !testing.expect_value(t, cerr, Error.None) do return
+	defer texture_destroy(&d, color)
+	resolved, rerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer texture_destroy(&d, resolved)
+	readback, berr := slab_create(&d, .Cpu_Read, 2 * W * H * 4)
+	if !testing.expect_value(t, berr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	begin(&r)
+	pass := Pass{}
+	pass.colors[0] = {texture = color, load = .Clear, store = .Store, clear = {0, 0, 0, 1}, resolve = resolved}
+	for bit, i in ([2]u32{0b0001, 0b0010}) {
+		if i == 1 {
+			barrier(&r, {.Color_Output, .Copy}, {.Color_Output})
+			pass.colors[0].load = .Load
+		}
+		pass_begin(&r, pass)
+		m := Mask{color = {1, 1, 1, 1}, mask = bit}
+		draw(&r, pipeline, &m, 3)
+		pass_end(&r)
+		barrier(&r, {.Color_Output}, {.Copy})
+		copy_texture_to_buffer(&r, resolved, slab_gpu(&d, readback) + Gpu_Ptr(i * W * H * 4))
+	}
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:2 * W * H]
+	for want, i in ([2]f32{0.25, 0.5}) {
+		wrong, first := 0, -1
+		for p, j in px[i * W * H:][:W * H] {
+			if !near_unorm(p, {want, want, want, 1}) {
+				if first < 0 do first = j
+				wrong += 1
+			}
+		}
+		testing.expectf(t, wrong == 0, "pass %d: %d of %d pixels aren't %v white; pixel %d is %v", i, wrong, W * H, want, first, px[i * W * H + max(first, 0)])
+	}
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// viewport: the corner triangle (the top half's left part of clip space)
+// drawn into the target's top-left quarter, then its bottom-right quarter,
+// still +Y up in each; nothing lands outside them.
+@(test)
+test_viewport :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {vertex = CORNER, fragment = GREEN, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	target, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, target)
+	readback, berr := slab_create(&d, .Cpu_Read, W * H * 4)
+	if !testing.expect_value(t, berr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	begin(&r)
+	pass := Pass{}
+	pass.colors[0] = {texture = target, load = .Clear, clear = {0, 0, 1, 1}}
+	pass_begin(&r, pass)
+	for rect in ([2]Rect{{0, 0, W / 2, H / 2}, {W / 2, H / 2, W / 2, H / 2}}) {
+		viewport(&r, rect)
+		draw_bytes(&r, pipeline, nil, 3)
+	}
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, target, slab_gpu(&d, readback))
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
+	GREEN_PX :: [4]u8{0, 255, 0, 255}
+	BLUE_PX :: [4]u8{0, 0, 255, 255}
+	// In each quarter: its top-left pixel inside, its bottom-left and
+	// top-right outside, as test_draw_y_up checks the whole target.
+	at :: proc(px: [][4]u8, x, y: int) -> [4]u8 {return px[y * W + x]}
+	for q in ([2][2]int{{0, 0}, {W / 2, H / 2}}) {
+		testing.expectf(t, at(px, q.x + 1, q.y + 1) == GREEN_PX, "quarter %v: top-left %v, want green", q, at(px, q.x + 1, q.y + 1))
+		testing.expectf(t, at(px, q.x + 1, q.y + H / 2 - 2) == BLUE_PX, "quarter %v: bottom-left %v, want the clear colour", q, at(px, q.x + 1, q.y + H / 2 - 2))
+		testing.expectf(t, at(px, q.x + W / 2 - 2, q.y + H / 4 - 2) == BLUE_PX, "quarter %v: right of the triangle %v, want the clear colour", q, at(px, q.x + W / 2 - 2, q.y + H / 4 - 2))
+	}
+	green := 0
+	for p, i in px {
+		if p != GREEN_PX do continue
+		green += 1
+		x, y := i % W, i / W
+		inside := (x < W / 2 && y < H / 2) || (x >= W / 2 && y >= H / 2)
+		if !inside do testing.expectf(t, false, "pixel (%d, %d) green outside the viewports", x, y)
+	}
+	// Each viewport's triangle is a quarter of its quarter, give or take.
+	testing.expectf(t, abs(green - W * H / 8) <= W, "%d green pixels, want about %d", green, W * H / 8)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Face culling. tri.vert's triangles go round counter-clockwise as clip
+// space has them, +Y up (corner, along +X, along +Y): front-facing with the
+// default front, so culling backs keeps them and culling fronts drops them,
+// and with Clockwise fronts culling backs drops them.
+@(test)
+test_cull :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	cases := [?]struct {
+		cull:    Cull,
+		front:   Winding,
+		visible: bool,
+	}{{.None, .Counter_Clockwise, true}, {.Back, .Counter_Clockwise, true}, {.Front, .Counter_Clockwise, false}, {.Back, .Clockwise, false}, {.Front, .Clockwise, true}}
+	tris := []Tri{{color = {1, 0, 0, 1}, offset = {-0.9, 0.1}, size = 0.8}}
+	for c in cases {
+		pipeline, err := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}, cull = c.cull, front = c.front})
+		if !testing.expect_value(t, err, Error.None) do return
+		defer pipeline_destroy(&d, pipeline)
+		pixels, ok := render(t, &d, {0, 0, 1, 1}, pipeline, tris)
+		if !ok do return
+		got := pixel_at(pixels[:], -0.7, 0.3)
+		want := [4]u8{255, 0, 0, 255} if c.visible else [4]u8{0, 0, 255, 255}
+		testing.expectf(t, got == want, "cull %v, front %v: the triangle's pixel is %v, want %v", c.cull, c.front, got, want)
+	}
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// 2D arrays: a 16x12 texture of 2 layers and 2 levels, each (level, layer)
+// cleared by a pass into it, a region of (level 0, layer 1) uploaded, each
+// read back on its own, then sampled as a texture2DArray (layers.frag) at a
+// layer and an explicit level, texel for pixel.
+@(test)
+test_arrays :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	TW :: 16
+	TH :: 12
+	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}, levels = 2, layers = 2})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, tex)
+	pipeline, perr := pipeline_create(&d, {vertex = LAYERS_VERT, fragment = LAYERS_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, perr, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	views: [2]Texture
+	for &v, i in views {
+		e: Error
+		v, e = texture_create(&d, {width = TW >> uint(i), height = TH >> uint(i), format = .RGBA8_Unorm, usage = {.Color_Target}})
+		if !testing.expect_value(t, e, Error.None) do return
+	}
+	defer for v in views do texture_destroy(&d, v)
+	RX, RY, RW, RH :: 3, 2, 5, 4
+	up, uerr := slab_create(&d, .Cpu_Write, 64 + RW * RH * 4)
+	if !testing.expect_value(t, uerr, Error.None) do return
+	defer slab_destroy(&d, up)
+	cpu := slab_cpu(&d, up)
+	v := ([^]Vertex)(raw_data(cpu))[:3]
+	v[0] = {pos = {-1, -1, 0}, uv = {0, 1}}
+	v[1] = {pos = {3, -1, 0}, uv = {2, 1}}
+	v[2] = {pos = {-1, 3, 0}, uv = {0, -1}}
+	region := ([^][4]u8)(&cpu[64])[:RW * RH]
+	for &p, i in region do p = {u8(10 * i), 99, u8(255 - i), 255}
+	// (level, layer) at level * 2 + layer.
+	colors := [4][4]f32{{1, 0, 0, 1}, {0, 1, 0, 1}, {1, 1, 0, 1}, {0, 1, 1, 1}}
+	sizes := [2][2]int{{TW, TH}, {TW / 2, TH / 2}}
+	offsets := [4]int{0, TW * TH * 4, 2 * TW * TH * 4, 2 * TW * TH * 4 + TW * TH}
+	VIEWS_AT :: 2 * TW * TH * 4 + 2 * TW * TH
+	down, derr := slab_create(&d, .Cpu_Read, VIEWS_AT + TW * TH * 4 + TW * TH)
+	if !testing.expect_value(t, derr, Error.None) do return
+	defer slab_destroy(&d, down)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	begin(&r)
+	for level in 0 ..< 2 do for layer in 0 ..< 2 {
+		pass := Pass{}
+		pass.colors[0] = {texture = tex, level = u32(level), layer = u32(layer), load = .Clear, clear = colors[level * 2 + layer]}
+		pass_begin(&r, pass)
+		pass_end(&r)
+	}
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_buffer_to_texture(&r, slab_gpu(&d, up) + 64, tex, {layer = 1, x = RX, y = RY, width = RW, height = RH})
+	barrier(&r, {.Copy}, {.Copy, .Fragment})
+	for level in 0 ..< 2 do for layer in 0 ..< 2 do copy_texture_to_buffer(&r, tex, slab_gpu(&d, down) + Gpu_Ptr(offsets[level * 2 + layer]), {level = u32(level), layer = u32(layer)})
+	// Layer 1 at level 0, then layer 0 at level 1, each into a target its size.
+	reads := [2][2]f32{{1, 0}, {0, 1}}
+	for read, i in reads {
+		pass := Pass{}
+		pass.colors[0] = {texture = views[i], load = .Clear}
+		pass_begin(&r, pass)
+		push := Layers{verts = slab_gpu(&d, up), tex = tex, smp = sampler({filter = .Nearest}), layer = read[0], lod = read[1]}
+		draw(&r, pipeline, &push, 3)
+		pass_end(&r)
+	}
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, views[0], slab_gpu(&d, down) + VIEWS_AT)
+	copy_texture_to_buffer(&r, views[1], slab_gpu(&d, down) + VIEWS_AT + TW * TH * 4)
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+
+	bytes := slab_cpu(&d, down)
+	want :: proc(level, layer, x, y: int, colors: [4][4]f32, region: [][4]u8) -> [4]u8 {
+		if level == 0 && layer == 1 && x >= RX && x < RX + RW && y >= RY && y < RY + RH do return region[(y - RY) * RW + x - RX]
+		c := colors[level * 2 + layer] * 255
+		return {u8(c.r), u8(c.g), u8(c.b), u8(c.a)}
+	}
+	for level in 0 ..< 2 do for layer in 0 ..< 2 {
+		size := sizes[level]
+		got := ([^][4]u8)(&bytes[offsets[level * 2 + layer]])[:size.x * size.y]
+		wrong := 0
+		for p, i in got do if p != want(level, layer, i % size.x, i / size.x, colors, region) do wrong += 1
+		testing.expectf(t, wrong == 0, "level %d layer %d: %d of %d texels wrong", level, layer, wrong, len(got))
+	}
+	for read, i in reads {
+		size := sizes[i]
+		at := VIEWS_AT + (0 if i == 0 else TW * TH * 4)
+		got := ([^][4]u8)(&bytes[at])[:size.x * size.y]
+		wrong := 0
+		for p, j in got do if p != want(int(read[1]), int(read[0]), j % size.x, j / size.x, colors, region) do wrong += 1
+		testing.expectf(t, wrong == 0, "sampling layer %v at level %v: %d of %d pixels wrong", read[0], read[1], wrong, len(got))
+	}
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// A mip chain built level by level, as ovg's and o3d's mip passes do: each
+// pass renders into level l of a texture while sampling a view of level l-1
+// alone (texture_view), Linear at the centre of each 2x2 block, so each
+// level is the one before box-filtered. Levels 1 and 2 are checked against
+// that filter run on the level before as read back.
+@(test)
+test_texture_view :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	TW :: 32
+	TH :: 24
+	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}, levels = 3})
+	if !testing.expect_value(t, terr, Error.None) do return
+	levels: [2]Texture
+	for &v, i in levels {
+		e: Error
+		v, e = texture_view(&d, tex, u32(i))
+		if !testing.expect_value(t, e, Error.None) do return
+		w, h := texture_size(&d, v)
+		testing.expectf(t, w == TW >> uint(i) && h == TH >> uint(i), "view of level %d is %dx%d", i, w, h)
+	}
+	sprites, serr := pipeline_create(&d, {vertex = SPRITE_VERT, fragment = SPRITE_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer pipeline_destroy(&d, sprites)
+	up, uerr := slab_create(&d, .Cpu_Write, 64 + TW * TH * 4)
+	if !testing.expect_value(t, uerr, Error.None) do return
+	defer slab_destroy(&d, up)
+	cpu := slab_cpu(&d, up)
+	v := ([^]Vertex)(raw_data(cpu))[:3]
+	v[0] = {pos = {-1, -1, 0}, uv = {0, 1}}
+	v[1] = {pos = {3, -1, 0}, uv = {2, 1}}
+	v[2] = {pos = {-1, 3, 0}, uv = {0, -1}}
+	base := ([^][4]u8)(&cpu[64])[:TW * TH]
+	for &p, i in base {
+		x, y := i % TW, i / TW
+		p = {u8(x * 8), u8(y * 10), u8((x * 37 + y * 91) % 256), 255}
+	}
+	offsets := [3]int{0, TW * TH * 4, TW * TH * 4 + 16 * 12 * 4}
+	down, derr := slab_create(&d, .Cpu_Read, offsets[2] + 8 * 6 * 4)
+	if !testing.expect_value(t, derr, Error.None) do return
+	defer slab_destroy(&d, down)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	begin(&r)
+	copy_buffer_to_texture(&r, slab_gpu(&d, up) + 64, tex)
+	barrier(&r, {.Copy}, {.Fragment})
+	for l in 1 ..< 3 {
+		pass := Pass{}
+		pass.colors[0] = {texture = tex, level = u32(l), load = .Dont_Care}
+		pass_begin(&r, pass)
+		sprite := Sprite{verts = slab_gpu(&d, up), tex = levels[l - 1], smp = sampler({})}
+		draw(&r, sprites, &sprite, 3)
+		pass_end(&r)
+		barrier(&r, {.Color_Output}, {.Fragment, .Copy})
+	}
+	for l in 0 ..< 3 do copy_texture_to_buffer(&r, tex, slab_gpu(&d, down) + Gpu_Ptr(offsets[l]), {level = u32(l)})
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+
+	bytes := slab_cpu(&d, down)
+	for l in 1 ..< 3 {
+		pw, ph := TW >> uint(l - 1), TH >> uint(l - 1)
+		prev := ([^][4]u8)(&bytes[offsets[l - 1]])[:pw * ph]
+		got := ([^][4]u8)(&bytes[offsets[l]])[:pw * ph / 4]
+		wrong, first := 0, -1
+		for p, i in got {
+			x, y := i % (pw / 2), i / (pw / 2)
+			sum: [4]f32
+			for dy in 0 ..< 2 do for dx in 0 ..< 2 {
+				q := prev[(2 * y + dy) * pw + 2 * x + dx]
+				sum += {f32(q.r), f32(q.g), f32(q.b), f32(q.a)}
+			}
+			near := true
+			for c in 0 ..< 4 do near &&= abs(f32(p[c]) - sum[c] / 4) <= 1
+			if !near {
+				if first < 0 do first = i
+				wrong += 1
+			}
+		}
+		testing.expectf(t, wrong == 0, "level %d: %d of %d texels aren't the level before box-filtered; texel %d is %v", l, wrong, len(got), first, got[max(first, 0)])
+	}
+	// The views go first; device_destroy would free them before the texture too.
+	for v in levels do texture_destroy(&d, v)
+	texture_destroy(&d, tex)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Handles behind a pointer (GPU_LAYOUT.md): material.frag reads its
+// texture, its sampler and a tint from a Material through the push block's
+// pointer, at a constant index. Two Materials sit in one slab, each with its
+// own texture; the draw's pointer is at the second, whose texture, sampled
+// texel for pixel with Nearest and tinted, is what lands.
+@(test)
+test_material :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	pipeline, err := pipeline_create(&d, {vertex = MATERIAL_VERT, fragment = MATERIAL_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, err, Error.None) do return
+	defer pipeline_destroy(&d, pipeline)
+	textures: [2]Texture
+	for &tex in textures {
+		e: Error
+		tex, e = texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Sampled}})
+		if !testing.expect_value(t, e, Error.None) do return
+	}
+	defer for tex in textures do texture_destroy(&d, tex)
+	// The triangle at byte 0, the Materials at 64, the texels at 128 and
+	// after.
+	MATS_AT :: 64
+	TEXELS_AT :: 128
+	slab, serr := slab_create(&d, .Cpu_Write, TEXELS_AT + 2 * W * H * 4)
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, slab)
+	cpu := slab_cpu(&d, slab)
+	v := ([^]Vertex)(raw_data(cpu))[:3]
+	v[0] = {pos = {-1, -1, 0}, uv = {0, 1}}
+	v[1] = {pos = {3, -1, 0}, uv = {2, 1}}
+	v[2] = {pos = {-1, 3, 0}, uv = {0, -1}}
+	mats := ([^]Material)(&cpu[MATS_AT])[:2]
+	mats[0] = {albedo = textures[0], smp = sampler({}), tint = {1, 1, 1, 1}}
+	mats[1] = {albedo = textures[1], smp = sampler({filter = .Nearest}), tint = {1, 0.5, 1, 1}}
+	texels := ([^][4]u8)(&cpu[TEXELS_AT])[:2 * W * H]
+	for &p in texels[:W * H] do p = {255, 0, 0, 255}
+	for &p, i in texels[W * H:] {
+		x, y := i % W, i / W
+		p = {u8(x * 4), u8(y * 5), u8((x * 7 + y * 13) % 256), 255}
+	}
+	up: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &up), Error.None) do return
+	defer recorder_destroy(&up)
+	begin(&up)
+	for tex, i in textures do copy_buffer_to_texture(&up, slab_gpu(&d, slab) + Gpu_Ptr(TEXELS_AT + i * W * H * 4), tex)
+	_ = submit(&up)
+
+	push := Material_Draw{mat = slab_gpu(&d, slab) + MATS_AT + size_of(Material), verts = slab_gpu(&d, slab)}
+	pixels, ok := render(t, &d, {0, 0, 1, 1}, pipeline, push = ([^]u8)(&push)[:size_of(push)], written = {.Copy})
+	if !ok do return
+	wrong, first := 0, -1
+	for p, i in pixels {
+		c := texels[W * H + i]
+		if !near_unorm(p, {f32(c.r) / 255, f32(c.g) / 255 * 0.5, f32(c.b) / 255, 1}) {
+			if first < 0 do first = i
+			wrong += 1
+		}
+	}
+	testing.expectf(t, wrong == 0, "%d of %d pixels aren't the second Material's texel tinted; pixel %d is %v from %v", wrong, W * H, first, pixels[max(first, 0)], texels[W * H + max(first, 0)])
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// The copies on the GPU. A region of an array's layer 1 goes into a cleared
+// 2D texture at an offset, and the whole layer into another (ovg's layer
+// into its target, o3d's light into its reflection); 64 bytes go between two
+// slabs at unaligned-to-16 offsets, then 16 of them on within the second,
+// after a barrier. Everything a copy doesn't name stays as it was.
+@(test)
+test_copies :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	TW :: 16
+	TH :: 12
+	array, aerr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Sampled}, layers = 2})
+	if !testing.expect_value(t, aerr, Error.None) do return
+	defer texture_destroy(&d, array)
+	targets: [2]Texture
+	for &tex in targets {
+		e: Error
+		tex, e = texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Color_Target}})
+		if !testing.expect_value(t, e, Error.None) do return
+	}
+	defer for tex in targets do texture_destroy(&d, tex)
+	src, serr := slab_create(&d, .Cpu_Write, TW * TH * 4 + 256)
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, src)
+	dst, derr := slab_create(&d, .Cpu_Read, 2 * TW * TH * 4 + 256)
+	if !testing.expect_value(t, derr, Error.None) do return
+	defer slab_destroy(&d, dst)
+	BYTES_AT :: TW * TH * 4
+	texels := ([^][4]u8)(raw_data(slab_cpu(&d, src)))[:TW * TH]
+	for &p, i in texels do p = {u8(i), u8(255 - i), u8(i * 3), 255}
+	in_bytes := slab_cpu(&d, src)[BYTES_AT:][:256]
+	for &b, i in in_bytes do b = u8(i * 7 + 1)
+	out_bytes := slab_cpu(&d, dst)[2 * TW * TH * 4:][:256]
+	for &b in out_bytes do b = 0xA5
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	RX, RY, RW, RH :: 2, 1, 6, 4
+	AX, AY :: 5, 3
+	begin(&r)
+	copy_buffer_to_texture(&r, slab_gpu(&d, src), array, {layer = 1})
+	pass := Pass{}
+	pass.colors[0] = {texture = targets[0], load = .Clear, clear = {0, 0, 1, 1}}
+	pass_begin(&r, pass)
+	pass_end(&r)
+	barrier(&r, {.Copy, .Color_Output}, {.Copy})
+	copy_texture_to_texture(&r, array, targets[0], {layer = 1, x = RX, y = RY, width = RW, height = RH}, {x = AX, y = AY})
+	copy_texture_to_texture(&r, array, targets[1], {layer = 1})
+	copy_buffer_to_buffer(&r, slab_gpu(&d, src) + BYTES_AT + 4, slab_gpu(&d, dst) + 2 * TW * TH * 4 + 12, 64)
+	barrier(&r, {.Copy}, {.Copy})
+	for tex, i in targets do copy_texture_to_buffer(&r, tex, slab_gpu(&d, dst) + Gpu_Ptr(i * TW * TH * 4))
+	copy_buffer_to_buffer(&r, slab_gpu(&d, dst) + 2 * TW * TH * 4 + 12, slab_gpu(&d, dst) + 2 * TW * TH * 4 + 128, 16)
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+
+	got := ([^][4]u8)(raw_data(slab_cpu(&d, dst)))[:2 * TW * TH]
+	wrong := 0
+	for p, i in got[:TW * TH] {
+		x, y := i % TW, i / TW
+		want := [4]u8{0, 0, 255, 255}
+		if x >= AX && x < AX + RW && y >= AY && y < AY + RH do want = texels[(RY + y - AY) * TW + RX + x - AX]
+		if p != want do wrong += 1
+	}
+	testing.expectf(t, wrong == 0, "the region's copy: %d of %d texels wrong", wrong, TW * TH)
+	wrong = 0
+	for p, i in got[TW * TH:] do if p != texels[i] do wrong += 1
+	testing.expectf(t, wrong == 0, "the whole layer's copy: %d of %d texels wrong", wrong, TW * TH)
+	wrong = 0
+	for b, i in out_bytes {
+		want: u8 = 0xA5
+		if i >= 12 && i < 76 do want = in_bytes[i - 12 + 4]
+		if i >= 128 && i < 144 do want = in_bytes[i - 128 + 4]
+		if b != want do wrong += 1
+	}
+	testing.expectf(t, wrong == 0, "the buffer copies: %d of 256 bytes wrong", wrong)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Recordings dropped without a submit: a recorder destroyed with a copy's
+// encoder still open, and one begun again mid-pass, which drops what it
+// recorded. The second then records a frame as usual. (On Metal both paths
+// end the open encoder; before, they leaked it, which no check here sees.)
+@(test)
+test_abandoned_recording :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	tex, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, tex)
+	slab, serr := slab_create(&d, .Cpu_Read, W * H * 4)
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, slab)
+
+	dropped: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &dropped), Error.None) do return
+	begin(&dropped)
+	copy_texture_to_buffer(&dropped, tex, slab_gpu(&d, slab))
+	recorder_destroy(&dropped)
+
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	pass := Pass{}
+	pass.colors[0] = {texture = tex, load = .Clear, clear = {0, 0, 1, 1}}
+	begin(&r)
+	pass_begin(&r, pass)
+	begin(&r)
+	pass_begin(&r, pass)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, tex, slab_gpu(&d, slab))
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	px := ([^][4]u8)(raw_data(slab_cpu(&d, slab)))[:W * H]
+	testing.expectf(t, px[0] == {0, 0, 255, 255}, "the frame after the dropped ones cleared to %v", px[0])
+	testing.expect_value(t, d.validation_errors, 0)
+}

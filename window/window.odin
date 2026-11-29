@@ -1,0 +1,783 @@
+package window
+
+import "core:math"
+
+// Window is an opaque, generational handle to an OS window.
+// Zero represents no window.
+Window :: distinct u32
+
+MAX_WINDOWS :: 16
+EVENT_RING_CAP :: 512
+MAX_CHROME_CLIENT_RECTS :: 64
+
+Rect :: struct {
+	x, y, w, h: f32,
+}
+
+// Chrome describes custom borderless window geometry in logical pixels.
+// resize_border == 0 disables custom resize edges (no implicit default).
+// client_rects lists interactive cutouts inside the titlebar (buttons, tabs,
+// menus) where clicks pass through to the app instead of dragging the window.
+// Up to MAX_CHROME_CLIENT_RECTS (64) rects are stored; exceeding this limit
+// asserts in debug builds and clamps in release builds.
+Chrome :: struct {
+	titlebar_height: f32,
+	resize_border:   f32,
+	client_rects:    []Rect,
+}
+
+Flag :: enum u8 {
+	Borderless,
+	Resizable,
+	Hidden,
+	Maximized,
+	Fullscreen,
+}
+
+Flags :: bit_set[Flag; u32]
+
+@(private)
+Hit_Test :: enum u8 {
+	Normal,
+	Draggable,
+	Resize_Top_Left,
+	Resize_Top,
+	Resize_Top_Right,
+	Resize_Right,
+	Resize_Bottom_Right,
+	Resize_Bottom,
+	Resize_Bottom_Left,
+	Resize_Left,
+}
+
+Repaint_Proc :: #type proc(w: Window, user_data: rawptr)
+
+Cursor :: enum u8 {
+	Default,
+	Pointer,
+	Text,
+	Crosshair,
+	Move,
+	Not_Allowed,
+	Grab,
+	Grabbing,
+	Resize_NS,
+	Resize_EW,
+	Resize_NESW,
+	Resize_NWSE,
+	Wait,
+}
+
+Mouse_Button :: enum u8 {
+	Left,
+	Right,
+	Middle,
+	Back,
+	Forward,
+}
+
+Modifier :: enum u8 {
+	Shift,
+	Ctrl,
+	Alt,
+	Super,
+	Caps_Lock,
+}
+
+Modifiers :: bit_set[Modifier; u8]
+
+Key :: enum u16 {
+	Unknown,
+	A, B, C, D, E, F, G, H, I, J, K, L, M,
+	N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+	Num_0, Num_1, Num_2, Num_3, Num_4, Num_5, Num_6, Num_7, Num_8, Num_9,
+	Numpad_0, Numpad_1, Numpad_2, Numpad_3, Numpad_4, Numpad_5, Numpad_6, Numpad_7, Numpad_8, Numpad_9,
+	Numpad_Enter, Numpad_Plus, Numpad_Minus, Numpad_Multiply, Numpad_Divide, Numpad_Decimal, Numpad_Equal,
+	F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+	Escape,
+	Enter,
+	Tab,
+	Backspace,
+	Space,
+	Insert,
+	Delete,
+	Home,
+	End,
+	Page_Up,
+	Page_Down,
+	Left,
+	Right,
+	Up,
+	Down,
+	Left_Shift,
+	Right_Shift,
+	Left_Ctrl,
+	Right_Ctrl,
+	Left_Alt,
+	Right_Alt,
+	Left_Super,
+	Right_Super,
+	Caps_Lock,
+	Num_Lock,
+	Scroll_Lock,
+	Print_Screen,
+	Pause,
+	Menu,
+	Minus,
+	Equal,
+	Left_Bracket,
+	Right_Bracket,
+	Backslash,
+	Semicolon,
+	Apostrophe,
+	Grave,
+	Comma,
+	Period,
+	Slash,
+}
+
+Event_Kind :: enum u8 {
+	None,
+	Close,
+	Resize,
+	Scale_Change,
+	Frame,
+	Focus,
+	Key_Down,
+	Key_Up,
+	Text,
+	Mouse_Move,
+	Mouse_Enter,
+	Mouse_Leave,
+	Mouse_Down,
+	Mouse_Up,
+	Scroll,
+}
+
+Event :: struct {
+	kind:         Event_Kind,
+	window:       Window,
+	width:        i32,
+	height:       i32,
+	pixel_width:  i32,
+	pixel_height: i32,
+	scale:        f32,
+	x, y:         f32,
+	dx, dy:       f32,
+	key:          Key,
+	mods:         Modifiers,
+	button:       Mouse_Button,
+	focused:      bool,
+	repeat:       bool,
+	text_buf:     [32]u8,
+	text_len:     u8,
+}
+
+event_text :: proc(ev: ^Event) -> string {
+	n := min(int(ev.text_len), len(ev.text_buf))
+	return string(ev.text_buf[:n])
+}
+
+// Frame is a writable RGBA8 pixel canvas backed directly by the window's
+// shared memory buffer for zero-copy CPU rendering. Because buffers are
+// triple-buffered and may be byte-swapped in place on fallback compositors,
+// pixel contents on acquisition are undefined and every pixel must be written.
+Frame :: struct {
+	pixels:       []u8,
+	width:        i32,
+	height:       i32,
+	stride_bytes: i32,
+	slot_index:   i8,
+}
+
+// Native_Handle exposes the underlying OS display and surface pointers so callers
+// can hand them to gpu/ without window/ importing gpu/.
+Native_Handle :: struct {
+	display: rawptr,
+	surface: rawptr,
+}
+
+Desc :: struct {
+	title:         string,
+	app_id:        string,
+	width:         i32,
+	height:        i32,
+	min_width:     i32,
+	min_height:    i32,
+	flags:         Flags,
+	chrome:        Chrome,
+	on_paint:      Repaint_Proc,
+	on_paint_data: rawptr,
+}
+
+Error :: enum {
+	None,
+	Library_Missing,
+	Connect_Failed,
+	Unsupported,
+	Create_Failed,
+	Invalid_Window,
+	Invalid_Param,
+	Full,
+	Busy,
+	Present_Failed,
+}
+
+@(private)
+Window_Slot :: struct {
+	active:                   bool,
+	gen:                      u16,
+	width:                    i32,
+	height:                   i32,
+	min_width:                i32,
+	min_height:               i32,
+	pixel_width:              i32,
+	pixel_height:             i32,
+	scale:                    f32,
+	refresh_hz:               f32,
+	hidden:                   bool,
+	maximized:                bool,
+	fullscreen:               bool,
+	flags:                    Flags,
+	chrome_titlebar_height:   f32,
+	chrome_resize_border:     f32,
+	chrome_client_rects:      [MAX_CHROME_CLIENT_RECTS]Rect,
+	chrome_client_rect_count: int,
+	on_paint:                 Repaint_Proc,
+	on_paint_data:            rawptr,
+	backend:                  Backend_Window,
+}
+
+@(private)
+Event_Ring :: struct {
+	items: [EVENT_RING_CAP]Event,
+	head:  int,
+	count: int,
+}
+
+@(private)
+g_windows: [MAX_WINDOWS]Window_Slot
+@(private)
+g_events: Event_Ring
+
+@(private)
+pack_handle :: proc(idx: u16, gen: u16) -> Window {
+	return Window((u32(gen) << 16) | u32(idx))
+}
+
+@(private)
+unpack_handle :: proc(w: Window) -> (idx: u16, gen: u16) {
+	raw := u32(w)
+	return u16(raw & 0xFFFF), u16(raw >> 16)
+}
+
+@(private)
+resolve_slot :: proc(w: Window) -> ^Window_Slot {
+	if w == 0 {
+		return nil
+	}
+	idx, gen := unpack_handle(w)
+	if idx == 0 || int(idx) >= MAX_WINDOWS {
+		return nil
+	}
+	slot := &g_windows[idx]
+	if !slot.active || slot.gen != gen {
+		return nil
+	}
+	return slot
+}
+
+@(private)
+handle_for_slot :: proc(slot: ^Window_Slot) -> Window {
+	if slot == nil || !slot.active {
+		return 0
+	}
+	idx := (uintptr(slot) - uintptr(&g_windows[0])) / size_of(Window_Slot)
+	if idx == 0 || idx >= MAX_WINDOWS {
+		return 0
+	}
+	return pack_handle(u16(idx), slot.gen)
+}
+
+@(private)
+is_droppable_event :: proc(kind: Event_Kind) -> bool {
+	#partial switch kind {
+	case .Mouse_Move, .Scroll, .Frame, .Text:
+		return true
+	}
+	return false
+}
+
+@(private)
+ring_push :: proc(ring: ^Event_Ring, ev: Event) {
+	if ring.count > 0 {
+		last_idx := (ring.head + ring.count - 1) % EVENT_RING_CAP
+		last := &ring.items[last_idx]
+		if last.window == ev.window && last.kind == ev.kind {
+			#partial switch ev.kind {
+			case .Mouse_Move:
+				last.x = ev.x
+				last.y = ev.y
+				last.mods = ev.mods
+				return
+			case .Scroll:
+				last.dx += ev.dx
+				last.dy += ev.dy
+				last.x = ev.x
+				last.y = ev.y
+				last.mods = ev.mods
+				return
+			case .Frame:
+				return
+			}
+		}
+	}
+
+	if ring.count == EVENT_RING_CAP {
+		if is_droppable_event(ev.kind) {
+			return
+		}
+		evict_offset := -1
+		for i := 0; i < ring.count; i += 1 {
+			idx := (ring.head + i) % EVENT_RING_CAP
+			if is_droppable_event(ring.items[idx].kind) {
+				evict_offset = i
+				break
+			}
+		}
+		if evict_offset >= 0 {
+			for i := evict_offset; i > 0; i -= 1 {
+				dst := (ring.head + i) % EVENT_RING_CAP
+				src := (ring.head + i - 1) % EVENT_RING_CAP
+				ring.items[dst] = ring.items[src]
+			}
+			ring.head = (ring.head + 1) % EVENT_RING_CAP
+			ring.count -= 1
+		} else {
+			ring.head = (ring.head + 1) % EVENT_RING_CAP
+			ring.count -= 1
+		}
+	}
+
+	tail := (ring.head + ring.count) % EVENT_RING_CAP
+	ring.items[tail] = ev
+	ring.count += 1
+}
+
+@(private)
+ring_drain :: proc(ring: ^Event_Ring, out: []Event) -> []Event {
+	n := min(ring.count, len(out))
+	for i := 0; i < n; i += 1 {
+		out[i] = ring.items[(ring.head + i) % EVENT_RING_CAP]
+	}
+	ring.head = (ring.head + n) % EVENT_RING_CAP
+	ring.count -= n
+	return out[:n]
+}
+
+@(private)
+push_event :: proc(ev: Event) {
+	ring_push(&g_events, ev)
+}
+
+@(private)
+compute_pixel_size :: proc(logical_w, logical_h: i32, sc: f32) -> (i32, i32) {
+	s := sc > 0 ? sc : 1.0
+	pw := i32(math.round(f32(logical_w) * s))
+	ph := i32(math.round(f32(logical_h) * s))
+	return max(pw, 1), max(ph, 1)
+}
+
+@(private)
+apply_chrome :: proc(slot: ^Window_Slot, chrome: Chrome) {
+	assert(len(chrome.client_rects) <= MAX_CHROME_CLIENT_RECTS, "window.set_chrome: client_rects exceeds MAX_CHROME_CLIENT_RECTS (64)")
+	slot.chrome_titlebar_height = max(chrome.titlebar_height, 0)
+	slot.chrome_resize_border = max(chrome.resize_border, 0)
+	n := min(len(chrome.client_rects), MAX_CHROME_CLIENT_RECTS)
+	for i := 0; i < n; i += 1 {
+		slot.chrome_client_rects[i] = chrome.client_rects[i]
+	}
+	slot.chrome_client_rect_count = n
+}
+
+@(private)
+clear_chrome :: proc(slot: ^Window_Slot) {
+	slot.chrome_titlebar_height = 0
+	slot.chrome_resize_border = 0
+	slot.chrome_client_rect_count = 0
+}
+
+@(private)
+eval_hit_test :: proc(slot: ^Window_Slot, x, y: f32) -> Hit_Test {
+	if !(.Borderless in slot.flags) || slot.fullscreen {
+		return .Normal
+	}
+	if (.Resizable in slot.flags) && !slot.maximized && slot.chrome_resize_border > 0 {
+		b := slot.chrome_resize_border
+		left := x < b
+		right := x >= f32(slot.width) - b
+		top := y < b
+		bottom := y >= f32(slot.height) - b
+		if top && left     { return .Resize_Top_Left }
+		if top && right    { return .Resize_Top_Right }
+		if bottom && left  { return .Resize_Bottom_Left }
+		if bottom && right { return .Resize_Bottom_Right }
+		if top             { return .Resize_Top }
+		if bottom          { return .Resize_Bottom }
+		if left            { return .Resize_Left }
+		if right           { return .Resize_Right }
+	}
+	if slot.chrome_titlebar_height > 0 && y >= 0 && y < slot.chrome_titlebar_height {
+		for r in slot.chrome_client_rects[:slot.chrome_client_rect_count] {
+			if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
+				return .Normal
+			}
+		}
+		return .Draggable
+	}
+	return .Normal
+}
+
+@(private)
+hit_test_to_cursor :: proc(h: Hit_Test) -> Cursor {
+	switch h {
+	case .Normal, .Draggable:
+		return .Default
+	case .Resize_Top, .Resize_Bottom:
+		return .Resize_NS
+	case .Resize_Left, .Resize_Right:
+		return .Resize_EW
+	case .Resize_Top_Left, .Resize_Bottom_Right:
+		return .Resize_NWSE
+	case .Resize_Top_Right, .Resize_Bottom_Left:
+		return .Resize_NESW
+	}
+	return .Default
+}
+
+// decode_utf16_unit decodes a UTF-16 code unit stream (joining surrogate pairs).
+@(private)
+decode_utf16_unit :: proc(pending: ^u16, unit: u16) -> (r: rune, ok: bool) {
+	if unit >= 0xD800 && unit <= 0xDBFF {
+		pending^ = unit
+		return 0, false
+	}
+	if unit >= 0xDC00 && unit <= 0xDFFF {
+		if pending^ != 0 {
+			hi := u32(pending^ - 0xD800)
+			lo := u32(unit - 0xDC00)
+			pending^ = 0
+			return rune(0x10000 + ((hi << 10) | lo)), true
+		}
+		pending^ = 0
+		return 0, false
+	}
+	pending^ = 0
+	return rune(unit), true
+}
+
+// rgba_to_xrgb8888_inplace swaps RGBA8 bytes in place to XRGB8888 (little-endian
+// B, G, R, 0xFF) for compositors that do not advertise XBGR8888/ABGR8888.
+@(private)
+rgba_to_xrgb8888_inplace :: proc(pixels: []u8) {
+	n := (len(pixels) / 4) * 4
+	for i := 0; i < n; i += 4 {
+		r := pixels[i + 0]
+		b := pixels[i + 2]
+		pixels[i + 0] = b
+		pixels[i + 2] = r
+		pixels[i + 3] = 0xFF
+	}
+}
+
+// open creates a native window.
+open :: proc(desc: Desc = {}) -> (Window, Error) {
+	d := desc
+	if d.width < 0 || d.height < 0 || d.min_width < 0 || d.min_height < 0 {
+		return 0, .Invalid_Param
+	}
+	if d.width == 0 {
+		d.width = 800
+	}
+	if d.height == 0 {
+		d.height = 600
+	}
+	if d.title == "" {
+		d.title = "oplat"
+	}
+	if d.app_id == "" {
+		d.app_id = "oplat"
+	}
+
+	slot_idx: u16 = 0
+	for i := 1; i < MAX_WINDOWS; i += 1 {
+		if !g_windows[i].active {
+			slot_idx = u16(i)
+			break
+		}
+	}
+	if slot_idx == 0 {
+		return 0, .Full
+	}
+
+	slot := &g_windows[slot_idx]
+	if slot.gen == 0 {
+		slot.gen = 1
+	}
+	slot.active = true
+	slot.width = d.width
+	slot.height = d.height
+	slot.min_width = d.min_width
+	slot.min_height = d.min_height
+	slot.scale = 1.0
+	slot.refresh_hz = 60.0
+	slot.pixel_width, slot.pixel_height = compute_pixel_size(d.width, d.height, slot.scale)
+	slot.hidden = .Hidden in d.flags
+	slot.maximized = .Maximized in d.flags
+	slot.fullscreen = .Fullscreen in d.flags
+	slot.flags = d.flags
+	apply_chrome(slot, d.chrome)
+	slot.on_paint = d.on_paint
+	slot.on_paint_data = d.on_paint_data
+	slot.backend = {}
+
+	handle := pack_handle(slot_idx, slot.gen)
+	err := backend_open(slot, handle, d)
+	if err != .None {
+		slot.active = false
+		clear_chrome(slot)
+		slot.on_paint = nil
+		slot.on_paint_data = nil
+		slot.backend = {}
+		return 0, err
+	}
+	return handle, .None
+}
+
+// close destroys a window and invalidates its handle.
+close :: proc(w: Window) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	backend_close(slot)
+	slot.active = false
+	clear_chrome(slot)
+	slot.on_paint = nil
+	slot.on_paint_data = nil
+	slot.gen += 1
+	if slot.gen == 0 {
+		slot.gen = 1
+	}
+}
+
+// poll pumps pending OS events without blocking and writes up to len(out) events.
+poll :: proc(out: []Event) -> []Event {
+	backend_poll()
+	return ring_drain(&g_events, out)
+}
+
+// wait returns queued events or waits up to timeout_ms (-1 = indefinitely) for
+// new OS events before draining into out.
+wait :: proc(out: []Event, timeout_ms: i32 = -1) -> []Event {
+	if g_events.count == 0 {
+		backend_wait(timeout_ms)
+	}
+	return ring_drain(&g_events, out)
+}
+
+size :: proc(w: Window) -> (width, height: i32) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return 0, 0
+	}
+	return slot.width, slot.height
+}
+
+pixel_size :: proc(w: Window) -> (width, height: i32) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return 0, 0
+	}
+	return slot.pixel_width, slot.pixel_height
+}
+
+scale :: proc(w: Window) -> f32 {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return 1.0
+	}
+	return slot.scale
+}
+
+refresh_hz :: proc(w: Window) -> f32 {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return 0.0
+	}
+	return slot.refresh_hz
+}
+
+set_title :: proc(w: Window, title: string) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	backend_set_title(slot, title)
+}
+
+set_cursor :: proc(w: Window, cursor: Cursor) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	backend_set_cursor(slot, cursor)
+}
+
+set_min_size :: proc(w: Window, width, height: i32) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	slot.min_width = max(width, 0)
+	slot.min_height = max(height, 0)
+	backend_set_min_size(slot, slot.min_width, slot.min_height)
+}
+
+// set_chrome updates the borderless titlebar height, resize edge thickness,
+// and interactive client cutouts in logical pixels.
+set_chrome :: proc(w: Window, chrome: Chrome) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	apply_chrome(slot, chrome)
+}
+
+show :: proc(w: Window) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	slot.hidden = false
+	backend_show(slot)
+}
+
+hide :: proc(w: Window) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	slot.hidden = true
+	backend_hide(slot)
+}
+
+minimize :: proc(w: Window) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	backend_minimize(slot)
+}
+
+maximize :: proc(w: Window) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	backend_set_maximized(slot, true)
+}
+
+unmaximize :: proc(w: Window) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	backend_set_maximized(slot, false)
+}
+
+is_maximized :: proc(w: Window) -> bool {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return false
+	}
+	return slot.maximized
+}
+
+set_fullscreen :: proc(w: Window, enabled: bool) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	backend_set_fullscreen(slot, enabled)
+}
+
+is_fullscreen :: proc(w: Window) -> bool {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return false
+	}
+	return slot.fullscreen
+}
+
+request_frame :: proc(w: Window) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return
+	}
+	backend_request_frame(slot)
+}
+
+// begin_frame acquires a writable RGBA8 shared-memory canvas for zero-copy
+// software rendering. Width and height default to pixel_size(w) when zero.
+// Never blocks: returns .Busy immediately if all swapchain buffers are still
+// held by the compositor. Pixel contents are undefined; redraw every pixel.
+begin_frame :: proc(w: Window, width: i32 = 0, height: i32 = 0) -> (Frame, Error) {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return {}, .Invalid_Window
+	}
+	fw := width if width != 0 else slot.pixel_width
+	fh := height if height != 0 else slot.pixel_height
+	if fw <= 0 || fh <= 0 {
+		return {}, .Invalid_Param
+	}
+	return backend_begin_frame(slot, fw, fh)
+}
+
+// end_frame submits a frame acquired from begin_frame to the compositor and arms
+// the next .Frame callback.
+end_frame :: proc(w: Window, frame: Frame) -> Error {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return .Invalid_Window
+	}
+	return backend_end_frame(slot, frame)
+}
+
+native_handle :: proc(w: Window) -> Native_Handle {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return {}
+	}
+	return backend_native_handle(slot)
+}
+
+clipboard_set :: proc(text: string) -> bool {
+	return backend_clipboard_set(text)
+}
+
+clipboard_get :: proc(allocator := context.allocator) -> (string, bool) {
+	return backend_clipboard_get(allocator)
+}
+
+// shutdown closes all open windows and releases display/OS resources.
+shutdown :: proc() {
+	for i := 1; i < MAX_WINDOWS; i += 1 {
+		if g_windows[i].active {
+			close(pack_handle(u16(i), g_windows[i].gen))
+		}
+	}
+	g_events = {}
+	backend_shutdown()
+}
