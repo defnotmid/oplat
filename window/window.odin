@@ -152,8 +152,12 @@ Event_Kind :: enum u8 {
 	Mouse_Down,
 	Mouse_Up,
 	Scroll,
+	Drop,
 }
 
+// Event carries a single window or input event returned by poll or wait.
+// For .Drop, x and y hold the cursor position in logical pixels from the
+// top-left corner and event_drop_paths(&ev) returns the dropped paths.
 Event :: struct {
 	kind:         Event_Kind,
 	window:       Window,
@@ -171,11 +175,22 @@ Event :: struct {
 	repeat:       bool,
 	text_buf:     [32]u8,
 	text_len:     u8,
+	drop_start:   u16,
+	drop_count:   u16,
 }
 
 event_text :: proc(ev: ^Event) -> string {
 	n := min(int(ev.text_len), len(ev.text_buf))
 	return string(ev.text_buf[:n])
+}
+
+// event_drop_paths returns the file paths attached to a .Drop event.
+// The returned slice and its strings stay valid until the next poll() or wait() call.
+event_drop_paths :: proc(ev: ^Event) -> []string {
+	if ev == nil || ev.kind != .Drop {
+		return nil
+	}
+	return drop_store_slice(&g_drops, ev.drop_start, ev.drop_count)
 }
 
 // Frame is a writable RGBA8 pixel canvas backed directly by the window's
@@ -250,15 +265,33 @@ Window_Slot :: struct {
 
 @(private)
 Event_Ring :: struct {
-	items: [EVENT_RING_CAP]Event,
-	head:  int,
-	count: int,
+	items:        [EVENT_RING_CAP]Event,
+	head:         int,
+	count:        int,
+	queued_drops: int,
+}
+
+@(private)
+Drop_Span :: struct {
+	offset: u32,
+	length: u32,
+}
+
+@(private)
+Drop_Store :: struct {
+	bytes:            [dynamic]u8,
+	spans:            [dynamic]Drop_Span,
+	strings:          [dynamic]string,
+	synced_bytes_ptr: rawptr,
+	synced_count:     int,
 }
 
 @(private)
 g_windows: [MAX_WINDOWS]Window_Slot
 @(private)
 g_events: Event_Ring
+@(private)
+g_drops: Drop_Store
 
 @(private)
 pack_handle :: proc(idx: u16, gen: u16) -> Window {
@@ -356,6 +389,9 @@ ring_push :: proc(ring: ^Event_Ring, ev: Event) {
 			ring.head = (ring.head + 1) % EVENT_RING_CAP
 			ring.count -= 1
 		} else {
+			if ring.items[ring.head].kind == .Drop {
+				ring.queued_drops = max(ring.queued_drops - 1, 0)
+			}
 			ring.head = (ring.head + 1) % EVENT_RING_CAP
 			ring.count -= 1
 		}
@@ -364,13 +400,20 @@ ring_push :: proc(ring: ^Event_Ring, ev: Event) {
 	tail := (ring.head + ring.count) % EVENT_RING_CAP
 	ring.items[tail] = ev
 	ring.count += 1
+	if ev.kind == .Drop {
+		ring.queued_drops += 1
+	}
 }
 
 @(private)
 ring_drain :: proc(ring: ^Event_Ring, out: []Event) -> []Event {
 	n := min(ring.count, len(out))
 	for i := 0; i < n; i += 1 {
-		out[i] = ring.items[(ring.head + i) % EVENT_RING_CAP]
+		ev := ring.items[(ring.head + i) % EVENT_RING_CAP]
+		out[i] = ev
+		if ev.kind == .Drop {
+			ring.queued_drops = max(ring.queued_drops - 1, 0)
+		}
 	}
 	ring.head = (ring.head + n) % EVENT_RING_CAP
 	ring.count -= n
@@ -380,6 +423,180 @@ ring_drain :: proc(ring: ^Event_Ring, out: []Event) -> []Event {
 @(private)
 push_event :: proc(ev: Event) {
 	ring_push(&g_events, ev)
+}
+
+@(private)
+drop_store_reset :: proc(s: ^Drop_Store) {
+	clear(&s.bytes)
+	clear(&s.spans)
+	clear(&s.strings)
+	s.synced_bytes_ptr = nil
+	s.synced_count = 0
+}
+
+@(private)
+drop_store_free :: proc(s: ^Drop_Store) {
+	delete(s.bytes)
+	delete(s.spans)
+	delete(s.strings)
+	s^ = {}
+}
+
+@(private)
+drop_store_begin :: proc(s: ^Drop_Store) -> u16 {
+	return u16(min(len(s.spans), int(max(u16))))
+}
+
+@(private)
+drop_store_append :: proc(s: ^Drop_Store, path: string) {
+	if len(path) == 0 || len(s.spans) >= int(max(u16)) {
+		return
+	}
+	offset := u32(len(s.bytes))
+	length := u32(len(path))
+	raw := transmute([]u8)path
+	append(&s.bytes, ..raw)
+	append(&s.spans, Drop_Span{offset = offset, length = length})
+}
+
+@(private)
+drop_store_materialize :: proc(s: ^Drop_Store) {
+	if len(s.spans) == 0 {
+		clear(&s.strings)
+		s.synced_bytes_ptr = nil
+		s.synced_count = 0
+		return
+	}
+	cur_ptr := rawptr(raw_data(s.bytes))
+	if s.synced_bytes_ptr == cur_ptr && s.synced_count == len(s.spans) {
+		return
+	}
+	clear(&s.strings)
+	for sp in s.spans {
+		append(&s.strings, string(s.bytes[sp.offset : sp.offset + sp.length]))
+	}
+	s.synced_bytes_ptr = cur_ptr
+	s.synced_count = len(s.spans)
+}
+
+@(private)
+drop_store_slice :: proc(s: ^Drop_Store, start, count: u16) -> []string {
+	if count == 0 {
+		return nil
+	}
+	drop_store_materialize(s)
+	begin := int(start)
+	end := min(begin + int(count), len(s.strings))
+	if begin >= end {
+		return nil
+	}
+	return s.strings[begin:end]
+}
+
+@(private)
+drop_begin :: proc() -> u16 {
+	return drop_store_begin(&g_drops)
+}
+
+@(private)
+drop_append_path :: proc(path: string) {
+	drop_store_append(&g_drops, path)
+}
+
+@(private)
+drop_commit :: proc(w: Window, x, y: f32, start: u16, mods: Modifiers) {
+	count_int := len(g_drops.spans) - int(start)
+	if count_int <= 0 {
+		return
+	}
+	push_event(Event{
+		kind       = .Drop,
+		window     = w,
+		x          = x,
+		y          = y,
+		mods       = mods,
+		drop_start = start,
+		drop_count = u16(min(count_int, int(max(u16)))),
+	})
+}
+
+@(private)
+hex_nibble :: proc(b: u8) -> (u8, bool) {
+	switch b {
+	case '0'..='9': return b - '0', true
+	case 'a'..='f': return b - 'a' + 10, true
+	case 'A'..='F': return b - 'A' + 10, true
+	}
+	return 0, false
+}
+
+// parse_file_uri decodes a single file:// URI line per RFC 2483 / RFC 8089.
+@(private)
+parse_file_uri :: proc(line: string, out: ^[dynamic]u8) -> bool {
+	clear(out)
+	s := line
+	for len(s) > 0 && (s[len(s) - 1] == '\r' || s[len(s) - 1] == ' ' || s[len(s) - 1] == '\t') {
+		s = s[:len(s) - 1]
+	}
+	for len(s) > 0 && (s[0] == ' ' || s[0] == '\t') {
+		s = s[1:]
+	}
+	if len(s) == 0 || s[0] == '#' {
+		return false
+	}
+
+	prefix_len := 0
+	if len(s) >= 8 && s[:8] == "file:///" {
+		prefix_len = 7 // keep leading '/'
+	} else if len(s) >= 17 && s[:17] == "file://localhost/" {
+		prefix_len = 16 // keep leading '/'
+	} else {
+		return false
+	}
+
+	rest := s[prefix_len:]
+	for i := 0; i < len(rest); i += 1 {
+		b := rest[i]
+		if b == '%' && i + 2 < len(rest) {
+			if hi, ok1 := hex_nibble(rest[i + 1]); ok1 {
+				if lo, ok2 := hex_nibble(rest[i + 2]); ok2 {
+					decoded := (hi << 4) | lo
+					if decoded == 0 {
+						clear(out)
+						return false
+					}
+					append(out, decoded)
+					i += 2
+					continue
+				}
+			}
+		}
+		append(out, b)
+	}
+	return len(out^) > 0
+}
+
+// push_drop_uri_list parses an RFC 2483 text/uri-list payload and pushes one .Drop event.
+@(private)
+push_drop_uri_list :: proc(w: Window, x, y: f32, data: []u8, mods: Modifiers) {
+	if len(data) == 0 {
+		return
+	}
+	start := drop_begin()
+	scratch: [dynamic]u8
+	defer delete(scratch)
+
+	text := string(data)
+	line_start := 0
+	for i := 0; i <= len(text); i += 1 {
+		if i == len(text) || text[i] == '\n' {
+			if parse_file_uri(text[line_start:i], &scratch) {
+				drop_append_path(string(scratch[:]))
+			}
+			line_start = i + 1
+		}
+	}
+	drop_commit(w, x, y, start, mods)
 }
 
 @(private)
@@ -590,6 +807,9 @@ close :: proc(w: Window) {
 
 // poll pumps pending OS events without blocking and writes up to len(out) events.
 poll :: proc(out: []Event) -> []Event {
+	if g_events.queued_drops == 0 {
+		drop_store_reset(&g_drops)
+	}
 	backend_poll()
 	return ring_drain(&g_events, out)
 }
@@ -597,6 +817,9 @@ poll :: proc(out: []Event) -> []Event {
 // wait returns queued events or waits up to timeout_ms (-1 = indefinitely) for
 // new OS events before draining into out.
 wait :: proc(out: []Event, timeout_ms: i32 = -1) -> []Event {
+	if g_events.queued_drops == 0 {
+		drop_store_reset(&g_drops)
+	}
 	if g_events.count == 0 {
 		backend_wait(timeout_ms)
 	}
@@ -796,5 +1019,6 @@ shutdown :: proc() {
 		}
 	}
 	g_events = {}
+	drop_store_free(&g_drops)
 	backend_shutdown()
 }

@@ -69,6 +69,7 @@ AppKit_State :: struct {
 	initialized: bool,
 	app:         ^AK.Application,
 	delegate:    ^AK.WindowDelegate,
+	view_cls:    ObjC.Class,
 	dl_target:   ^NS.Object,
 	dl_sel:      AK.SEL,
 	cursors:     [Cursor]^AK.Cursor,
@@ -418,6 +419,114 @@ on_window_did_exit_fullscreen :: proc(notification: ^NS.Notification) {
 }
 
 @(private)
+drag_has_file_urls :: proc(info: ^AK.DraggingInfo) -> bool {
+	if info == nil {
+		return false
+	}
+	pb := info->draggingPasteboard()
+	if pb == nil {
+		return false
+	}
+	types := NS.Array.arrayWithObject(cast(AK.id)AK.PasteboardTypeFileURL)
+	return pb->availableTypeFromArray(types) != nil
+}
+
+@(private)
+view_accepts_first_responder :: proc "c" (self: ^AK.View, cmd: AK.SEL) -> bool {
+	_ = self
+	_ = cmd
+	return true
+}
+
+@(private)
+view_dragging_entered :: proc "c" (self: ^AK.View, cmd: AK.SEL, sender: ^AK.DraggingInfo) -> AK.DragOperation {
+	_ = self
+	_ = cmd
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	if drag_has_file_urls(sender) {
+		return {.Copy}
+	}
+	return {}
+}
+
+@(private)
+view_prepare_for_drag :: proc "c" (self: ^AK.View, cmd: AK.SEL, sender: ^AK.DraggingInfo) -> bool {
+	_ = self
+	_ = cmd
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	return drag_has_file_urls(sender)
+}
+
+@(private)
+view_perform_drag :: proc "c" (self: ^AK.View, cmd: AK.SEL, sender: ^AK.DraggingInfo) -> bool {
+	_ = cmd
+	if self == nil || sender == nil {
+		return false
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return false
+	}
+	pb := sender->draggingPasteboard()
+	if pb == nil {
+		return false
+	}
+	items := pb->pasteboardItems()
+	if items == nil {
+		return false
+	}
+
+	pt := sender->draggingLocation()
+	vp := self->convertPoint_fromView(pt, nil)
+	bounds := self->bounds()
+	lx := f32(vp.x)
+	ly := f32(bounds.size.height) - f32(vp.y)
+
+	start := drop_begin()
+	count := items->count()
+	for i := NS.UInteger(0); i < count; i += 1 {
+		item := cast(^AK.PasteboardItem)items->objectAtIndex(i)
+		if item == nil {
+			continue
+		}
+		url_str := item->stringForType(AK.PasteboardTypeFileURL)
+		if url_str == nil {
+			continue
+		}
+		url := NS.URL.URLWithString(url_str)
+		if url == nil {
+			continue
+		}
+		resolved := url->filePathURL()
+		if resolved == nil {
+			resolved = url
+		}
+		path_ns := resolved->path()
+		if path_ns == nil {
+			continue
+		}
+		if cs := path_ns->UTF8String(); cs != nil {
+			path := string(cs)
+			if len(path) > 0 {
+				drop_append_path(path)
+			}
+		}
+	}
+
+	if int(len(g_drops.spans)) - int(start) == 0 {
+		return false
+	}
+	mods := modifiers_from_ns(AK.Event.modifierFlagsStatic())
+	drop_commit(handle_for_slot(slot), lx, ly, start, mods)
+	return true
+}
+
+@(private)
 init_appkit :: proc() -> Error {
 	if g_ak.initialized {
 		return .None
@@ -468,6 +577,27 @@ init_appkit :: proc() -> Error {
 		}
 		g_ak.dl_target = cast(^NS.Object)inst
 		g_ak.dl_sel = sel
+	}
+
+	if g_ak.view_cls == nil {
+		cls := ObjC.objc_lookUpClass("OplatContentView")
+		if cls == nil {
+			ns_view_cls := ObjC.objc_getClass("NSView")
+			cls = ObjC.objc_allocateClassPair(ns_view_cls, "OplatContentView", 0)
+			if cls == nil {
+				return .Create_Failed
+			}
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("acceptsFirstResponder"), auto_cast view_accepts_first_responder, "B@:")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("draggingEntered:"), auto_cast view_dragging_entered, "Q@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("draggingUpdated:"), auto_cast view_dragging_entered, "Q@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("prepareForDragOperation:"), auto_cast view_prepare_for_drag, "B@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("performDragOperation:"), auto_cast view_perform_drag, "B@:@")
+			if proto := ObjC.objc_getProtocol("NSDraggingDestination"); proto != nil {
+				_ = ObjC.class_addProtocol(cls, proto)
+			}
+			ObjC.objc_registerClassPair(cls)
+		}
+		g_ak.view_cls = cls
 	}
 
 	g_ak.cursors[.Default] = AK.Cursor.arrowCursor()
@@ -849,11 +979,19 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 		return .Create_Failed
 	}
 
-	ns_view := ns_win->contentView()
+	raw_view := cast(^AK.View)ObjC.class_createInstance(g_ak.view_cls, 0)
+	ns_view: ^AK.View
+	if raw_view != nil {
+		ns_view = raw_view->initWithFrame(content_rect)
+	}
 	if ns_view == nil {
 		ns_win->close()
 		return .Create_Failed
 	}
+	ns_win->setContentView(ns_view)
+	ns_view->release()
+	_ = ns_win->makeFirstResponder(ns_view)
+	ns_view->registerForDraggedTypes(NS.Array.arrayWithObject(cast(AK.id)AK.PasteboardTypeFileURL))
 
 	ns_win->setReleasedWhenClosed(false)
 	ns_win->setAcceptsMouseMovedEvents(true)

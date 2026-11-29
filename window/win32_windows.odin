@@ -807,6 +807,39 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 			}
 		}
 		return 0
+
+	case win.WM_DROPFILES:
+		hdrop := win.HDROP(uintptr(wparam))
+		defer win.DragFinish(hdrop)
+		pt: win.POINT
+		_ = win.DragQueryPoint(hdrop, &pt)
+		sc := slot.scale if slot.scale > 0 else 1.0
+		lx := f32(pt.x) / sc
+		ly := f32(pt.y) / sc
+		count := win.DragQueryFileW(hdrop, 0xFFFFFFFF, nil, 0)
+		if count > 0 {
+			start := drop_begin()
+			buf: [dynamic]u16
+			defer delete(buf)
+			for i := win.UINT(0); i < count; i += 1 {
+				need := win.DragQueryFileW(hdrop, i, nil, 0)
+				if need == 0 {
+					continue
+				}
+				resize(&buf, int(need) + 1)
+				copied := win.DragQueryFileW(hdrop, i, raw_data(buf), need + 1)
+				if copied > 0 {
+					if path_utf8, uerr := win.utf16_to_utf8(buf[:copied], context.allocator); uerr == nil {
+						if len(path_utf8) > 0 {
+							drop_append_path(path_utf8)
+						}
+						delete(path_utf8)
+					}
+				}
+			}
+			drop_commit(handle, lx, ly, start, query_modifiers())
+		}
+		return 0
 	}
 
 	return win.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -862,6 +895,7 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 	slot.backend.hwnd = hwnd
 	slot.backend.hdc = win.GetDC(hwnd)
 	slot.backend.saved_placement.length = size_of(win.WINDOWPLACEMENT)
+	win.DragAcceptFiles(hwnd, true)
 	slot.scale = query_scale(hwnd)
 	slot.refresh_hz = query_refresh_hz(hwnd)
 

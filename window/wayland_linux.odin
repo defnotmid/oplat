@@ -128,14 +128,22 @@ Wayland_State :: struct {
 	scroll_v120_y:        bool,
 	scroll_pending:       bool,
 
-	pending_offer:        rawptr,
-	pending_offer_mime:   [64]u8,
-	pending_offer_len:    int,
-	current_offer:        rawptr,
-	current_offer_mime:   [64]u8,
-	current_offer_len:    int,
-	own_source:           rawptr,
-	clipboard_buf:        []u8,
+	pending_offer:              rawptr,
+	pending_offer_mime:         [64]u8,
+	pending_offer_len:          int,
+	pending_offer_has_uri_list: bool,
+	current_offer:              rawptr,
+	current_offer_mime:         [64]u8,
+	current_offer_len:          int,
+	dnd_offer:                  rawptr,
+	dnd_win:                    Window,
+	dnd_x:                      f32,
+	dnd_y:                      f32,
+	dnd_serial:                 u32,
+	dnd_action:                 u32,
+	dnd_has_uri_list:           bool,
+	own_source:                 rawptr,
+	clipboard_buf:              []u8,
 
 	outputs:              [MAX_OUTPUTS]Wl_Output_Info,
 }
@@ -814,16 +822,73 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 }
 
 @(private)
+clear_dnd_offer :: proc() {
+	if g_wl_state.dnd_offer != nil && g_wl.loaded {
+		wl_call(g_wl_state.dnd_offer, 2, nil, nil, WL_MARSHAL_FLAG_DESTROY)
+	}
+	g_wl_state.dnd_offer = nil
+	g_wl_state.dnd_win = 0
+	g_wl_state.dnd_x = 0
+	g_wl_state.dnd_y = 0
+	g_wl_state.dnd_serial = 0
+	g_wl_state.dnd_action = 0
+	g_wl_state.dnd_has_uri_list = false
+}
+
+@(private)
+read_offer_pipe :: proc(offer: rawptr, mime: cstring, out: ^[dynamic]u8) -> bool {
+	if offer == nil || g_wl_state.display == nil {
+		return false
+	}
+	fds: [2]linux.Fd
+	if linux.pipe2(&fds, {.CLOEXEC}) != .NONE {
+		return false
+	}
+	rec_args := [2]Wl_Argument{
+		{s = mime},
+		{h = i32(fds[1])},
+	}
+	wl_call(offer, 1, rec_args[:]) // receive
+	linux.close(fds[1])
+	g_wl.display_flush(g_wl_state.display)
+
+	tmp: [4096]u8
+	for {
+		pfd := [1]linux.Poll_Fd{{fd = fds[0], events = {.IN}}}
+		rc, perr := linux.poll(pfd[:], 250)
+		if perr != .NONE || rc <= 0 {
+			break
+		}
+		n, rerr := linux.read(fds[0], tmp[:])
+		if rerr != .NONE || n <= 0 {
+			break
+		}
+		append(out, ..tmp[:n])
+	}
+	linux.close(fds[0])
+	return true
+}
+
+@(private)
 data_offer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_Message, args: [^]Wl_Argument) -> c.int {
 	context = runtime.default_context()
-	if opcode == 0 && target == g_wl_state.pending_offer { // offer(mime_type)
-		mime := string(args[0].s)
-		if mime == "text/plain;charset=utf-8" {
-			mem.copy(&g_wl_state.pending_offer_mime[0], raw_data(mime), len(mime))
-			g_wl_state.pending_offer_len = len(mime)
-		} else if mime == "text/plain" && g_wl_state.pending_offer_len == 0 {
-			mem.copy(&g_wl_state.pending_offer_mime[0], raw_data(mime), len(mime))
-			g_wl_state.pending_offer_len = len(mime)
+	switch opcode {
+	case 0: // offer(mime_type)
+		if target == g_wl_state.pending_offer {
+			mime := string(args[0].s)
+			if mime == "text/uri-list" {
+				g_wl_state.pending_offer_has_uri_list = true
+			} else if mime == "text/plain;charset=utf-8" {
+				mem.copy(&g_wl_state.pending_offer_mime[0], raw_data(mime), len(mime))
+				g_wl_state.pending_offer_len = len(mime)
+			} else if mime == "text/plain" && g_wl_state.pending_offer_len == 0 {
+				mem.copy(&g_wl_state.pending_offer_mime[0], raw_data(mime), len(mime))
+				g_wl_state.pending_offer_len = len(mime)
+			}
+		}
+	case 2: // action(dnd_action)
+		if target == g_wl_state.dnd_offer {
+			g_wl_state.dnd_action = args[0].u
 		}
 	}
 	return 0
@@ -835,14 +900,69 @@ data_device_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^
 	switch opcode {
 	case 0: // data_offer(id)
 		offer := args[0].o
-		if g_wl_state.pending_offer != nil && g_wl_state.pending_offer != g_wl_state.current_offer {
+		if g_wl_state.pending_offer != nil && g_wl_state.pending_offer != g_wl_state.current_offer && g_wl_state.pending_offer != g_wl_state.dnd_offer {
 			wl_call(g_wl_state.pending_offer, 2, nil, nil, WL_MARSHAL_FLAG_DESTROY)
 		}
 		g_wl_state.pending_offer = offer
 		g_wl_state.pending_offer_len = 0
+		g_wl_state.pending_offer_has_uri_list = false
 		if offer != nil {
 			wl_add_dispatcher(offer, data_offer_dispatch, nil)
 		}
+	case 1: // enter(serial, surface, x, y, id)
+		offer := args[4].o
+		if g_wl_state.dnd_offer != nil && g_wl_state.dnd_offer != offer {
+			wl_call(g_wl_state.dnd_offer, 2, nil, nil, WL_MARSHAL_FLAG_DESTROY)
+		}
+		slot := slot_for_surface(args[1].o)
+		g_wl_state.dnd_offer = offer
+		g_wl_state.dnd_win = handle_for_slot(slot)
+		g_wl_state.dnd_x = f32(args[2].f) / 256.0
+		g_wl_state.dnd_y = f32(args[3].f) / 256.0
+		g_wl_state.dnd_serial = args[0].u
+		g_wl_state.dnd_action = 0
+		if offer != nil && offer == g_wl_state.pending_offer {
+			g_wl_state.dnd_has_uri_list = g_wl_state.pending_offer_has_uri_list
+			g_wl_state.pending_offer = nil
+			g_wl_state.pending_offer_len = 0
+			g_wl_state.pending_offer_has_uri_list = false
+		} else {
+			g_wl_state.dnd_has_uri_list = false
+		}
+		if offer != nil {
+			if g_wl_state.dnd_win != 0 && g_wl_state.dnd_has_uri_list {
+				mime_cs: cstring = "text/uri-list"
+				acc_args := [2]Wl_Argument{{u = g_wl_state.dnd_serial}, {s = mime_cs}}
+				wl_call(offer, 0, acc_args[:]) // accept
+				if g_wl.proxy_get_version(offer) >= 3 {
+					act_args := [2]Wl_Argument{
+						{u = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY},
+						{u = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY},
+					}
+					wl_call(offer, 4, act_args[:]) // set_actions
+				}
+			} else {
+				acc_args := [2]Wl_Argument{{u = g_wl_state.dnd_serial}, {s = nil}}
+				wl_call(offer, 0, acc_args[:]) // accept(NULL)
+			}
+		}
+	case 2: // leave
+		clear_dnd_offer()
+	case 3: // motion(time, x, y)
+		g_wl_state.dnd_x = f32(args[1].f) / 256.0
+		g_wl_state.dnd_y = f32(args[2].f) / 256.0
+	case 4: // drop
+		if g_wl_state.dnd_offer != nil && g_wl_state.dnd_has_uri_list && g_wl_state.dnd_win != 0 {
+			buf: [dynamic]u8
+			defer delete(buf)
+			if read_offer_pipe(g_wl_state.dnd_offer, "text/uri-list", &buf) {
+				if g_wl.proxy_get_version(g_wl_state.dnd_offer) >= 3 && g_wl_state.dnd_action != 0 {
+					wl_call(g_wl_state.dnd_offer, 3, nil) // finish
+				}
+				push_drop_uri_list(g_wl_state.dnd_win, g_wl_state.dnd_x, g_wl_state.dnd_y, buf[:], g_wl_state.mods)
+			}
+		}
+		clear_dnd_offer()
 	case 5: // selection(id)
 		offer := args[0].o
 		if g_wl_state.current_offer != nil && g_wl_state.current_offer != offer {
@@ -854,6 +974,7 @@ data_device_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^
 			g_wl_state.current_offer_len = g_wl_state.pending_offer_len
 			g_wl_state.pending_offer = nil
 			g_wl_state.pending_offer_len = 0
+			g_wl_state.pending_offer_has_uri_list = false
 		} else {
 			g_wl_state.current_offer_len = 0
 		}
@@ -1287,6 +1408,9 @@ backend_close :: proc(slot: ^Window_Slot) {
 	if g_wl_state.keyboard_win == w {
 		g_wl_state.keyboard_win = 0
 	}
+	if g_wl_state.dnd_win == w {
+		clear_dnd_offer()
+	}
 
 	for i := 0; i < SHM_SLOTS; i += 1 {
 		destroy_shm_buffer(&b.shm_slots[i])
@@ -1668,6 +1792,7 @@ backend_end_frame :: proc(slot: ^Window_Slot, frame: Frame) -> Error {
 @(private)
 backend_shutdown :: proc() {
 	if g_wl.loaded {
+		clear_dnd_offer()
 		if g_wl_state.pending_offer != nil {
 			wl_call(g_wl_state.pending_offer, 2, nil, nil, WL_MARSHAL_FLAG_DESTROY)
 		}

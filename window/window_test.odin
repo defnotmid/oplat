@@ -242,6 +242,93 @@ test_hit_test_pure :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_drop_store_and_uri_list :: proc(t: ^testing.T) {
+	// Test geometric growth on local Drop_Store (forces multiple reallocations).
+	store: Drop_Store
+	defer drop_store_free(&store)
+
+	s1 := drop_store_begin(&store)
+	drop_store_append(&store, "/first/alpha.txt")
+	drop_store_append(&store, "/second/beta.png")
+	c1 := u16(len(store.spans) - int(s1))
+
+	// First materialization before growth.
+	first_paths := drop_store_slice(&store, s1, c1)
+	testing.expect_value(t, len(first_paths), 2)
+	testing.expect_value(t, first_paths[0], "/first/alpha.txt")
+
+	// Append many paths to trigger geometric buffer & span reallocations.
+	s2 := drop_store_begin(&store)
+	for i := 0; i < 64; i += 1 {
+		drop_store_append(&store, "/a/very/long/directory/tree/for/testing/geometric/reallocation/file.dat")
+	}
+	c2 := u16(len(store.spans) - int(s2))
+
+	// Both early and later spans must materialize cleanly against the grown buffer.
+	early := drop_store_slice(&store, s1, c1)
+	testing.expect_value(t, len(early), 2)
+	testing.expect_value(t, early[0], "/first/alpha.txt")
+	testing.expect_value(t, early[1], "/second/beta.png")
+
+	late := drop_store_slice(&store, s2, c2)
+	testing.expect_value(t, len(late), 64)
+	testing.expect_value(t, late[63], "/a/very/long/directory/tree/for/testing/geometric/reallocation/file.dat")
+
+	// URI parser unit cases (RFC 2483 & RFC 8089).
+	scratch: [dynamic]u8
+	defer delete(scratch)
+	testing.expect(t, parse_file_uri("file:///tmp/hello%20world.txt\r", &scratch))
+	testing.expect_value(t, string(scratch[:]), "/tmp/hello world.txt")
+	testing.expect(t, parse_file_uri("file://localhost/var/log/a%2Cb.log", &scratch))
+	testing.expect_value(t, string(scratch[:]), "/var/log/a,b.log")
+	testing.expect(t, !parse_file_uri("# comment line", &scratch))
+	testing.expect(t, !parse_file_uri("https://example.com/a.txt", &scratch))
+	testing.expect(t, !parse_file_uri("file://remotehost/share/a.txt", &scratch))
+	testing.expect(t, !parse_file_uri("file:///bad%00path", &scratch))
+	testing.expect(t, !parse_file_uri("   \r", &scratch))
+
+	// End-to-end push_drop_uri_list -> Event_Ring -> event_drop_paths -> queued_drops accounting.
+	saved_events := g_events
+	saved_drops := g_drops
+	g_events = {}
+	g_drops = {}
+	defer {
+		drop_store_free(&g_drops)
+		g_events = saved_events
+		g_drops = saved_drops
+	}
+
+	payload := "# text/uri-list\r\nfile:///tmp/one%20two.png\r\nhttps://skip.me\r\nfile://localhost/tmp/three.jpg\r\n"
+	push_drop_uri_list(Window(1), 12.5, 34.5, transmute([]u8)payload, {.Ctrl})
+
+	// Flood droppable events around it; .Drop must not be dropped/evicted.
+	for i := 0; i < EVENT_RING_CAP + 10; i += 1 {
+		push_event(Event{kind = .Mouse_Move, window = Window(1), x = f32(i)})
+		push_event(Event{kind = .Frame, window = Window(1)})
+	}
+	testing.expect_value(t, g_events.queued_drops, 1)
+
+	out: [EVENT_RING_CAP]Event
+	got := ring_drain(&g_events, out[:])
+	testing.expect_value(t, g_events.queued_drops, 0)
+
+	drop_found := false
+	for &ev in got {
+		if ev.kind == .Drop {
+			drop_found = true
+			testing.expect_value(t, ev.x, f32(12.5))
+			testing.expect_value(t, ev.y, f32(34.5))
+			testing.expect(t, .Ctrl in ev.mods)
+			paths := event_drop_paths(&ev)
+			testing.expect_value(t, len(paths), 2)
+			testing.expect_value(t, paths[0], "/tmp/one two.png")
+			testing.expect_value(t, paths[1], "/tmp/three.jpg")
+		}
+	}
+	testing.expect(t, drop_found, ".Drop event must survive droppable flood")
+}
+
+@(test)
 test_key_and_cursor_mappings :: proc(t: ^testing.T) {
 	testing.expect_value(t, hit_test_to_cursor(.Resize_Top), Cursor.Resize_NS)
 	testing.expect_value(t, hit_test_to_cursor(.Resize_Left), Cursor.Resize_EW)
