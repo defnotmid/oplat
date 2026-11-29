@@ -86,8 +86,20 @@ struct ok_Params {
 	float4 ok_tint;
 };
 
+struct oksl_push_Params {
+	packed_float2 ok_scale;
+	packed_float4 ok_tint;
+};
+static_assert(sizeof(oksl_push_Params) == 24, "");
+static_assert(alignof(oksl_push_Params) == 4, "");
+static_assert(__builtin_offsetof(oksl_push_Params, ok_scale) == 0, "");
+static_assert(__builtin_offsetof(oksl_push_Params, ok_tint) == 8, "");
+inline ok_Params oksl_unpack_Params(const device oksl_push_Params& p) {
+	return ok_Params{float2(p.ok_scale), float4(p.ok_tint)};
+}
+
 struct ok_Record {
-	const device uint* ok_params;
+	const device oksl_push_Params* ok_params;
 };
 static_assert(sizeof(ok_Record) == 8, "");
 static_assert(alignof(ok_Record) == 8, "");
@@ -99,13 +111,8 @@ struct Oksl_Globals {
 	int _unused;
 };
 
-static ok_Params oksl_buffer_params(const device uint* w, uint i) {
-	uint b = i * 6u;
-	return ok_Params{float2(as_type<float>(w[b + 0u]), as_type<float>(w[b + 1u])), float4(as_type<float>(w[b + 2u]), as_type<float>(w[b + 3u]), as_type<float>(w[b + 4u]), as_type<float>(w[b + 5u]))};
-}
-
 void ok_main(constant ok_Record& u, thread Oksl_Globals& g) {
-	(g.out_color = float4((oksl_buffer_params(u.ok_params, uint(0)).ok_tint.xy * oksl_buffer_params(u.ok_params, uint(0)).ok_scale), oksl_buffer_params(u.ok_params, uint(0)).ok_tint.zw));
+	(g.out_color = float4(((float4(u.ok_params[0u].ok_tint)).xy * float2(u.ok_params[0u].ok_scale)), (float4(u.ok_params[0u].ok_tint)).zw));
 }
 
 struct Oksl_In {

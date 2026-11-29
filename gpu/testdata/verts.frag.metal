@@ -86,9 +86,21 @@ struct ok_Vertex {
 	float2 ok_uv;
 };
 
+struct oksl_push_Vertex {
+	packed_float3 ok_pos;
+	packed_float2 ok_uv;
+};
+static_assert(sizeof(oksl_push_Vertex) == 20, "");
+static_assert(alignof(oksl_push_Vertex) == 4, "");
+static_assert(__builtin_offsetof(oksl_push_Vertex, ok_pos) == 0, "");
+static_assert(__builtin_offsetof(oksl_push_Vertex, ok_uv) == 12, "");
+inline ok_Vertex oksl_unpack_Vertex(const device oksl_push_Vertex& p) {
+	return ok_Vertex{float3(p.ok_pos), float2(p.ok_uv)};
+}
+
 struct ok_Draw {
 	float4x4 ok_view_proj;
-	const device uint* ok_verts;
+	const device oksl_push_Vertex* ok_verts;
 	packed_float4 ok_tint;
 	char _pad0[8];
 };
@@ -104,11 +116,6 @@ struct Oksl_Globals {
 	float4 out_color;
 	int _unused;
 };
-
-static ok_Vertex oksl_buffer_verts(const device uint* w, uint i) {
-	uint b = i * 5u;
-	return ok_Vertex{float3(as_type<float>(w[b + 0u]), as_type<float>(w[b + 1u]), as_type<float>(w[b + 2u])), float2(as_type<float>(w[b + 3u]), as_type<float>(w[b + 4u]))};
-}
 
 void ok_main(constant ok_Draw& u, thread Oksl_Globals& g) {
 	(g.out_color = (float4(u.ok_tint) * float4(g.in_v_uv, 1.0f, 1.0f)));

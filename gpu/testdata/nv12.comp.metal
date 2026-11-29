@@ -200,13 +200,13 @@ void ok_main(constant ok_Nv12Push& u, thread Oksl_Globals& g, constant Tables& t
 	}
 	uint ok_stride_words = (ok_y_stride >> 2u);
 	uint ok_row0 = (((uint(ok_y0) * ok_y_stride) + (ok_id.x * 8u)) >> 2u);
-	((_t0 = uint(ok_row0) * 1u), (_t1 = ok_y_words[0]), (u.ok_destination[_t0 + 0u] = _t1), _t1);
-	((_t2 = uint((ok_row0 + 1u)) * 1u), (_t3 = ok_y_words[1]), (u.ok_destination[_t2 + 0u] = _t3), _t3);
-	((_t4 = uint((ok_row0 + ok_stride_words)) * 1u), (_t5 = ok_y_words[2]), (u.ok_destination[_t4 + 0u] = _t5), _t5);
-	((_t6 = uint(((ok_row0 + ok_stride_words) + 1u)) * 1u), (_t7 = ok_y_words[3]), (u.ok_destination[_t6 + 0u] = _t7), _t7);
+	((_t0 = uint(ok_row0)), (_t1 = ok_y_words[0]), (u.ok_destination[_t0] = _t1), _t1);
+	((_t2 = uint((ok_row0 + 1u))), (_t3 = ok_y_words[1]), (u.ok_destination[_t2] = _t3), _t3);
+	((_t4 = uint((ok_row0 + ok_stride_words))), (_t5 = ok_y_words[2]), (u.ok_destination[_t4] = _t5), _t5);
+	((_t6 = uint(((ok_row0 + ok_stride_words) + 1u))), (_t7 = ok_y_words[3]), (u.ok_destination[_t6] = _t7), _t7);
 	uint ok_chroma = (((uint4(u.ok_size).w + (ok_id.y * ok_y_stride)) + (ok_id.x * 8u)) >> 2u);
-	((_t8 = uint(ok_chroma) * 1u), (_t9 = ok_uv_words[0]), (u.ok_destination[_t8 + 0u] = _t9), _t9);
-	((_t10 = uint((ok_chroma + 1u)) * 1u), (_t11 = ok_uv_words[1]), (u.ok_destination[_t10 + 0u] = _t11), _t11);
+	((_t8 = uint(ok_chroma)), (_t9 = ok_uv_words[0]), (u.ok_destination[_t8] = _t9), _t9);
+	((_t10 = uint((ok_chroma + 1u))), (_t11 = ok_uv_words[1]), (u.ok_destination[_t10] = _t11), _t11);
 }
 
 kernel void oksl_main(uint3 oksl_global_id [[thread_position_in_grid]], constant ok_Nv12Push& u [[buffer(0)]], constant Tables& tables [[buffer(1)]]) {

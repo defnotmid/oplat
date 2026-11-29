@@ -92,9 +92,35 @@ struct ok_Material {
 	float4 ok_tint;
 };
 
+struct oksl_push_Vertex {
+	packed_float3 ok_pos;
+	packed_float2 ok_uv;
+};
+static_assert(sizeof(oksl_push_Vertex) == 20, "");
+static_assert(alignof(oksl_push_Vertex) == 4, "");
+static_assert(__builtin_offsetof(oksl_push_Vertex, ok_pos) == 0, "");
+static_assert(__builtin_offsetof(oksl_push_Vertex, ok_uv) == 12, "");
+inline ok_Vertex oksl_unpack_Vertex(const device oksl_push_Vertex& p) {
+	return ok_Vertex{float3(p.ok_pos), float2(p.ok_uv)};
+}
+
+struct oksl_push_Material {
+	uint ok_albedo;
+	uint ok_smp;
+	packed_float4 ok_tint;
+};
+static_assert(sizeof(oksl_push_Material) == 24, "");
+static_assert(alignof(oksl_push_Material) == 4, "");
+static_assert(__builtin_offsetof(oksl_push_Material, ok_albedo) == 0, "");
+static_assert(__builtin_offsetof(oksl_push_Material, ok_smp) == 4, "");
+static_assert(__builtin_offsetof(oksl_push_Material, ok_tint) == 8, "");
+inline ok_Material oksl_unpack_Material(const device oksl_push_Material& p) {
+	return ok_Material{p.ok_albedo, p.ok_smp, float4(p.ok_tint)};
+}
+
 struct ok_Material_Draw {
-	const device uint* ok_mat;
-	const device uint* ok_verts;
+	const device oksl_push_Material* ok_mat;
+	const device oksl_push_Vertex* ok_verts;
 };
 static_assert(sizeof(ok_Material_Draw) == 16, "");
 static_assert(alignof(ok_Material_Draw) == 8, "");
@@ -109,19 +135,11 @@ struct Oksl_Globals {
 	int _unused;
 };
 
-static ok_Material oksl_buffer_mat(const device uint* w, uint i) {
-	uint b = i * 6u;
-	return ok_Material{w[b + 0u], w[b + 1u], float4(as_type<float>(w[b + 2u]), as_type<float>(w[b + 3u]), as_type<float>(w[b + 4u]), as_type<float>(w[b + 5u]))};
-}
-
-static ok_Vertex oksl_buffer_verts(const device uint* w, uint i) {
-	uint b = i * 5u;
-	return ok_Vertex{float3(as_type<float>(w[b + 0u]), as_type<float>(w[b + 1u]), as_type<float>(w[b + 2u])), float2(as_type<float>(w[b + 3u]), as_type<float>(w[b + 4u]))};
-}
-
 void ok_main(constant ok_Material_Draw& u, thread Oksl_Globals& g) {
-	(g.out_v_uv = oksl_buffer_verts(u.ok_verts, uint(g.in_gl_VertexID)).ok_uv);
-	(g.out_gl_Position = float4(oksl_buffer_verts(u.ok_verts, uint(g.in_gl_VertexID)).ok_pos, 1.0f));
+	uint _t0 = {};
+	uint _t1 = {};
+	(g.out_v_uv = ((_t0 = uint(g.in_gl_VertexID)), float2(u.ok_verts[_t0].ok_uv)));
+	(g.out_gl_Position = float4(((_t1 = uint(g.in_gl_VertexID)), float3(u.ok_verts[_t1].ok_pos)), 1.0f));
 }
 
 struct Oksl_In {
