@@ -11,11 +11,12 @@
 // in place of the loader, such as SwiftShader on a machine with no GPU.
 //
 // --latency N paces frames with gpu.surface_wait instead of window/'s frame
-// events: each frame reads its input when the wait for the frame N before
-// it to be shown returns, spends MS milliseconds of CPU (--work), and draws.
-// It prints the frame interval and the latency from a frame's input to its
-// being shown (when the wait N frames later returns; on Wayland, Mesa's
-// present wait ends at wp_presentation's presented event).
+// events: each frame reads its input when the wait returns for the frame
+// N + 1 before it to be shown (N frames are left waiting), spends MS
+// milliseconds of CPU (--work), and draws. It prints the frame interval and
+// the latency from a frame's input to its being shown: when the wait N + 1
+// frames later returns, about N + 1 refreshes (on Wayland, Mesa's present
+// wait ends at wp_presentation's presented event).
 package main
 
 import "core:fmt"
@@ -168,15 +169,16 @@ main :: proc() {
 
 // The frame interval, and the latency from a frame's input to its being
 // shown, in milliseconds: median, 95th percentile and worst, past the first
-// second.
+// second. Frame i is shown when the wait before frame i + latency + 1
+// returns, since each wait leaves `latency` frames still to be shown.
 report :: proc(reads: []f64, latency: int, work_ms: f64, timeouts: int, present_wait: bool) {
 	first := 0
 	for first < len(reads) && reads[first] < 1 do first += 1
 	if len(reads) - first < latency + 2 do return
 	intervals := make([]f64, len(reads) - first - 1, context.temp_allocator)
 	for &v, i in intervals do v = (reads[first + i + 1] - reads[first + i]) * 1000
-	lags := make([]f64, len(reads) - first - latency, context.temp_allocator)
-	for &v, i in lags do v = (reads[first + i + latency] - reads[first + i]) * 1000
+	lags := make([]f64, len(reads) - first - latency - 1, context.temp_allocator)
+	for &v, i in lags do v = (reads[first + i + latency + 1] - reads[first + i]) * 1000
 	stats :: proc(v: []f64) -> (p50, p95, worst: f64) {
 		slice.sort(v)
 		return v[len(v) / 2], v[len(v) * 95 / 100], v[len(v) - 1]

@@ -1148,7 +1148,8 @@ surface_free :: proc(d: ^Device, slot: int) {
 // Waits until at most the surface's `latency` frames are still waiting to be
 // shown, or `timeout_ns` passes: false on timeout. A frame drawn after it
 // starts no more than that many frames behind the display, so call it before
-// reading the input the frame shows. A hidden, minimized or occluded window
+// reading the input the frame shows: at full rate that input is shown about
+// latency + 1 refreshes later, those frames' and its own. A hidden, minimized or occluded window
 // may never show a frame: pass a timeout, such as two refreshes. A frame
 // drawn inside a live resize (window/'s on_paint) skips the wait, as the
 // system paces those itself and may hold a frame until the resize settles.
