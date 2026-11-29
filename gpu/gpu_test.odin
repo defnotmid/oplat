@@ -525,10 +525,11 @@ test_timeline :: proc(t: ^testing.T) {
 
 // Timed passes' ticks: the GPU's clock at each one's start and end, read
 // once the submit is done. A pass drawing a large triangle a hundred times
-// over takes longer than one only clearing, an untimed pass between them
-// takes no ticks, and each round's ticks come after the last round's (on
-// Metal a resolve on the GPU read stale fragment samples). Beginning again
-// drops them. A device with no timestamps keeps none.
+// over takes longer than one only clearing (at the median of 20 rounds), an
+// untimed pass between them takes no ticks, and each round's ticks come
+// after the last round's (on Metal a resolve on the GPU read stale fragment
+// samples). Beginning again drops them. A device with no timestamps keeps
+// none.
 @(test)
 test_pass_ticks :: proc(t: ^testing.T) {
 	d: Device
@@ -551,6 +552,10 @@ test_pass_ticks :: proc(t: ^testing.T) {
 
 	tri := Tri{color = {1, 0.5, 0.25, 1}, offset = {-1, -1}, size = 2}
 	last: u64
+	// Each round's times, compared at their medians: one round can be
+	// slowed on a busy machine (lavapipe's clear once took longer than its
+	// draw under GPU-assisted validation).
+	clears, draws: [20]f64
 	for round in 0 ..< 20 {
 		begin(&r)
 		pass := Pass{timed = true}
@@ -578,9 +583,12 @@ test_pass_ticks :: proc(t: ^testing.T) {
 			testing.expectf(t, p[0] > last && p[1] >= p[0], "round %d: ticks %v, after %d", round, p, last)
 			testing.expectf(t, f64(p[1] - p[0]) * d.tick_ns < 1e9, "round %d: a pass of %v ticks", round, p[1] - p[0])
 		}
-		testing.expectf(t, draw_ns > clear_ns, "round %d: 100 triangles in %.1f µs, a clear in %.1f µs", round, draw_ns / 1000, clear_ns / 1000)
+		clears[round], draws[round] = clear_ns, draw_ns
 		last = ticks[1][1]
 	}
+	slice.sort(clears[:])
+	slice.sort(draws[:])
+	testing.expectf(t, draws[10] > clears[10], "median of 20: 100 triangles in %.1f µs, a clear in %.1f µs", draws[10] / 1000, clears[10] / 1000)
 	begin(&r)
 	ticks: [2][2]u64
 	testing.expect_value(t, pass_ticks(&r, ticks[:]), 0)
