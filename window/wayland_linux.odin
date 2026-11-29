@@ -115,6 +115,7 @@ Wayland_State :: struct {
 	xkb_compose_table:    rawptr,
 	xkb_compose_state:    rawptr,
 	mods:                 Modifiers,
+	mod_key_count:        [Modifier]u8,
 
 	repeat_rate:          i32,
 	repeat_delay_ms:      i32,
@@ -742,6 +743,65 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 }
 
 @(private)
+wayland_keysym_to_modifier :: proc(sym: u32) -> (Modifier, bool) {
+	switch sym {
+	case XKB_KEY_Shift_L, XKB_KEY_Shift_R:     return .Shift, true
+	case XKB_KEY_Control_L, XKB_KEY_Control_R: return .Ctrl, true
+	case XKB_KEY_Alt_L, XKB_KEY_Alt_R,
+	     XKB_KEY_Meta_L, XKB_KEY_Meta_R:      return .Alt, true
+	case XKB_KEY_Super_L, XKB_KEY_Super_R:     return .Super, true
+	case XKB_KEY_Caps_Lock:                   return .Caps_Lock, true
+	}
+	return .Shift, false
+}
+
+@(private)
+wayland_key_to_modifier :: proc(key: Key) -> (Modifier, bool) {
+	#partial switch key {
+	case .Left_Shift, .Right_Shift: return .Shift, true
+	case .Left_Ctrl, .Right_Ctrl:   return .Ctrl, true
+	case .Left_Alt, .Right_Alt:     return .Alt, true
+	case .Left_Super, .Right_Super: return .Super, true
+	case .Caps_Lock:                return .Caps_Lock, true
+	}
+	return .Shift, false
+}
+
+@(private)
+wayland_effective_key_modifier :: proc(code: u32, key: Key) -> (Modifier, bool) {
+	if g_wl_state.xkb_state != nil && g_xkb.state_key_get_one_sym != nil {
+		sym := g_xkb.state_key_get_one_sym(g_wl_state.xkb_state, code + 8)
+		if sym != 0 {
+			return wayland_keysym_to_modifier(sym)
+		}
+	}
+	return wayland_key_to_modifier(key)
+}
+
+@(private)
+wayland_apply_key_mod :: proc(mods: ^Modifiers, counts: ^[Modifier]u8, mod: Modifier, pressed, repeat, was_held: bool) {
+	if mod == .Caps_Lock {
+		if pressed && !repeat {
+			mods^ ~= {.Caps_Lock}
+		}
+		return
+	}
+	if pressed {
+		if !repeat && !was_held && counts[mod] < max(u8) {
+			counts[mod] += 1
+		}
+		mods^ += {mod}
+	} else {
+		if was_held && counts[mod] > 0 {
+			counts[mod] -= 1
+		}
+		if counts[mod] == 0 {
+			mods^ -= {mod}
+		}
+	}
+}
+
+@(private)
 update_cached_mods :: proc() {
 	if g_wl_state.xkb_state == nil {
 		g_wl_state.mods = {}
@@ -803,14 +863,25 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 		if slot != nil {
 			g_wl_state.keyboard_win = handle_for_slot(slot)
 			slot_clear_held_keys(slot)
+			g_wl_state.mod_key_count = {}
+			enter_mods: Modifiers
 			if arr := args[2].a; arr != nil && arr.data != nil && arr.size >= size_of(u32) {
 				count := int(arr.size) / size_of(u32)
 				codes := ([^]u32)(arr.data)[:count]
 				for code in codes {
-					slot_key_down(slot, evdev_to_key(code))
+					k := evdev_to_key(code)
+					slot_key_down(slot, k)
+					if mod, ok := wayland_effective_key_modifier(code, k); ok && mod != .Caps_Lock {
+						if g_wl_state.mod_key_count[mod] < max(u8) {
+							g_wl_state.mod_key_count[mod] += 1
+						}
+						enter_mods += {mod}
+					}
 				}
 			}
+			g_wl_state.mods |= enter_mods
 			focus_mods := g_wl_state.mods | mods_from_held_keys(slot.held_keys)
+			g_wl_state.mods = focus_mods
 			push_event(Event{
 				kind    = .Focus,
 				window  = g_wl_state.keyboard_win,
@@ -820,6 +891,8 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 		}
 	case 2: // leave(serial, surface)
 		g_wl_state.repeat_active = false
+		g_wl_state.mod_key_count = {}
+		g_wl_state.mods &= {.Caps_Lock}
 		if g_xkb.has_compose && g_wl_state.xkb_compose_state != nil {
 			g_xkb.compose_state_reset(g_wl_state.xkb_compose_state)
 		}
@@ -845,9 +918,15 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 		code := args[2].u
 		st := args[3].u
 		key := evdev_to_key(code)
+		was_held := slot != nil && key != .Unknown && (key in slot.held_keys)
+		mod, has_mod := wayland_effective_key_modifier(code, key)
 
+		// wl_keyboard sends key before modifiers, so reflect this key in mods before emitting it.
 		switch st {
 		case WL_KEYBOARD_KEY_STATE_PRESSED:
+			if has_mod {
+				wayland_apply_key_mod(&g_wl_state.mods, &g_wl_state.mod_key_count, mod, true, false, was_held)
+			}
 			slot_key_down(slot, key)
 			push_event(Event{
 				kind   = .Key_Down,
@@ -870,6 +949,9 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 				g_wl_state.repeat_next = time.tick_add(time.tick_now(), time.Duration(delay) * time.Millisecond)
 			}
 		case WL_KEYBOARD_KEY_STATE_REPEATED:
+			if has_mod {
+				wayland_apply_key_mod(&g_wl_state.mods, &g_wl_state.mod_key_count, mod, true, true, was_held)
+			}
 			slot_key_down(slot, key)
 			// Compositor sent native v10+ repeat; disable client timer for this key.
 			if g_wl_state.repeat_active && g_wl_state.repeat_code == code {
@@ -884,6 +966,9 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 			})
 			emit_key_text(g_wl_state.keyboard_win, code)
 		case WL_KEYBOARD_KEY_STATE_RELEASED:
+			if has_mod {
+				wayland_apply_key_mod(&g_wl_state.mods, &g_wl_state.mod_key_count, mod, false, false, was_held)
+			}
 			slot_key_up(slot, key)
 			if g_wl_state.repeat_active && g_wl_state.repeat_code == code {
 				g_wl_state.repeat_active = false

@@ -507,6 +507,59 @@ test_held_keys :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_wayland_key_modifier_transition :: proc(t: ^testing.T) {
+	when ODIN_OS == .Linux {
+		mods: Modifiers
+		counts: [Modifier]u8
+
+		// Pressing Left_Ctrl sets .Ctrl immediately; releasing clears it.
+		wayland_apply_key_mod(&mods, &counts, .Ctrl, true, false, false)
+		testing.expect_value(t, mods, Modifiers{.Ctrl})
+		testing.expect_value(t, counts[.Ctrl], u8(1))
+
+		// Key repeat must not double-count.
+		wayland_apply_key_mod(&mods, &counts, .Ctrl, true, true, true)
+		testing.expect_value(t, counts[.Ctrl], u8(1))
+
+		// Pressing Right_Ctrl keeps count at 2; releasing Left_Ctrl leaves .Ctrl set.
+		wayland_apply_key_mod(&mods, &counts, .Ctrl, true, false, false)
+		testing.expect_value(t, counts[.Ctrl], u8(2))
+		wayland_apply_key_mod(&mods, &counts, .Ctrl, false, false, true)
+		testing.expect_value(t, mods, Modifiers{.Ctrl})
+		testing.expect_value(t, counts[.Ctrl], u8(1))
+
+		// Releasing the remaining Ctrl key clears .Ctrl.
+		wayland_apply_key_mod(&mods, &counts, .Ctrl, false, false, true)
+		testing.expect_value(t, mods, Modifiers{})
+		testing.expect_value(t, counts[.Ctrl], u8(0))
+
+		// Caps_Lock toggles on initial press only, unaffected by repeat/release.
+		wayland_apply_key_mod(&mods, &counts, .Caps_Lock, true, false, false)
+		testing.expect(t, .Caps_Lock in mods)
+		wayland_apply_key_mod(&mods, &counts, .Caps_Lock, true, true, true)
+		testing.expect(t, .Caps_Lock in mods)
+		wayland_apply_key_mod(&mods, &counts, .Caps_Lock, false, false, true)
+		testing.expect(t, .Caps_Lock in mods)
+		wayland_apply_key_mod(&mods, &counts, .Caps_Lock, true, false, false)
+		testing.expect(t, !(.Caps_Lock in mods))
+
+		// XKB modifier keysym mapping (handles XKB layout remaps such as CapsLock -> Control_L).
+		m, ok := wayland_keysym_to_modifier(XKB_KEY_Control_L)
+		testing.expect(t, ok && m == .Ctrl)
+		m, ok = wayland_keysym_to_modifier(XKB_KEY_Shift_R)
+		testing.expect(t, ok && m == .Shift)
+		m, ok = wayland_keysym_to_modifier(XKB_KEY_Alt_L)
+		testing.expect(t, ok && m == .Alt)
+		m, ok = wayland_keysym_to_modifier(XKB_KEY_Super_L)
+		testing.expect(t, ok && m == .Super)
+		m, ok = wayland_keysym_to_modifier(XKB_KEY_Caps_Lock)
+		testing.expect(t, ok && m == .Caps_Lock)
+		_, bad := wayland_keysym_to_modifier('a')
+		testing.expect(t, !bad)
+	}
+}
+
+@(test)
 test_win32_hidden_smoke :: proc(t: ^testing.T) {
 	when ODIN_OS == .Windows {
 		w, err := open({

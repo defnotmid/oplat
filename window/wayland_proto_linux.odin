@@ -49,6 +49,29 @@ XKB_COMPOSE_COMPOSED :: c.int(2)
 XKB_COMPOSE_CANCELLED :: c.int(3)
 
 @(private)
+XKB_KEY_Shift_L   :: u32(0xFFE1)
+@(private)
+XKB_KEY_Shift_R   :: u32(0xFFE2)
+@(private)
+XKB_KEY_Control_L :: u32(0xFFE3)
+@(private)
+XKB_KEY_Control_R :: u32(0xFFE4)
+@(private)
+XKB_KEY_Caps_Lock :: u32(0xFFE5)
+@(private)
+XKB_KEY_Meta_L    :: u32(0xFFE7)
+@(private)
+XKB_KEY_Meta_R    :: u32(0xFFE8)
+@(private)
+XKB_KEY_Alt_L     :: u32(0xFFE9)
+@(private)
+XKB_KEY_Alt_R     :: u32(0xFFEA)
+@(private)
+XKB_KEY_Super_L   :: u32(0xFFEB)
+@(private)
+XKB_KEY_Super_R   :: u32(0xFFEC)
+
+@(private)
 XDG_TOPLEVEL_STATE_MAXIMIZED :: u32(1)
 @(private)
 XDG_TOPLEVEL_STATE_FULLSCREEN :: u32(2)
@@ -552,8 +575,8 @@ ensure_wayland_libs :: proc() -> bool {
 			g_xkb = {}
 			return false
 		}
-		comp_ok := true
-		comp_ok &= load_sym(lib, &g_xkb.state_key_get_one_sym, "xkb_state_key_get_one_sym")
+		_ = load_sym(lib, &g_xkb.state_key_get_one_sym, "xkb_state_key_get_one_sym")
+		comp_ok := g_xkb.state_key_get_one_sym != nil
 		comp_ok &= load_sym(lib, &g_xkb.compose_table_new_from_locale, "xkb_compose_table_new_from_locale")
 		comp_ok &= load_sym(lib, &g_xkb.compose_table_unref, "xkb_compose_table_unref")
 		comp_ok &= load_sym(lib, &g_xkb.compose_state_new, "xkb_compose_state_new")
