@@ -447,8 +447,12 @@ test_surface_headless :: proc(t: ^testing.T) {
 		{color = {0, 1, 0, 1}, offset = {0.1, -0.9}, size = 0.8},
 	}
 	sizes := [2][2]u32{{W, H}, {W / 2, H / 2}}
+	waited, shown := 0, 0
 	for size in sizes {
 		for frame in 0 ..< 3 {
+			// The frame before this one is shown, or the wait gives up.
+			waited += 1
+			if surface_wait(&d, s, 500_000_000) do shown += 1
 			begin(&r)
 			tex, ok := acquire(&r, s, size.x, size.y)
 			if !testing.expectf(t, ok, "%dx%d frame %d: no image", size.x, size.y, frame) do return
@@ -478,6 +482,9 @@ test_surface_headless :: proc(t: ^testing.T) {
 		}
 	}
 
+	// A headless surface shows each frame as it is presented, or, with no
+	// present wait, surface_wait doesn't wait.
+	testing.expectf(t, shown == waited, "surface_wait: %d of %d frames shown in time (present wait: %v)", shown, waited, d.present_wait)
 	multi, merr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = format}, {}, {}, {}}, samples = 4})
 	if !testing.expect_value(t, merr, Error.None) do return
 	defer pipeline_destroy(&d, multi)

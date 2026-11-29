@@ -26,6 +26,7 @@ import "base:intrinsics"
 import "core:fmt"
 import "core:sync"
 import CG "core:sys/darwin/CoreGraphics"
+import "core:time"
 import NS "core:sys/darwin/Foundation"
 import MTL "vendor:darwin/Metal"
 import CA "vendor:darwin/QuartzCore"
@@ -39,6 +40,9 @@ Device_Backend :: struct {
 	tables:       ^MTL.Buffer, // the Tables header: ten pointers to ids
 	sampler_ids:  ^MTL.Buffer,
 	samplers:     [MAX_SAMPLERS]^MTL.SamplerState,
+	// A presented handler per surface slot, made with the device and kept
+	// to its end: a drawable can be shown after its surface is gone.
+	presented:    [MAX_SURFACES]^NS.Block,
 	name_storage: [256]u8,
 }
 
@@ -133,6 +137,9 @@ Surface_Backend :: struct {
 	view:          ^NS.Object, // the NSView it sits on; nil when headless
 	drawable:      ^CA.MetalDrawable, // this frame's, retained until submit
 	width, height: u32,
+	// Drawables shown, counted by the presented handler, which posts `shown`.
+	shown_frames:  u64,
+	shown:         sync.Sema,
 }
 
 _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
@@ -159,6 +166,15 @@ _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
 	d.queue = d.mtl->newCommandQueue()
 	d.queue->addResidencySet(d.residency)
 	d.event = d.mtl->newSharedEvent()
+	d.present_wait = true
+	for &block, i in d.presented {
+		on_presented :: proc "c" (user: rawptr, drawable: ^MTL.Drawable) {
+			row := (^Surface_Row)(user)
+			intrinsics.atomic_add(&row.shown_frames, 1)
+			sync.sema_post(&row.shown)
+		}
+		block = NS.Block_createGlobalWithParam(&d.surfaces[i], on_presented, d.allocator)
+	}
 	return tables_init(d)
 }
 
@@ -230,6 +246,7 @@ _device_wait_idle :: proc(d: ^Device) {
 }
 
 _device_destroy :: proc(d: ^Device) {
+	for block in d.presented do if block != nil do free(block, d.allocator)
 	for smp in d.samplers do if smp != nil do smp->release()
 	for b in ([3]^MTL.Buffer{d.ids, d.tables, d.sampler_ids}) do if b != nil do b->release()
 	if d.event != nil do d.event->release()
@@ -700,7 +717,8 @@ _surface_create :: proc(d: ^Device, row: ^Surface_Row, desc: Surface_Desc) -> Er
 	// copied out (tests).
 	layer->setFramebufferOnly(!row.headless)
 	layer->setOpaque(true)
-	layer->setMaximumDrawableCount(3)
+	// One drawable shown and `latency` waiting (surface_wait), 2 or 3.
+	layer->setMaximumDrawableCount(NS.UInteger(clamp(row.latency + 1, 2, 3)))
 	// During a live resize Core Animation shows the layer's last frame at
 	// the window's new size until one drawn at that size is presented,
 	// scaled by default, so the content seems to shrink and spring back;
@@ -727,6 +745,18 @@ _surface_destroy :: proc(d: ^Device, row: ^Surface_Row) {
 	row.backend = {}
 }
 
+// Waits for `frame` drawables to have been shown, as the presented handler
+// counts them.
+_surface_wait :: proc(d: ^Device, row: ^Surface_Row, frame: u64, timeout_ns: u64) -> bool {
+	start := time.tick_now()
+	limit := time.Duration(min(timeout_ns, u64(max(i64))))
+	for intrinsics.atomic_load(&row.shown_frames) < frame {
+		left := limit - time.tick_since(start)
+		if left <= 0 || !sync.sema_wait_with_timeout(&row.shown, left) do return intrinsics.atomic_load(&row.shown_frames) >= frame
+	}
+	return true
+}
+
 _acquire :: proc(r: ^Recorder, row: ^Surface_Row, tex: ^Texture_Row, width, height: u32) -> (u32, bool) {
 	pool := NS.scoped_autoreleasepool()
 	_ = pool
@@ -738,6 +768,9 @@ _acquire :: proc(r: ^Recorder, row: ^Surface_Row, tex: ^Texture_Row, width, heig
 	if drawable == nil do return 0, false
 	(^NS.Object)(drawable)->retain()
 	row.drawable = drawable
+	// The surface's slot is its row's place in the table.
+	slot := int((uintptr(row) - uintptr(raw_data(r.device.surfaces))) / size_of(Surface_Row))
+	(^MTL.Drawable)(drawable)->addPresentedHandler(MTL.DrawablePresentedHandler(r.device.presented[slot]))
 	tex.texture = drawable->texture()
 	// The drawable's own size: AppKit may change drawableSize during layout.
 	tex.width, tex.height, tex.format = u32(tex.texture->width()), u32(tex.texture->height()), row.format

@@ -179,6 +179,9 @@ Surface_Backend :: struct {
 	// the spare): a semaphore is reused only once that wait is done.
 	acquire_point: [MAX_SWAPCHAIN_IMAGES]u64,
 	spare_point:   u64,
+	// The frame number the swapchain was made at: present ids are its own,
+	// so earlier frames, presented to the one before, count as shown.
+	base_frame:    u64,
 }
 
 @(private = "file")
@@ -446,11 +449,32 @@ _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
 	}
 	f: Features
 	features_enable(&f)
-	device_extensions: [1]cstring
+	device_extensions: [3]cstring
 	device_extension_count: u32
+	// Present ids and waits are optional: without them surface_wait waits
+	// for nothing.
+	present_id := vk.PhysicalDevicePresentIdFeaturesKHR {
+		sType = .PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR,
+	}
+	present_wait := vk.PhysicalDevicePresentWaitFeaturesKHR {
+		sType = .PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR,
+		pNext = &present_id,
+	}
 	if (d.has_platform || d.has_headless) && has_device_extension(d.physical, vk.KHR_SWAPCHAIN_EXTENSION_NAME) {
 		device_extensions[0], device_extension_count = vk.KHR_SWAPCHAIN_EXTENSION_NAME, 1
 		d.has_swapchain = true
+		if has_device_extension(d.physical, vk.KHR_PRESENT_ID_EXTENSION_NAME) && has_device_extension(d.physical, vk.KHR_PRESENT_WAIT_EXTENSION_NAME) {
+			q := vk.PhysicalDeviceFeatures2 {
+				sType = .PHYSICAL_DEVICE_FEATURES_2,
+				pNext = &present_wait,
+			}
+			vk.GetPhysicalDeviceFeatures2(d.physical, &q)
+			if present_id.presentId && present_wait.presentWait {
+				device_extensions[1], device_extensions[2], device_extension_count = vk.KHR_PRESENT_ID_EXTENSION_NAME, vk.KHR_PRESENT_WAIT_EXTENSION_NAME, 3
+				f.v13.pNext = &present_wait
+				d.present_wait = true
+			}
+		}
 	}
 	dci := vk.DeviceCreateInfo {
 		sType                   = .DEVICE_CREATE_INFO,
@@ -1324,6 +1348,17 @@ _submit :: proc(r: ^Recorder, point: u64) {
 		pImageIndices      = &r.images[0],
 		pResults           = &results[0],
 	}
+	// Each present carries its frame number, for surface_wait.
+	ids: [MAX_ACQUIRED]u64
+	present_ids := vk.PresentIdKHR {
+		sType          = .PRESENT_ID_KHR,
+		swapchainCount = u32(n),
+		pPresentIds    = &ids[0],
+	}
+	if d.present_wait {
+		for i in 0 ..< n do ids[i] = d.surfaces[slots_check(&d.surface_slots, u32(r.acquired[i]))].frames
+		pi.pNext = &present_ids
+	}
 	vk.QueuePresentKHR(d.queue, &pi)
 	for i in 0 ..< n {
 		if results[i] != .SUCCESS {
@@ -1471,6 +1506,7 @@ swapchain_release :: proc(d: ^Device, row: ^Surface_Row) {
 @(private = "file")
 swapchain_build :: proc(d: ^Device, row: ^Surface_Row, width, height: u32) -> bool {
 	vk.DeviceWaitIdle(d.vk_device)
+	row.base_frame = row.frames
 	caps: vk.SurfaceCapabilitiesKHR
 	if vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, row.vk_surface, &caps) != .SUCCESS do return false
 	extent := caps.currentExtent
@@ -1538,6 +1574,17 @@ swapchain_build :: proc(d: ^Device, row: ^Surface_Row, width, height: u32) -> bo
 		row.image_count = i + 1
 	}
 	row.width, row.height, row.asked, row.stale = extent.width, extent.height, {width, height}, false
+	return true
+}
+
+// Waits for the present carrying `frame` to be shown, on the swapchain made
+// since. A lost or out-of-date swapchain shows nothing more: done.
+_surface_wait :: proc(d: ^Device, row: ^Surface_Row, frame: u64, timeout_ns: u64) -> bool {
+	if !d.present_wait || row.swapchain == 0 || frame <= row.base_frame do return true
+	#partial switch vk.WaitForPresentKHR(d.vk_device, row.swapchain, frame, timeout_ns) {
+	case .TIMEOUT:
+		return false
+	}
 	return true
 }
 

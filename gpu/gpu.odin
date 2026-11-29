@@ -338,6 +338,9 @@ Surface_Desc :: struct {
 	display: rawptr,
 	surface: rawptr,
 	present: Present_Mode,
+	// Frames presented to it that may still wait to be shown, as
+	// surface_wait counts them: 0 is 1.
+	latency: u32,
 }
 
 Surface_Row :: struct {
@@ -345,6 +348,8 @@ Surface_Row :: struct {
 	format:        Format,
 	headless:      bool, // its images can be copied from; a window's can't
 	pending:       bool, // acquired and not yet submitted
+	latency:       u32,
+	frames:        u64, // the frames submitted to it, the last one's number
 	using backend: Surface_Backend,
 }
 
@@ -396,6 +401,9 @@ Device :: struct {
 	// A CPU implementation of the API (lavapipe, SwiftShader): a caller with
 	// a CPU renderer of its own may prefer that.
 	software:          bool,
+	// surface_wait waits for frames to be shown: on Metal always, on Vulkan
+	// where the device has present waits (VK_KHR_present_wait).
+	present_wait:      bool,
 	validation_errors: int, // counted while debug is on
 	texture_slots:     Slots,
 	textures:          []Texture_Row,
@@ -848,6 +856,7 @@ submit :: proc(r: ^Recorder) -> Timeline {
 	d := r.device
 	sync.guard(&d.mutex)
 	d.timeline += 1
+	for s in r.acquired[:r.acquired_n] do d.surfaces[slots_check(&d.surface_slots, u32(s))].frames += 1
 	_submit(r, d.timeline)
 	for s in r.acquired[:r.acquired_n] do d.surfaces[slots_check(&d.surface_slots, u32(s))].pending = false
 	r.acquired_n = 0
@@ -864,7 +873,7 @@ surface_create :: proc(d: ^Device, desc: Surface_Desc) -> (Surface, Error) {
 		return 0, .Full
 	}
 	row := &d.surfaces[slot]
-	row^ = {texture = Texture(th), headless = desc.display == nil && desc.surface == nil}
+	row^ = {texture = Texture(th), headless = desc.display == nil && desc.surface == nil, latency = max(desc.latency, 1)}
 	d.textures[tslot] = {}
 	if err := _surface_create(d, row, desc); err != .None {
 		_surface_destroy(d, row)
@@ -892,6 +901,27 @@ surface_free :: proc(d: ^Device, slot: int) {
 	d.textures[tslot] = {}
 	slots_give(&d.texture_slots, tslot)
 	slots_give(&d.surface_slots, slot)
+}
+
+// Waits until at most the surface's `latency` frames are still waiting to be
+// shown, or `timeout_ns` passes: false on timeout. A frame drawn after it
+// starts no more than that many frames behind the display, so call it before
+// reading the input the frame shows. A hidden, minimized or occluded window
+// may never show a frame: pass a timeout, such as two refreshes. A frame
+// drawn inside a live resize (window/'s on_paint) skips the wait, as the
+// system paces those itself and may hold a frame until the resize settles.
+// acquire still never blocks on Vulkan. Where Vulkan has no present wait
+// (VK_KHR_present_wait) it waits for nothing, and FIFO paces alone.
+surface_wait :: proc(d: ^Device, s: Surface, timeout_ns: u64) -> bool {
+	row: ^Surface_Row
+	frame: u64
+	{
+		sync.guard(&d.mutex)
+		row = &d.surfaces[slots_check(&d.surface_slots, u32(s))]
+		if row.frames <= u64(row.latency) do return true
+		frame = row.frames - u64(row.latency)
+	}
+	return _surface_wait(d, row, frame, timeout_ns)
 }
 
 // The format of the surface's images, for the pipelines that draw to them.
