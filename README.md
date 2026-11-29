@@ -14,7 +14,7 @@ stay in them.
   backend, and no Direct3D: oksl's DXBC has only run on WARP and vkd3d, and
   D3D12 has no shader pointers.
 - `audio/`: one push-based f32 playback stream, at the source's rate and
-  channel count. WASAPI, CoreAudio and ALSA.
+  channel count. WASAPI, CoreAudio and PipeWire.
 
 The packages import nothing of each other (`make check`). Each OS's backend
 is picked by file name (`_linux.odin`, `_darwin.odin`, `_windows.odin`), with
