@@ -254,9 +254,9 @@ exactly:
   fragment's coverage (SPIR-V's SampleMask, MSL's `[[sample_mask]]`): bit
   N is sample N, and a multisampled target's samples resolve by averaging.
 - A texture's missing components read as (0, 0, 0, 1): `R8_Unorm`,
-  `R16_Float` and `R32_Float` as (r, 0, 0, 1), `RG16_Float` as (r, g, 0, 1),
-  on both APIs. `R32_Float` is sampled with Nearest: neither API promises to
-  filter it.
+  `R16_Unorm`, `R16_Float` and `R32_Float` as (r, 0, 0, 1), `RG16_Float` as
+  (r, g, 0, 1), on both APIs. `R32_Float` is sampled with Nearest: neither
+  API promises to filter it.
   oksl's CPU reads its Gray8 channel images and its F32 ones with fewer than
   four floats the same, so a host gives it R16F and RG16F texels as F32.
 

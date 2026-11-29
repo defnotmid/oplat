@@ -941,7 +941,9 @@ surface_free :: proc(d: ^Device, slot: int) {
 // drawn inside a live resize (window/'s on_paint) skips the wait, as the
 // system paces those itself and may hold a frame until the resize settles.
 // acquire still never blocks on Vulkan. Where Vulkan has no present wait
-// (VK_KHR_present_wait) it waits for nothing, and FIFO paces alone.
+// (VK_KHR_present_wait) it waits for nothing, and FIFO paces alone. Don't
+// call it while another thread acquires from or destroys the same surface:
+// either can replace what it waits on.
 surface_wait :: proc(d: ^Device, s: Surface, timeout_ns: u64) -> bool {
 	row: ^Surface_Row
 	frame: u64
@@ -965,10 +967,12 @@ surface_format :: proc(d: ^Device, s: Surface) -> Format {
 // surfaces) the image has that size instead: texture_size gives it. On Vulkan it never
 // blocks: false means no image is ready (a hidden or occluded window, or one
 // being resized) and the frame is skipped. On Metal it can wait up to a
-// second for a drawable (CAMetalLayer.nextDrawable). The texture is valid
-// until submit, which presents it. One surface is acquired at most once per
-// submit. Only a headless surface's images can be copied from: a window's
-// keep the compression a copy source would cost.
+// second for a drawable (CAMetalLayer.nextDrawable), letting other threads
+// use the device meanwhile. The texture is valid until submit, which
+// presents it. One surface is acquired at most once per submit, and by one
+// thread at a time, which also waits on it (surface_wait) and destroys it.
+// Only a headless surface's images can be copied from: a window's keep the
+// compression a copy source would cost.
 acquire :: proc(r: ^Recorder, s: Surface, width, height: u32) -> (Texture, bool) {
 	assert(!r.in_pass && r.acquired_n < MAX_ACQUIRED && width > 0 && height > 0)
 	d := r.device

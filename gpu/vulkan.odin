@@ -13,6 +13,7 @@
 // - vendor:vulkan's procedures are globals, so a process has one device.
 package gpu
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:dynlib"
 import "core:fmt"
@@ -189,7 +190,8 @@ Surface_Backend :: struct {
 debug_callback :: proc "system" (severity: vk.DebugUtilsMessageSeverityFlagsEXT, types: vk.DebugUtilsMessageTypeFlagsEXT, data: ^vk.DebugUtilsMessengerCallbackDataEXT, user: rawptr) -> b32 {
 	context = runtime.default_context()
 	if .ERROR in severity {
-		(^Device)(user).validation_errors += 1
+		// Any thread's call can report one (pipelines are made outside the lock).
+		intrinsics.atomic_add(&(^Device)(user).validation_errors, 1)
 		fmt.eprintln("gpu (Vulkan validation):", data.pMessage)
 	} else if .WARNING in severity {
 		fmt.eprintln("gpu (Vulkan validation, warning):", data.pMessage)
@@ -786,9 +788,11 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 		sharingMode   = .EXCLUSIVE,
 		initialLayout = .UNDEFINED,
 	}
-	// Formats beyond Vulkan's mandatory ones (R16_UNORM) may be missing.
+	// Formats beyond Vulkan's mandatory ones (R16_UNORM) may be missing, and
+	// a format's sample counts are its own.
 	ifp: vk.ImageFormatProperties
 	if vk.GetPhysicalDeviceImageFormatProperties(d.physical, ici.format, ici.imageType, ici.tiling, ici.usage, ici.flags, &ifp) != .SUCCESS do return .Missing_Feature
+	if !(ici.samples <= ifp.sampleCounts) do return .Missing_Feature
 	check(vk.CreateImage(d.vk_device, &ici, nil, &row.image)) or_return
 	req: vk.MemoryRequirements
 	vk.GetImageMemoryRequirements(d.vk_device, row.image, &req)
@@ -1510,7 +1514,6 @@ swapchain_release :: proc(d: ^Device, row: ^Surface_Row) {
 @(private = "file")
 swapchain_build :: proc(d: ^Device, row: ^Surface_Row, width, height: u32) -> bool {
 	vk.DeviceWaitIdle(d.vk_device)
-	row.base_frame = row.frames
 	caps: vk.SurfaceCapabilitiesKHR
 	if vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, row.vk_surface, &caps) != .SUCCESS do return false
 	extent := caps.currentExtent
@@ -1557,6 +1560,7 @@ swapchain_build :: proc(d: ^Device, row: ^Surface_Row, width, height: u32) -> bo
 	swapchain_release(d, row)
 	if old != 0 do vk.DestroySwapchainKHR(d.vk_device, old, nil)
 	row.swapchain = swapchain
+	row.base_frame = row.frames
 	n: u32
 	vk.GetSwapchainImagesKHR(d.vk_device, swapchain, &n, nil)
 	if n > MAX_SWAPCHAIN_IMAGES {

@@ -1265,17 +1265,18 @@ test_formats :: proc(t: ^testing.T) {
 		channels: int,
 	}{{.R8_Unorm, 1}, {.R16_Float, 1}, {.RG16_Float, 2}, {.RGBA16_Float, 4}, {.R16_Unorm, 1}, {.R32_Float, 1}}
 	for f in formats {
-		tris, perr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = f.format}, {}, {}, {}}})
-		if !testing.expect_value(t, perr, Error.None) do return
-		defer pipeline_destroy(&d, tris)
+		// R16_Unorm is optional on Vulkan, and a pipeline can't name a
+		// format the device lacks.
 		tex, terr := texture_create(&d, {width = W, height = H, format = f.format, usage = {.Color_Target, .Sampled}})
-		// R16_Unorm is optional on Vulkan.
 		if terr == .Missing_Feature && f.format == .R16_Unorm {
 			fmt.printfln("%v: not on %s, skipped", f.format, d.name)
 			continue
 		}
 		if !testing.expect_value(t, terr, Error.None) do return
 		defer texture_destroy(&d, tex)
+		tris, perr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = f.format}, {}, {}, {}}})
+		if !testing.expect_value(t, perr, Error.None) do return
+		defer pipeline_destroy(&d, tris)
 		begin(&r)
 		pass := Pass{}
 		pass.colors[0] = {texture = tex, load = .Clear, clear = CLEAR}
