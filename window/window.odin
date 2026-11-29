@@ -668,9 +668,17 @@ mods_from_held_keys :: proc(keys: bit_set[Key]) -> Modifiers {
 }
 
 // hit_test classifies logical coordinates (x, y) in a window of size width x height.
-// Evaluation order: client_rects (.Normal), then resize edges/corners when resizable
-// and not maximized (.Resize_*), then titlebar (.Draggable), otherwise .Normal.
-hit_test :: proc(chrome: Chrome, width, height: f32, x, y: f32, resizable := true, maximized := false) -> Hit_Test {
+// Evaluation order: client_rects (.Normal), then traffic_lights_inset (.Normal on
+// macOS borderless windows), then resize edges/corners when resizable and not
+// maximized (.Resize_*), then titlebar (.Draggable), otherwise .Normal.
+hit_test :: proc(
+	chrome: Chrome,
+	width, height: f32,
+	x, y: f32,
+	resizable := true,
+	maximized := false,
+	traffic_lights_inset: f32 = 0,
+) -> Hit_Test {
 	if width <= 0 || height <= 0 {
 		return .Normal
 	}
@@ -678,6 +686,9 @@ hit_test :: proc(chrome: Chrome, width, height: f32, x, y: f32, resizable := tru
 		if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
 			return .Normal
 		}
+	}
+	if traffic_lights_inset > 0 && chrome.titlebar_height > 0 && x >= 0 && x < traffic_lights_inset && y >= 0 && y < chrome.titlebar_height {
+		return .Normal
 	}
 	if resizable && !maximized && chrome.resize_border > 0 {
 		b := chrome.resize_border
@@ -710,7 +721,16 @@ eval_hit_test :: proc(slot: ^Window_Slot, x, y: f32) -> Hit_Test {
 		resize_border   = slot.chrome_resize_border,
 		client_rects    = slot.chrome_client_rects[:slot.chrome_client_rect_count],
 	}
-	return hit_test(chrome, f32(slot.width), f32(slot.height), x, y, .Resizable in slot.flags, slot.maximized)
+	return hit_test(
+		chrome,
+		f32(slot.width),
+		f32(slot.height),
+		x,
+		y,
+		.Resizable in slot.flags,
+		slot.maximized,
+		backend_traffic_lights_inset(slot),
+	)
 }
 
 @(private)
@@ -935,6 +955,19 @@ set_chrome :: proc(w: Window, chrome: Chrome) {
 		return
 	}
 	apply_chrome(slot, chrome)
+	backend_set_chrome(slot)
+}
+
+// traffic_lights_inset returns how far macOS traffic-light window buttons
+// extend from the window's left edge in logical pixels (including symmetric
+// right-side padding). Returns 0 off macOS, on non-borderless windows, and in
+// fullscreen.
+traffic_lights_inset :: proc(w: Window) -> f32 {
+	slot := resolve_slot(w)
+	if slot == nil {
+		return 0
+	}
+	return backend_traffic_lights_inset(slot)
 }
 
 show :: proc(w: Window) {

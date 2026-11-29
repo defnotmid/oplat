@@ -239,6 +239,11 @@ test_hit_test_pure :: proc(t: ^testing.T) {
 	testing.expect_value(t, hit_test({titlebar_height = 0, resize_border = 6}, 800, 600, 400, 16), Hit_Test.Normal)
 	testing.expect_value(t, hit_test({}, 800, 600, 400, 16), Hit_Test.Normal)
 	testing.expect_value(t, hit_test(chrome, 0, 600, 2, 2), Hit_Test.Normal)
+
+	// macOS traffic-light strip is treated as a client area in hit_test.
+	testing.expect_value(t, hit_test(chrome, 800, 600, 2, 2, traffic_lights_inset = 76), Hit_Test.Normal)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 40, 16, traffic_lights_inset = 76), Hit_Test.Normal)
+	testing.expect_value(t, hit_test(chrome, 800, 600, 80, 16, traffic_lights_inset = 76), Hit_Test.Draggable)
 }
 
 @(test)
@@ -411,6 +416,7 @@ test_invalid_window_operations :: proc(t: ^testing.T) {
 	close(0)
 	hk_buf: [4]Key
 	testing.expect_value(t, len(held_keys(0, hk_buf[:])), 0)
+	testing.expect_value(t, traffic_lights_inset(0), f32(0.0))
 }
 
 @(test)
@@ -475,6 +481,7 @@ test_win32_hidden_smoke :: proc(t: ^testing.T) {
 		testing.expect(t, nh.surface != nil, "HWND must be non-nil")
 		testing.expect(t, scale(w) >= 1.0, "scale must be positive")
 		testing.expect(t, refresh_hz(w) > 0, "refresh_hz must be positive")
+		testing.expect_value(t, traffic_lights_inset(w), f32(0.0))
 
 		frame, ferr := begin_frame(w)
 		testing.expect_value(t, ferr, Error.None)
@@ -540,6 +547,7 @@ test_appkit_hidden_smoke :: proc(t: ^testing.T) {
 		testing.expect(t, nh.surface != nil, "content NSView must be non-nil")
 		testing.expect(t, scale(w) >= 1.0, "scale must be positive")
 		testing.expect(t, refresh_hz(w) > 0, "refresh_hz must be positive")
+		testing.expect_value(t, traffic_lights_inset(w), f32(0.0))
 
 		frame, ferr := begin_frame(w)
 		testing.expect_value(t, ferr, Error.None)
@@ -557,9 +565,11 @@ test_appkit_hidden_smoke :: proc(t: ^testing.T) {
 			width  = 320,
 			height = 240,
 			flags  = {.Hidden, .Borderless, .Resizable},
+			chrome = {titlebar_height = 36, resize_border = 6},
 		})
 		testing.expect_value(t, berr, Error.None)
 		if berr == .None {
+			testing.expect(t, traffic_lights_inset(bw) > 0, "borderless macOS window must report positive traffic_lights_inset")
 			bframe, bferr := begin_frame(bw)
 			testing.expect_value(t, bferr, Error.None)
 			if bferr == .None {

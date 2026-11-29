@@ -1102,6 +1102,17 @@ backend_set_cursor :: proc(slot: ^Window_Slot, cursor: Cursor) {
 }
 
 @(private)
+backend_set_chrome :: proc(slot: ^Window_Slot) {
+	_ = slot
+}
+
+@(private)
+backend_traffic_lights_inset :: proc(slot: ^Window_Slot) -> f32 {
+	_ = slot
+	return 0
+}
+
+@(private)
 backend_set_min_size :: proc(slot: ^Window_Slot, width, height: i32) {
 	_ = slot
 	_ = width

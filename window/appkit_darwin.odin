@@ -334,6 +334,7 @@ on_window_did_resize :: proc(notification: ^NS.Notification) {
 		return
 	}
 	sync_slot_size(slot)
+	layout_traffic_lights(slot)
 	handle := handle_for_slot(slot)
 	push_event(Event{
 		kind         = .Resize,
@@ -435,6 +436,7 @@ on_window_did_exit_fullscreen :: proc(notification: ^NS.Notification) {
 	slot := slot_from_ns_window(cast(^AK.Window)notification->object())
 	if slot != nil {
 		slot.fullscreen = false
+		layout_traffic_lights(slot)
 	}
 }
 
@@ -759,6 +761,100 @@ modifier_key_from_code :: proc(code: u16) -> (Key, AK.EventModifierFlag, bool) {
 }
 
 @(private)
+layout_traffic_lights :: proc(slot: ^Window_Slot) {
+	ns_win := slot.backend.ns_window
+	if ns_win == nil || !(.Borderless in slot.flags) || slot.fullscreen {
+		return
+	}
+	ns_win->setTitlebarAppearsTransparent(true)
+	ns_win->setTitleVisibility(.Hidden)
+
+	buttons := [3]AK.WindowButton{.CloseButton, .MiniaturizeButton, .ZoomButton}
+	for btn_kind in buttons {
+		if btn := ns_win->standardWindowButton(btn_kind); btn != nil {
+			btn->setHidden(false)
+		}
+	}
+
+	if slot.chrome_titlebar_height <= 0 {
+		return
+	}
+	close_btn := ns_win->standardWindowButton(.CloseButton)
+	if close_btn == nil {
+		return
+	}
+	titlebar := close_btn->superview()
+	if titlebar == nil {
+		return
+	}
+	th := CG.Float(slot.chrome_titlebar_height)
+	bar_h := max(CG.Float(28), th)
+	if container := titlebar->superview(); container != nil {
+		if parent := container->superview(); parent != nil {
+			pb := parent->bounds()
+			cy := CG.Float(0) if parent->isFlipped() else (pb.size.height - bar_h)
+			container->setFrame(NS.Rect{origin = {0, cy}, size = {pb.size.width, bar_h}})
+			titlebar->setFrame(container->bounds())
+		}
+	}
+
+	tb_bounds := titlebar->bounds()
+	flipped := titlebar->isFlipped()
+	for btn_kind in buttons {
+		btn := ns_win->standardWindowButton(btn_kind)
+		if btn == nil {
+			continue
+		}
+		bf := btn->frame()
+		top_off := max((th - bf.size.height) * 0.5, 0)
+		by := top_off if flipped else (tb_bounds.size.height - top_off - bf.size.height)
+		btn->setFrameOrigin(NS.Point{bf.origin.x, by})
+	}
+}
+
+@(private)
+backend_set_chrome :: proc(slot: ^Window_Slot) {
+	NS.scoped_autoreleasepool()
+	layout_traffic_lights(slot)
+}
+
+@(private)
+backend_traffic_lights_inset :: proc(slot: ^Window_Slot) -> f32 {
+	ns_win := slot.backend.ns_window
+	if ns_win == nil || !(.Borderless in slot.flags) || slot.fullscreen {
+		return 0
+	}
+	close_btn := ns_win->standardWindowButton(.CloseButton)
+	zoom_btn := ns_win->standardWindowButton(.ZoomButton)
+	if close_btn == nil || zoom_btn == nil || close_btn->isHidden() || zoom_btn->isHidden() {
+		return 0
+	}
+	cr := close_btn->convertRect_toView(close_btn->bounds(), nil)
+	zr := zoom_btn->convertRect_toView(zoom_btn->bounds(), nil)
+	return max(f32(zr.origin.x + zr.size.width + cr.origin.x), 0)
+}
+
+@(private)
+event_hits_traffic_lights :: proc(slot: ^Window_Slot, ev: ^AK.Event) -> bool {
+	ns_win := slot.backend.ns_window
+	if ns_win == nil || ev == nil || !(.Borderless in slot.flags) || slot.fullscreen {
+		return false
+	}
+	pt := ev->locationInWindow()
+	for btn_kind in ([3]AK.WindowButton{.CloseButton, .MiniaturizeButton, .ZoomButton}) {
+		btn := ns_win->standardWindowButton(btn_kind)
+		if btn == nil || btn->isHidden() {
+			continue
+		}
+		r := btn->convertRect_toView(btn->bounds(), nil)
+		if pt.x >= r.origin.x && pt.x < r.origin.x + r.size.width && pt.y >= r.origin.y && pt.y < r.origin.y + r.size.height {
+			return true
+		}
+	}
+	return false
+}
+
+@(private)
 perform_titlebar_double_click :: proc(slot: ^Window_Slot) {
 	ns_win := slot.backend.ns_window
 	if ns_win == nil {
@@ -818,14 +914,24 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 	#partial switch ev_type {
 	case .LeftMouseDown, .RightMouseDown, .OtherMouseDown:
 		lx, ly := event_view_coords(slot, ev)
-		if ev_type == .LeftMouseDown && (.Borderless in slot.flags) && !slot.fullscreen {
-			if eval_hit_test(slot, lx, ly) == .Draggable {
-				if ev->clickCount() == 2 {
-					perform_titlebar_double_click(slot)
-				} else {
-					b.ns_window->performWindowDragWithEvent(ev)
-				}
+		if ev_type == .LeftMouseDown {
+			if event_hits_traffic_lights(slot, ev) {
+				g_ak.app->sendEvent(ev)
 				return
+			}
+			if !(.Borderless in slot.flags) && ly < 0 {
+				g_ak.app->sendEvent(ev)
+				return
+			}
+			if (.Borderless in slot.flags) && !slot.fullscreen {
+				if eval_hit_test(slot, lx, ly) == .Draggable {
+					if ev->clickCount() == 2 {
+						perform_titlebar_double_click(slot)
+					} else {
+						b.ns_window->performWindowDragWithEvent(ev)
+					}
+					return
+				}
 			}
 		}
 		btn: Mouse_Button = .Left
@@ -1088,11 +1194,6 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 	if .Borderless in desc.flags {
 		ns_win->setTitlebarAppearsTransparent(true)
 		ns_win->setTitleVisibility(.Hidden)
-		for btn_kind in ([3]AK.WindowButton{.CloseButton, .MiniaturizeButton, .ZoomButton}) {
-			if btn := ns_win->standardWindowButton(btn_kind); btn != nil {
-				btn->setHidden(true)
-			}
-		}
 	}
 
 	if desc.min_width > 0 || desc.min_height > 0 {
@@ -1122,6 +1223,7 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 	slot.backend.display_link = dl
 	slot.backend.locked_slot = -1
 	sync_slot_size(slot)
+	layout_traffic_lights(slot)
 
 	if .Maximized in desc.flags {
 		ns_win->zoom(nil)
