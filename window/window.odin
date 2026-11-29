@@ -1,6 +1,7 @@
 package window
 
 import "core:math"
+import "core:mem"
 
 // Window is an opaque, generational handle to an OS window.
 // Zero represents no window.
@@ -178,6 +179,8 @@ Event :: struct {
 	button:       Mouse_Button,
 	focused:      bool,
 	repeat:       bool,
+	// true when .Text came from dead-key/compose or IME composition rather than a direct key press.
+	composed:     bool,
 	text_buf:     [32]u8,
 	text_len:     u8,
 	drop_start:   u16,
@@ -429,6 +432,40 @@ ring_drain :: proc(ring: ^Event_Ring, out: []Event) -> []Event {
 @(private)
 push_event :: proc(ev: Event) {
 	ring_push(&g_events, ev)
+}
+
+// push_text_events splits text cleanly on UTF-8 rune boundaries across consecutive
+// <=32-byte .Text events, preserving composed.
+@(private)
+push_text_events :: proc(w: Window, text: string, mods: Modifiers, composed: bool) {
+	if len(text) == 0 {
+		return
+	}
+	b := transmute([]u8)text
+	i := 0
+	for i < len(b) {
+		end := min(i + len(Event{}.text_buf), len(b))
+		if end < len(b) {
+			orig_end := end
+			for end > i && (b[end] & 0xC0) == 0x80 {
+				end -= 1
+			}
+			if end == i {
+				end = orig_end
+			}
+		}
+		n := end - i
+		ev := Event{
+			kind     = .Text,
+			window   = w,
+			mods     = mods,
+			composed = composed,
+			text_len = u8(n),
+		}
+		mem.copy(&ev.text_buf[0], &b[i], n)
+		push_event(ev)
+		i = end
+	}
 }
 
 @(private)

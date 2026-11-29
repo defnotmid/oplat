@@ -50,6 +50,8 @@ Backend_Window :: struct {
 	tracking_mouse:     bool,
 	mouse_buttons_down: u8,
 	pending_surrogate:  u16,
+	ime_composing:      bool,
+	dead_char_pending:  bool,
 	cursor:             Cursor,
 	saved_placement:    win.WINDOWPLACEMENT,
 	saved_style:        win.LONG_PTR,
@@ -719,6 +721,8 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 	case win.WM_KILLFOCUS:
 		slot_clear_held_keys(slot)
 		b.pending_surrogate = 0
+		b.ime_composing = false
+		b.dead_char_pending = false
 		if b.mouse_buttons_down != 0 {
 			b.mouse_buttons_down = 0
 			_ = win.ReleaseCapture()
@@ -849,7 +853,39 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 		}
 		return 0
 
+	case win.WM_IME_STARTCOMPOSITION:
+		b.ime_composing = true
+		return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+	case win.WM_IME_ENDCOMPOSITION:
+		b.ime_composing = false
+		return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+	case win.WM_DEADCHAR, win.WM_SYSDEADCHAR:
+		b.dead_char_pending = true
+		return 0
+
+	case win.WM_IME_CHAR:
+		r, ok := decode_utf16_unit(&b.pending_surrogate, u16(wparam))
+		if ok && r >= 0x20 && r != 0x7F {
+			enc, n := utf8.encode_rune(r)
+			if n > 0 {
+				ev := Event{
+					kind     = .Text,
+					window   = handle,
+					mods     = query_modifiers(),
+					composed = true,
+					text_len = u8(n),
+				}
+				mem.copy(&ev.text_buf[0], &enc[0], n)
+				push_event(ev)
+			}
+		}
+		return 0
+
 	case win.WM_CHAR:
+		is_composed := b.ime_composing || b.dead_char_pending
+		b.dead_char_pending = false
 		r, ok := decode_utf16_unit(&b.pending_surrogate, u16(wparam))
 		if ok {
 			mods := query_modifiers()
@@ -858,6 +894,7 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 					kind     = .Text,
 					window   = handle,
 					mods     = mods,
+					composed = is_composed,
 					text_len = 1,
 				}
 				ev.text_buf[0] = '\n'
@@ -869,6 +906,7 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 						kind     = .Text,
 						window   = handle,
 						mods     = mods,
+						composed = is_composed,
 						text_len = u8(n),
 					}
 					mem.copy(&ev.text_buf[0], &enc[0], n)

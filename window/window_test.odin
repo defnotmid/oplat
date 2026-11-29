@@ -1,6 +1,7 @@
 package window
 
 import "core:testing"
+import "core:unicode/utf8"
 
 @(test)
 test_handle_packing_and_validation :: proc(t: ^testing.T) {
@@ -105,6 +106,48 @@ test_utf16_surrogate_decode :: proc(t: ^testing.T) {
 	// Lone trailing surrogate is ignored and clears pending.
 	r, ok = decode_utf16_unit(&pending, 0xDE00)
 	testing.expect(t, !ok && pending == 0)
+}
+
+@(test)
+test_push_text_events_utf8_chunking :: proc(t: ^testing.T) {
+	saved := g_events
+	g_events = {}
+	defer g_events = saved
+
+	// Non-composed short string emits a single event with composed = false.
+	push_text_events(Window(1), "hi", {.Shift}, false)
+	out: [8]Event
+	got := ring_drain(&g_events, out[:])
+	testing.expect_value(t, len(got), 1)
+	testing.expect_value(t, event_text(&got[0]), "hi")
+	testing.expect(t, !got[0].composed)
+	testing.expect(t, .Shift in got[0].mods)
+
+	// 4-byte emoji straddling the 32-byte boundary (30 'a' + 4-byte emoji + 'z').
+	emoji_str := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀z"
+	push_text_events(Window(1), emoji_str, {}, true)
+	got = ring_drain(&g_events, out[:])
+	testing.expect_value(t, len(got), 2)
+	testing.expect(t, got[0].composed && got[1].composed)
+	testing.expect(t, utf8.valid_string(event_text(&got[0])))
+	testing.expect(t, utf8.valid_string(event_text(&got[1])))
+	testing.expect_value(t, event_text(&got[0]), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	testing.expect_value(t, event_text(&got[1]), "😀z")
+
+	// Long CJK composed commit (>32 bytes, 3 bytes per rune -> 10 runes = 30 bytes per chunk).
+	cjk := "日本語入力テストの長い変換文字列です"
+	push_text_events(Window(1), cjk, {}, true)
+	got = ring_drain(&g_events, out[:])
+	testing.expect(t, len(got) >= 2)
+	buf: [dynamic]u8
+	defer delete(buf)
+	for &ev in got {
+		testing.expect(t, ev.composed)
+		chunk := event_text(&ev)
+		testing.expect(t, utf8.valid_string(chunk))
+		append(&buf, ..transmute([]u8)chunk)
+	}
+	testing.expect_value(t, string(buf[:]), cjk)
 }
 
 @(test)

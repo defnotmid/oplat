@@ -42,6 +42,8 @@ foreign iosurface_lib {
 @(private)
 DEFAULT_DISPLAY_HZ :: f32(60.0)
 @(private)
+NS_RANGE_NOT_FOUND :: NS._NSRange{location = NS.NotFound, length = 0}
+@(private)
 IOSURFACE_COUNT :: 3
 // 'BGRA' (kCVPixelFormatType_32BGRA): native WindowServer format for CALayer.contents.
 @(private)
@@ -59,9 +61,16 @@ Backend_Window :: struct {
 	frame_in_use:    bool,
 	frame_pending:   bool,
 	wants_layer_set: bool,
-	display_link:    ^CA.DisplayLink,
-	cursor:          Cursor,
-	mod_mask:        AK.EventModifierFlags,
+	display_link:              ^CA.DisplayLink,
+	cursor:                    Cursor,
+	mod_mask:                  AK.EventModifierFlags,
+	marked_buf:                [128]u8,
+	marked_len:                int,
+	marked_utf16_len:          NS.UInteger,
+	has_marked_text:           bool,
+	in_key_down:               bool,
+	text_inserted_in_key_down: bool,
+	current_key_mods:          Modifiers,
 }
 
 @(private)
@@ -413,6 +422,9 @@ on_window_did_resign_key :: proc(notification: ^NS.Notification) {
 	if slot != nil {
 		slot_clear_held_keys(slot)
 		slot.backend.mod_mask = {}
+		slot.backend.has_marked_text = false
+		slot.backend.marked_len = 0
+		slot.backend.marked_utf16_len = 0
 		push_event(Event{kind = .Focus, window = handle_for_slot(slot), focused = false})
 	}
 }
@@ -549,6 +561,212 @@ view_perform_drag :: proc "c" (self: ^AK.View, cmd: AK.SEL, sender: ^AK.Dragging
 }
 
 @(private)
+ns_string_from_text_arg :: proc(obj: AK.id) -> ^NS.String {
+	if obj == nil {
+		return nil
+	}
+	ns_obj := cast(^NS.ObjectProtocol)obj
+	if attr_cls := ObjC.objc_getClass("NSAttributedString"); attr_cls != nil && ns_obj->isKindOfClass(attr_cls) {
+		return (cast(^NS.AttributedString)obj)->string()
+	}
+	if str_cls := ObjC.objc_getClass("NSString"); str_cls != nil && ns_obj->isKindOfClass(str_cls) {
+		return cast(^NS.String)obj
+	}
+	return nil
+}
+
+@(private)
+push_filtered_appkit_text :: proc(w: Window, s: string, mods: Modifiers, composed: bool) {
+	if len(s) == 0 {
+		return
+	}
+	buf: [dynamic]u8
+	defer delete(buf)
+	for r in s {
+		if r < 0x20 || r == 0x7F || (r >= 0xE000 && r <= 0xF8FF) {
+			continue
+		}
+		enc, n := encode_rune_utf8(r)
+		if n > 0 {
+			append(&buf, ..enc[:n])
+		}
+	}
+	if len(buf) > 0 {
+		push_text_events(w, string(buf[:]), mods, composed)
+	}
+}
+
+@(private)
+view_has_marked_text :: proc "c" (self: ^AK.View, cmd: AK.SEL) -> bool {
+	_ = cmd
+	if self == nil {
+		return false
+	}
+	context = runtime.default_context()
+	slot := slot_from_ns_window(self->window())
+	return slot != nil && slot.backend.has_marked_text
+}
+
+@(private)
+view_marked_range :: proc "c" (self: ^AK.View, cmd: AK.SEL) -> NS._NSRange {
+	_ = cmd
+	if self == nil {
+		return NS_RANGE_NOT_FOUND
+	}
+	context = runtime.default_context()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil || !slot.backend.has_marked_text {
+		return NS_RANGE_NOT_FOUND
+	}
+	return NS._NSRange{location = 0, length = slot.backend.marked_utf16_len}
+}
+
+@(private)
+view_selected_range :: proc "c" (self: ^AK.View, cmd: AK.SEL) -> NS._NSRange {
+	_ = self
+	_ = cmd
+	return NS_RANGE_NOT_FOUND
+}
+
+@(private)
+view_unmark_text :: proc "c" (self: ^AK.View, cmd: AK.SEL) {
+	_ = cmd
+	if self == nil {
+		return
+	}
+	context = runtime.default_context()
+	slot := slot_from_ns_window(self->window())
+	if slot != nil {
+		slot.backend.has_marked_text = false
+		slot.backend.marked_len = 0
+		slot.backend.marked_utf16_len = 0
+	}
+}
+
+@(private)
+view_set_marked_text :: proc "c" (self: ^AK.View, cmd: AK.SEL, obj: AK.id, sel_range: NS._NSRange, rep_range: NS._NSRange) {
+	_ = cmd
+	_ = sel_range
+	_ = rep_range
+	if self == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	b := &slot.backend
+	ns_str := ns_string_from_text_arg(obj)
+	if ns_str == nil {
+		b.has_marked_text = false
+		b.marked_len = 0
+		b.marked_utf16_len = 0
+		return
+	}
+	utf16_len := ns_str->length()
+	if utf16_len == 0 {
+		b.has_marked_text = false
+		b.marked_len = 0
+		b.marked_utf16_len = 0
+		return
+	}
+	b.has_marked_text = true
+	b.marked_utf16_len = utf16_len
+	if cs := ns_str->UTF8String(); cs != nil {
+		s := string(cs)
+		n := min(len(s), len(b.marked_buf))
+		mem.copy(&b.marked_buf[0], raw_data(s), n)
+		b.marked_len = n
+	} else {
+		b.marked_len = 0
+	}
+}
+
+@(private)
+view_insert_text :: proc "c" (self: ^AK.View, cmd: AK.SEL, obj: AK.id, rep_range: NS._NSRange) {
+	_ = cmd
+	_ = rep_range
+	if self == nil {
+		return
+	}
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	slot := slot_from_ns_window(self->window())
+	if slot == nil {
+		return
+	}
+	b := &slot.backend
+	was_composed := b.has_marked_text || !b.in_key_down
+	b.has_marked_text = false
+	b.marked_len = 0
+	b.marked_utf16_len = 0
+	b.text_inserted_in_key_down = true
+
+	ns_str := ns_string_from_text_arg(obj)
+	if ns_str == nil {
+		return
+	}
+	if cs := ns_str->UTF8String(); cs != nil {
+		mods := b.current_key_mods if b.in_key_down else modifiers_from_ns(AK.Event.modifierFlagsStatic())
+		push_filtered_appkit_text(handle_for_slot(slot), string(cs), mods, was_composed)
+	}
+}
+
+@(private)
+view_do_command_by_selector :: proc "c" (self: ^AK.View, cmd: AK.SEL, sel: AK.SEL) {
+	_ = self
+	_ = cmd
+	_ = sel
+}
+
+@(private)
+view_valid_attributes :: proc "c" (self: ^AK.View, cmd: AK.SEL) -> ^NS.Array {
+	_ = self
+	_ = cmd
+	return NS.Array.array()
+}
+
+@(private)
+view_attributed_substring :: proc "c" (self: ^AK.View, cmd: AK.SEL, rng: NS._NSRange, actual: ^NS._NSRange) -> ^NS.AttributedString {
+	_ = self
+	_ = cmd
+	_ = rng
+	if actual != nil {
+		actual^ = NS_RANGE_NOT_FOUND
+	}
+	return nil
+}
+
+@(private)
+view_character_index :: proc "c" (self: ^AK.View, cmd: AK.SEL, pt: CG.Point) -> NS.UInteger {
+	_ = self
+	_ = cmd
+	_ = pt
+	return NS.NotFound
+}
+
+@(private)
+view_first_rect :: proc "c" (self: ^AK.View, cmd: AK.SEL, rng: NS._NSRange, actual: ^NS._NSRange) -> NS.Rect {
+	_ = cmd
+	_ = rng
+	if actual != nil {
+		actual^ = NS_RANGE_NOT_FOUND
+	}
+	if self == nil {
+		return {}
+	}
+	context = runtime.default_context()
+	win := self->window()
+	if win == nil {
+		return {}
+	}
+	win_rect := self->convertRect_toView(NS.Rect{origin = {20, 20}, size = {0, 20}}, nil)
+	return win->convertRectToScreen(win_rect)
+}
+
+@(private)
 init_appkit :: proc() -> Error {
 	if g_ak.initialized {
 		return .None
@@ -614,7 +832,21 @@ init_appkit :: proc() -> Error {
 			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("draggingUpdated:"), auto_cast view_dragging_entered, "Q@:@")
 			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("prepareForDragOperation:"), auto_cast view_prepare_for_drag, "B@:@")
 			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("performDragOperation:"), auto_cast view_perform_drag, "B@:@")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("hasMarkedText"), auto_cast view_has_marked_text, "B@:")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("markedRange"), auto_cast view_marked_range, "{_NSRange=QQ}@:")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("selectedRange"), auto_cast view_selected_range, "{_NSRange=QQ}@:")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("unmarkText"), auto_cast view_unmark_text, "v@:")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("setMarkedText:selectedRange:replacementRange:"), auto_cast view_set_marked_text, "v@:@{_NSRange=QQ}{_NSRange=QQ}")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("insertText:replacementRange:"), auto_cast view_insert_text, "v@:@{_NSRange=QQ}")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("doCommandBySelector:"), auto_cast view_do_command_by_selector, "v@::")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("validAttributesForMarkedText"), auto_cast view_valid_attributes, "@@:")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("attributedSubstringForProposedRange:actualRange:"), auto_cast view_attributed_substring, "@@:{_NSRange=QQ}^{_NSRange=QQ}")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("characterIndexForPoint:"), auto_cast view_character_index, "Q@:{CGPoint=dd}")
+			_ = ObjC.class_addMethod(cls, ObjC.sel_registerName("firstRectForCharacterRange:actualRange:"), auto_cast view_first_rect, "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}")
 			if proto := ObjC.objc_getProtocol("NSDraggingDestination"); proto != nil {
+				_ = ObjC.class_addProtocol(cls, proto)
+			}
+			if proto := ObjC.objc_getProtocol("NSTextInputClient"); proto != nil {
 				_ = ObjC.class_addProtocol(cls, proto)
 			}
 			ObjC.objc_registerClassPair(cls)
@@ -1012,33 +1244,17 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 			repeat = ev->isARepeat(),
 		})
 		if !(.Ctrl in mods) && !(.Super in mods) {
-			if key == .Enter || key == .Numpad_Enter {
-				tev := Event{
-					kind     = .Text,
-					window   = handle,
-					mods     = mods,
-					text_len = 1,
-				}
-				tev.text_buf[0] = '\n'
-				push_event(tev)
-			} else if chars := ev->characters(); chars != nil {
-				s := NS.tmp_to_odin_string(chars)
-				for r in s {
-					if r < 0x20 || r == 0x7F || (r >= 0xE000 && r <= 0xF8FF) {
-						continue
-					}
-					enc, n := encode_rune_utf8(r)
-					if n > 0 {
-						tev := Event{
-							kind     = .Text,
-							window   = handle,
-							mods     = mods,
-							text_len = u8(n),
-						}
-						mem.copy(&tev.text_buf[0], &enc[0], n)
-						push_event(tev)
-					}
-				}
+			had_marked := b.has_marked_text
+			b.in_key_down = true
+			b.text_inserted_in_key_down = false
+			b.current_key_mods = mods
+			if b.ns_view != nil {
+				ev_arr := NS.Array.arrayWithObject(cast(AK.id)ev)
+				(cast(^AK.Responder)b.ns_view)->interpretKeyEvents(ev_arr)
+			}
+			b.in_key_down = false
+			if (key == .Enter || key == .Numpad_Enter) && !had_marked && !b.text_inserted_in_key_down {
+				push_text_events(handle, "\n", mods, false)
 			}
 		}
 		// Forward Command shortcuts to menu/system, swallow regular keys to avoid alert beep.

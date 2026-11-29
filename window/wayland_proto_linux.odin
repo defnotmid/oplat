@@ -34,6 +34,21 @@ WL_SEAT_CAPABILITY_KEYBOARD :: u32(2)
 WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY :: u32(1)
 
 @(private)
+XKB_COMPOSE_COMPILE_NO_FLAGS :: c.int(0)
+@(private)
+XKB_COMPOSE_STATE_NO_FLAGS :: c.int(0)
+@(private)
+XKB_COMPOSE_FEED_ACCEPTED :: c.int(1)
+@(private)
+XKB_COMPOSE_NOTHING :: c.int(0)
+@(private)
+XKB_COMPOSE_COMPOSING :: c.int(1)
+@(private)
+XKB_COMPOSE_COMPOSED :: c.int(2)
+@(private)
+XKB_COMPOSE_CANCELLED :: c.int(3)
+
+@(private)
 XDG_TOPLEVEL_STATE_MAXIMIZED :: u32(1)
 @(private)
 XDG_TOPLEVEL_STATE_FULLSCREEN :: u32(2)
@@ -128,18 +143,28 @@ Wl_Api :: struct {
 
 @(private)
 Xkb_Api :: struct {
-	lib:                     dynlib.Library,
-	loaded:                  bool,
-	context_new:             proc "c" (flags: c.int) -> rawptr,
-	context_unref:           proc "c" (ctx: rawptr),
-	keymap_new_from_string:  proc "c" (ctx: rawptr, str: cstring, format: c.int, flags: c.int) -> rawptr,
-	keymap_unref:            proc "c" (keymap: rawptr),
-	state_new:               proc "c" (keymap: rawptr) -> rawptr,
-	state_unref:             proc "c" (state: rawptr),
-	state_update_mask:       proc "c" (state: rawptr, depressed_mods, latched_mods, locked_mods, depressed_layout, latched_layout, locked_layout: u32) -> c.int,
-	state_key_get_utf8:      proc "c" (state: rawptr, key: u32, buf: [^]u8, size: c.size_t) -> c.int,
-	state_mod_name_is_active: proc "c" (state: rawptr, name: cstring, component: c.int) -> c.int,
-	keymap_key_repeats:       proc "c" (keymap: rawptr, key: u32) -> c.int,
+	lib:                          dynlib.Library,
+	loaded:                       bool,
+	has_compose:                  bool,
+	context_new:                  proc "c" (flags: c.int) -> rawptr,
+	context_unref:                proc "c" (ctx: rawptr),
+	keymap_new_from_string:       proc "c" (ctx: rawptr, str: cstring, format: c.int, flags: c.int) -> rawptr,
+	keymap_unref:                 proc "c" (keymap: rawptr),
+	state_new:                    proc "c" (keymap: rawptr) -> rawptr,
+	state_unref:                  proc "c" (state: rawptr),
+	state_update_mask:            proc "c" (state: rawptr, depressed_mods, latched_mods, locked_mods, depressed_layout, latched_layout, locked_layout: u32) -> c.int,
+	state_key_get_utf8:           proc "c" (state: rawptr, key: u32, buf: [^]u8, size: c.size_t) -> c.int,
+	state_key_get_one_sym:        proc "c" (state: rawptr, key: u32) -> u32,
+	state_mod_name_is_active:     proc "c" (state: rawptr, name: cstring, component: c.int) -> c.int,
+	keymap_key_repeats:           proc "c" (keymap: rawptr, key: u32) -> c.int,
+	compose_table_new_from_locale: proc "c" (ctx: rawptr, locale: cstring, flags: c.int) -> rawptr,
+	compose_table_unref:          proc "c" (table: rawptr),
+	compose_state_new:            proc "c" (table: rawptr, flags: c.int) -> rawptr,
+	compose_state_unref:          proc "c" (state: rawptr),
+	compose_state_feed:           proc "c" (state: rawptr, keysym: u32) -> c.int,
+	compose_state_get_status:     proc "c" (state: rawptr) -> c.int,
+	compose_state_get_utf8:       proc "c" (state: rawptr, buf: [^]u8, size: c.size_t) -> c.int,
+	compose_state_reset:          proc "c" (state: rawptr),
 }
 
 @(private)
@@ -377,6 +402,54 @@ g_wp_viewport_interface := Wl_Interface{
 	methods      = &g_viewport_requests[0],
 }
 
+// zwp_text_input_manager_v3 / zwp_text_input_v3 (text-input-unstable-v3.xml)
+@(private)
+g_zwp_ti_get_types := [2]^Wl_Interface{&g_zwp_text_input_v3_interface, nil} // [1] patched to wl_seat_interface
+@(private)
+g_zwp_ti_mgr_requests := [2]Wl_Message{
+	{name = "destroy", signature = "", types = nil},
+	{name = "get_text_input", signature = "no", types = &g_zwp_ti_get_types[0]},
+}
+@(private)
+g_zwp_text_input_manager_v3_interface := Wl_Interface{
+	name         = "zwp_text_input_manager_v3",
+	version      = 1,
+	method_count = 2,
+	methods      = &g_zwp_ti_mgr_requests[0],
+}
+
+@(private)
+g_zwp_ti_surface_types := [1]^Wl_Interface{nil} // [0] patched to wl_surface_interface
+@(private)
+g_zwp_ti_requests := [8]Wl_Message{
+	{name = "destroy", signature = "", types = nil},
+	{name = "enable", signature = "", types = nil},
+	{name = "disable", signature = "", types = nil},
+	{name = "set_surrounding_text", signature = "sii", types = &g_null_types[0]},
+	{name = "set_text_change_cause", signature = "u", types = &g_null_types[0]},
+	{name = "set_content_type", signature = "uu", types = &g_null_types[0]},
+	{name = "set_cursor_rectangle", signature = "iiii", types = &g_null_types[0]},
+	{name = "commit", signature = "", types = nil},
+}
+@(private)
+g_zwp_ti_events := [6]Wl_Message{
+	{name = "enter", signature = "o", types = &g_zwp_ti_surface_types[0]},
+	{name = "leave", signature = "o", types = &g_zwp_ti_surface_types[0]},
+	{name = "preedit_string", signature = "?sii", types = &g_null_types[0]},
+	{name = "commit_string", signature = "?s", types = &g_null_types[0]},
+	{name = "delete_surrounding_text", signature = "uu", types = &g_null_types[0]},
+	{name = "done", signature = "u", types = &g_null_types[0]},
+}
+@(private)
+g_zwp_text_input_v3_interface := Wl_Interface{
+	name         = "zwp_text_input_v3",
+	version      = 1,
+	method_count = 8,
+	methods      = &g_zwp_ti_requests[0],
+	event_count  = 6,
+	events       = &g_zwp_ti_events[0],
+}
+
 @(private)
 load_sym :: proc(lib: dynlib.Library, dst: ^$T, name: string) -> bool {
 	ptr, ok := dynlib.symbol_address(lib, name)
@@ -448,6 +521,8 @@ ensure_wayland_libs :: proc() -> bool {
 		g_frac_scale_get_types[1] = g_wl.wl_surface_interface
 		g_cursor_shape_get_pointer_types[1] = g_wl.wl_pointer_interface
 		g_viewporter_get_types[1] = g_wl.wl_surface_interface
+		g_zwp_ti_get_types[1] = g_wl.wl_seat_interface
+		g_zwp_ti_surface_types[0] = g_wl.wl_surface_interface
 
 		g_wl.lib = lib
 		g_wl.loaded = true
@@ -477,6 +552,17 @@ ensure_wayland_libs :: proc() -> bool {
 			g_xkb = {}
 			return false
 		}
+		comp_ok := true
+		comp_ok &= load_sym(lib, &g_xkb.state_key_get_one_sym, "xkb_state_key_get_one_sym")
+		comp_ok &= load_sym(lib, &g_xkb.compose_table_new_from_locale, "xkb_compose_table_new_from_locale")
+		comp_ok &= load_sym(lib, &g_xkb.compose_table_unref, "xkb_compose_table_unref")
+		comp_ok &= load_sym(lib, &g_xkb.compose_state_new, "xkb_compose_state_new")
+		comp_ok &= load_sym(lib, &g_xkb.compose_state_unref, "xkb_compose_state_unref")
+		comp_ok &= load_sym(lib, &g_xkb.compose_state_feed, "xkb_compose_state_feed")
+		comp_ok &= load_sym(lib, &g_xkb.compose_state_get_status, "xkb_compose_state_get_status")
+		comp_ok &= load_sym(lib, &g_xkb.compose_state_get_utf8, "xkb_compose_state_get_utf8")
+		comp_ok &= load_sym(lib, &g_xkb.compose_state_reset, "xkb_compose_state_reset")
+		g_xkb.has_compose = comp_ok
 		g_xkb.lib = lib
 		g_xkb.loaded = true
 	}

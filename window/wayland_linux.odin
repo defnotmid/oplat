@@ -6,6 +6,7 @@ package window
 
 import "base:runtime"
 import "core:c"
+import "core:c/libc"
 import "core:math"
 import "core:mem"
 import "core:strings"
@@ -105,10 +106,14 @@ Wayland_State :: struct {
 	viewporter:           rawptr,
 	data_dev_mgr:         rawptr,
 	data_dev:             rawptr,
+	text_input_mgr:       rawptr,
+	text_input:           rawptr,
 
 	xkb_ctx:              rawptr,
 	xkb_keymap:           rawptr,
 	xkb_state:            rawptr,
+	xkb_compose_table:    rawptr,
+	xkb_compose_state:    rawptr,
 	mods:                 Modifiers,
 
 	repeat_rate:          i32,
@@ -153,6 +158,9 @@ Wayland_State :: struct {
 	dnd_has_uri_list:           bool,
 	own_source:                 rawptr,
 	clipboard_buf:              []u8,
+	ti_win:                     Window,
+	ti_pending_commit:          [dynamic]u8,
+	ti_commit_serial:           u32,
 
 	outputs:              [MAX_OUTPUTS]Wl_Output_Info,
 }
@@ -247,32 +255,45 @@ set_cursor_shape_internal :: proc(shape: u32) {
 emit_key_text :: proc(w: Window, code: u32) {
 	key := evdev_to_key(code)
 	if (key == .Enter || key == .Numpad_Enter) && !(.Ctrl in g_wl_state.mods) && !(.Super in g_wl_state.mods) {
-		ev := Event{
-			kind     = .Text,
-			window   = w,
-			mods     = g_wl_state.mods,
-			text_len = 1,
+		if g_xkb.has_compose && g_wl_state.xkb_compose_state != nil {
+			g_xkb.compose_state_reset(g_wl_state.xkb_compose_state)
 		}
-		ev.text_buf[0] = '\n'
-		push_event(ev)
+		push_text_events(w, "\n", g_wl_state.mods, false)
 		return
 	}
 	if g_wl_state.xkb_state == nil {
 		return
 	}
-	buf: [32]u8
+	if g_xkb.has_compose && g_wl_state.xkb_compose_state != nil {
+		sym := g_xkb.state_key_get_one_sym(g_wl_state.xkb_state, code + 8)
+		if g_xkb.compose_state_feed(g_wl_state.xkb_compose_state, sym) == XKB_COMPOSE_FEED_ACCEPTED {
+			switch g_xkb.compose_state_get_status(g_wl_state.xkb_compose_state) {
+			case XKB_COMPOSE_COMPOSING:
+				return
+			case XKB_COMPOSE_CANCELLED:
+				g_xkb.compose_state_reset(g_wl_state.xkb_compose_state)
+				return
+			case XKB_COMPOSE_COMPOSED:
+				cbuf: [128]u8
+				cn := g_xkb.compose_state_get_utf8(g_wl_state.xkb_compose_state, &cbuf[0], c.size_t(len(cbuf)))
+				g_xkb.compose_state_reset(g_wl_state.xkb_compose_state)
+				if cn > 0 && int(cn) < len(cbuf) {
+					b0 := cbuf[0]
+					if b0 >= 0x20 && b0 != 0x7F {
+						push_text_events(w, string(cbuf[:cn]), g_wl_state.mods, true)
+					}
+				}
+				return
+			case XKB_COMPOSE_NOTHING:
+			}
+		}
+	}
+	buf: [64]u8
 	n := g_xkb.state_key_get_utf8(g_wl_state.xkb_state, code + 8, &buf[0], c.size_t(len(buf)))
 	if n > 0 && int(n) < len(buf) {
 		b0 := buf[0]
 		if b0 >= 0x20 && b0 != 0x7F {
-			ev := Event{
-				kind     = .Text,
-				window   = w,
-				mods     = g_wl_state.mods,
-				text_len = u8(n),
-			}
-			mem.copy(&ev.text_buf[0], &buf[0], int(n))
-			push_event(ev)
+			push_text_events(w, string(buf[:n]), g_wl_state.mods, false)
 		}
 	}
 }
@@ -433,6 +454,8 @@ registry_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 			g_wl_state.cursor_shape_mgr = wl_registry_bind(target, name, &g_wp_cursor_shape_manager_interface, 1, ver)
 		case "wp_viewporter":
 			g_wl_state.viewporter = wl_registry_bind(target, name, &g_wp_viewporter_interface, 1, ver)
+		case "zwp_text_input_manager_v3":
+			g_wl_state.text_input_mgr = wl_registry_bind(target, name, &g_zwp_text_input_manager_v3_interface, 1, ver)
 		}
 	case 1: // global_remove(name)
 		name := args[0].u
@@ -797,6 +820,9 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 		}
 	case 2: // leave(serial, surface)
 		g_wl_state.repeat_active = false
+		if g_xkb.has_compose && g_wl_state.xkb_compose_state != nil {
+			g_xkb.compose_state_reset(g_wl_state.xkb_compose_state)
+		}
 		slot := slot_for_surface(args[1].o)
 		if slot != nil {
 			slot_clear_held_keys(slot)
@@ -1232,6 +1258,68 @@ buffer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_Me
 }
 
 @(private)
+text_input_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_Message, args: [^]Wl_Argument) -> c.int {
+	context = runtime.default_context()
+	switch opcode {
+	case 0: // enter(surface)
+		slot := slot_for_surface(args[0].o)
+		g_wl_state.ti_win = handle_for_slot(slot)
+		clear(&g_wl_state.ti_pending_commit)
+		if g_wl_state.ti_win != 0 {
+			wl_call(target, 1, nil) // enable
+			wl_call(target, 7, nil) // commit
+			g_wl_state.ti_commit_serial += 1
+		}
+	case 1: // leave(surface)
+		g_wl_state.ti_win = 0
+		clear(&g_wl_state.ti_pending_commit)
+		wl_call(target, 2, nil) // disable
+		wl_call(target, 7, nil) // commit
+		g_wl_state.ti_commit_serial += 1
+	case 3: // commit_string(text)
+		clear(&g_wl_state.ti_pending_commit)
+		if args[0].s != nil {
+			s := string(args[0].s)
+			if len(s) > 0 {
+				append(&g_wl_state.ti_pending_commit, ..transmute([]u8)s)
+			}
+		}
+	case 5: // done(serial)
+		if len(g_wl_state.ti_pending_commit) > 0 && g_wl_state.ti_win != 0 {
+			push_text_events(g_wl_state.ti_win, string(g_wl_state.ti_pending_commit[:]), g_wl_state.mods, true)
+		}
+		clear(&g_wl_state.ti_pending_commit)
+	}
+	return 0
+}
+
+@(private)
+resolve_compose_locale :: proc() -> cstring {
+	for name in ([3]cstring{"LC_ALL", "LC_CTYPE", "LANG"}) {
+		if v := libc.getenv(name); v != nil && string(v) != "" {
+			return v
+		}
+	}
+	return "C"
+}
+
+@(private)
+init_xkb_compose :: proc() {
+	if !g_xkb.has_compose || g_wl_state.xkb_ctx == nil || g_wl_state.xkb_compose_state != nil {
+		return
+	}
+	locale := resolve_compose_locale()
+	table := g_xkb.compose_table_new_from_locale(g_wl_state.xkb_ctx, locale, XKB_COMPOSE_COMPILE_NO_FLAGS)
+	if table == nil && locale != "C" {
+		table = g_xkb.compose_table_new_from_locale(g_wl_state.xkb_ctx, "C", XKB_COMPOSE_COMPILE_NO_FLAGS)
+	}
+	if table != nil {
+		g_wl_state.xkb_compose_table = table
+		g_wl_state.xkb_compose_state = g_xkb.compose_state_new(table, XKB_COMPOSE_STATE_NO_FLAGS)
+	}
+}
+
+@(private)
 ensure_wayland_connected :: proc() -> Error {
 	if g_wl_state.display != nil {
 		return .None
@@ -1248,6 +1336,7 @@ ensure_wayland_connected :: proc() -> Error {
 	g_wl_state.repeat_rate = 25
 	g_wl_state.repeat_delay_ms = 400
 	g_wl_state.xkb_ctx = g_xkb.context_new(XKB_CONTEXT_NO_FLAGS)
+	init_xkb_compose()
 
 	reg_args := [1]Wl_Argument{{n = 0}}
 	g_wl_state.registry = wl_call(dpy, 1, reg_args[:], g_wl.wl_registry_interface) // get_registry
@@ -1265,6 +1354,13 @@ ensure_wayland_connected :: proc() -> Error {
 		g_wl_state.data_dev = wl_call(g_wl_state.data_dev_mgr, 1, dd_args[:], g_wl.wl_data_device_interface)
 		if g_wl_state.data_dev != nil {
 			wl_add_dispatcher(g_wl_state.data_dev, data_device_dispatch, nil)
+		}
+	}
+	if g_wl_state.text_input_mgr != nil && g_wl_state.seat != nil {
+		ti_args := [2]Wl_Argument{{n = 0}, {o = g_wl_state.seat}}
+		g_wl_state.text_input = wl_call(g_wl_state.text_input_mgr, 1, ti_args[:], &g_zwp_text_input_v3_interface)
+		if g_wl_state.text_input != nil {
+			wl_add_dispatcher(g_wl_state.text_input, text_input_dispatch, nil)
 		}
 	}
 	return .None
@@ -1470,6 +1566,10 @@ backend_close :: proc(slot: ^Window_Slot) {
 	}
 	if g_wl_state.dnd_win == w {
 		clear_dnd_offer()
+	}
+	if g_wl_state.ti_win == w {
+		g_wl_state.ti_win = 0
+		clear(&g_wl_state.ti_pending_commit)
 	}
 	if g_wl_state.last_drag_click_win == w {
 		g_wl_state.has_last_drag_click = false
@@ -1887,6 +1987,12 @@ backend_shutdown :: proc() {
 		if g_wl_state.data_dev_mgr != nil {
 			g_wl.proxy_destroy(g_wl_state.data_dev_mgr)
 		}
+		if g_wl_state.text_input != nil {
+			wl_call(g_wl_state.text_input, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
+		}
+		if g_wl_state.text_input_mgr != nil {
+			wl_call(g_wl_state.text_input_mgr, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
+		}
 		if g_wl_state.cursor_shape_dev != nil {
 			wl_call(g_wl_state.cursor_shape_dev, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
 		}
@@ -1946,6 +2052,14 @@ backend_shutdown :: proc() {
 	}
 
 	if g_xkb.loaded {
+		if g_xkb.has_compose {
+			if g_wl_state.xkb_compose_state != nil {
+				g_xkb.compose_state_unref(g_wl_state.xkb_compose_state)
+			}
+			if g_wl_state.xkb_compose_table != nil {
+				g_xkb.compose_table_unref(g_wl_state.xkb_compose_table)
+			}
+		}
 		if g_wl_state.xkb_state != nil {
 			g_xkb.state_unref(g_wl_state.xkb_state)
 		}
@@ -1957,6 +2071,9 @@ backend_shutdown :: proc() {
 		}
 	}
 
+	if g_wl_state.ti_pending_commit != nil {
+		delete(g_wl_state.ti_pending_commit)
+	}
 	if g_wl_state.clipboard_buf != nil {
 		delete(g_wl_state.clipboard_buf)
 	}
