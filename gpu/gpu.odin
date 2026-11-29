@@ -417,6 +417,7 @@ Slab_Row :: struct {
 	block:  int, // its block's slot
 	offset: int, // where it starts in the block
 	span:   int, // what it takes of the block: its size, rounded up
+	range:  i32, // its record in a shared block's ranges
 }
 
 Block_Row :: struct {
@@ -426,13 +427,8 @@ Block_Row :: struct {
 	cpu:           [^]u8,
 	own:           bool, // one slab's own block
 	used:          int, // what its slabs take
-	// A shared block's free ranges, in offset order, none touching.
-	free:          [dynamic]Range,
+	ranges:        Tlsf, // a shared block's (tlsf.odin)
 	using backend: Block_Backend,
-}
-
-Range :: struct {
-	offset, size: int,
 }
 
 Pipeline_Row :: struct {
@@ -644,14 +640,14 @@ slab_create :: proc(d: ^Device, kind: Memory_Kind, size: int) -> (Slab, Error) {
 	slot, h, ok := slots_take(&d.slab_slots)
 	if !ok do return 0, .Full
 	span := (size + SLAB_ALIGN - 1) &~ (SLAB_ALIGN - 1)
-	block, offset, err := block_take(d, kind, span)
+	block, offset, range, err := block_take(d, kind, span)
 	if err != .None {
 		slots_give(&d.slab_slots, slot)
 		return 0, err
 	}
 	b := &d.blocks[block]
 	row := &d.slabs[slot]
-	row^ = {kind = kind, size = size, gpu = b.gpu + Gpu_Ptr(offset), block = block, offset = offset, span = span}
+	row^ = {kind = kind, size = size, gpu = b.gpu + Gpu_Ptr(offset), block = block, offset = offset, span = span, range = range}
 	if b.cpu != nil do row.cpu = b.cpu[offset:]
 	// Into address order.
 	lo, hi := 0, len(d.by_address)
@@ -677,7 +673,7 @@ slab_destroy :: proc(d: ^Device, s: Slab) {
 	if b.own {
 		block_free(d, row.block)
 	} else {
-		range_give(&b.free, {row.offset, row.span})
+		tlsf_give(&b.ranges, row.range)
 		b.used -= row.span
 		// An empty shared block goes, but the kind's last stays, so a slab
 		// made and freed each frame doesn't make and free a block each frame.
@@ -693,28 +689,28 @@ slab_destroy :: proc(d: ^Device, s: Slab) {
 }
 
 // A range of `span` bytes for a slab: a block of its own when it is over
-// half BLOCK_SIZE, else the best-fitting range of the first shared block of
-// the kind with room (so later blocks drain and can go), or a new one.
+// half BLOCK_SIZE, else a range of the first shared block of the kind with
+// room (so later blocks drain and can go), or of a new one.
 @(private)
-block_take :: proc(d: ^Device, kind: Memory_Kind, span: int) -> (block, offset: int, err: Error) {
+block_take :: proc(d: ^Device, kind: Memory_Kind, span: int) -> (block, offset: int, range: i32, err: Error) {
+	units := i32(span / SLAB_ALIGN)
 	if span > BLOCK_SIZE / 2 {
 		block = block_new(d, kind, span, true) or_return
 		d.blocks[block].used = span
-		return block, 0, .None
+		return block, 0, -1, .None
 	}
 	for live, i in d.block_slots.live do if live && d.blocks[i].kind == kind && !d.blocks[i].own {
-		if at, ok := range_take(&d.blocks[i].free, span); ok {
+		if r, at, ok := tlsf_take(&d.blocks[i].ranges, units); ok {
 			d.blocks[i].used += span
-			return i, at, .None
+			return i, int(at) * SLAB_ALIGN, r, .None
 		}
 	}
 	block = block_new(d, kind, BLOCK_SIZE, false) or_return
 	b := &d.blocks[block]
-	b.free = make([dynamic]Range, 0, 16, d.allocator)
-	append(&b.free, Range{0, BLOCK_SIZE})
-	at, _ := range_take(&b.free, span)
+	tlsf_init(&b.ranges, BLOCK_UNITS, d.allocator)
+	r, at, _ := tlsf_take(&b.ranges, units)
 	b.used = span
-	return block, at, .None
+	return block, int(at) * SLAB_ALIGN, r, .None
 }
 
 // A block; out of block slots or memory, the kept empty blocks of every
@@ -755,44 +751,9 @@ block_make :: proc(d: ^Device, kind: Memory_Kind, size: int, own: bool) -> (int,
 block_free :: proc(d: ^Device, slot: int) {
 	b := &d.blocks[slot]
 	_block_destroy(d, b)
-	delete(b.free)
+	tlsf_destroy(&b.ranges)
 	b^ = {}
 	slots_give(&d.block_slots, slot)
-}
-
-// The smallest free range that holds `span`, which then starts with it.
-@(private)
-range_take :: proc(free: ^[dynamic]Range, span: int) -> (offset: int, ok: bool) {
-	best := -1
-	for r, i in free do if r.size >= span && (best < 0 || r.size < free[best].size) do best = i
-	if best < 0 do return 0, false
-	r := &free[best]
-	offset = r.offset
-	r.offset += span
-	r.size -= span
-	if r.size == 0 do ordered_remove(free, best)
-	return offset, true
-}
-
-// Returns a range, merging it with the free ranges it touches.
-@(private)
-range_give :: proc(free: ^[dynamic]Range, r: Range) {
-	i := 0
-	for i < len(free) && free[i].offset < r.offset do i += 1
-	before := i > 0 && free[i - 1].offset + free[i - 1].size == r.offset
-	after := i < len(free) && r.offset + r.size == free[i].offset
-	switch {
-	case before && after:
-		free[i - 1].size += r.size + free[i].size
-		ordered_remove(free, i)
-	case before:
-		free[i - 1].size += r.size
-	case after:
-		free[i].offset = r.offset
-		free[i].size += r.size
-	case:
-		inject_at(free, i, r)
-	}
 }
 
 slab_gpu :: proc(d: ^Device, s: Slab) -> Gpu_Ptr {

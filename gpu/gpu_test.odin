@@ -433,6 +433,89 @@ test_slabs :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
+// A shared block's TLSF (tlsf.odin), with no device: 20,000 random takes
+// and gives of mostly small sizes, some up to half a block. After each, the
+// ranges tile the block, no two free ones touch, each free one is in its
+// class's list and the bitmaps say which lists hold one; a take succeeds
+// exactly when some free range holds it, and what it returns overlaps
+// nothing in use. Given everything back, the block is one free range.
+@(test)
+test_tlsf :: proc(t: ^testing.T) {
+	tl: Tlsf
+	tlsf_init(&tl, BLOCK_UNITS, context.allocator)
+	defer tlsf_destroy(&tl)
+	Used :: struct {
+		range, offset, units: i32,
+	}
+	used := make([dynamic]Used, context.temp_allocator)
+	seed := u64(0x9E3779B97F4A7C15)
+	next :: proc(s: ^u64) -> u64 {
+		s^ ~= s^ << 13
+		s^ ~= s^ >> 7
+		s^ ~= s^ << 17
+		return s^
+	}
+	// Walks the block's ranges and the free lists; returns the largest free
+	// range.
+	check :: proc(t: ^testing.T, tl: ^Tlsf) -> (largest: i32, ok: bool) {
+		spare := make(map[i32]bool, context.temp_allocator)
+		for i in tl.spare do spare[i] = true
+		first := i32(-1)
+		for r, i in tl.ranges do if !spare[i32(i)] && r.prev < 0 do first = i32(i)
+		at, free_n, prev_free := i32(0), 0, false
+		for i := first; i >= 0; i = tl.ranges[i].next {
+			r := tl.ranges[i]
+			testing.expectf(t, r.offset == at, "range %d at %d, after the last ending at %d", i, r.offset, at) or_return
+			testing.expectf(t, !(r.free && prev_free), "free ranges touch at %d", at) or_return
+			if r.free {
+				free_n += 1
+				largest = max(largest, r.units)
+			}
+			prev_free = r.free
+			at += r.units
+		}
+		testing.expectf(t, at == BLOCK_UNITS, "the ranges cover %d of %d units", at, BLOCK_UNITS) or_return
+		listed := 0
+		for fl in 0 ..< FL_COUNT {
+			testing.expect(t, (tl.fl & (1 << u32(fl)) != 0) == (tl.sl[fl] != 0), "first-level bitmap") or_return
+			for sl in 0 ..< SL_COUNT {
+				testing.expect(t, (tl.sl[fl] & (1 << u32(sl)) != 0) == (tl.heads[fl][sl] >= 0), "second-level bitmap") or_return
+				for i := tl.heads[fl][sl]; i >= 0; i = tl.ranges[i].next_free {
+					cf, cs := tlsf_class(tl.ranges[i].units)
+					testing.expect(t, tl.ranges[i].free && cf == i32(fl) && cs == i32(sl), "a free list holds a range of another class, or one in use") or_return
+					listed += 1
+				}
+			}
+		}
+		testing.expectf(t, listed == free_n, "%d ranges listed, %d free", listed, free_n) or_return
+		return largest, true
+	}
+	for op in 0 ..< 20_000 {
+		largest, ok := check(t, &tl)
+		if !ok do return
+		roll := next(&seed) % 100
+		if len(used) == 0 || roll < 55 {
+			units := i32(1 + next(&seed) % 64)
+			if roll < 5 do units = i32(1 + next(&seed) % (BLOCK_UNITS / 2))
+			else if roll < 20 do units = i32(1 + next(&seed) % 2048)
+			r, at, took := tlsf_take(&tl, units)
+			if !testing.expectf(t, took == (largest >= units), "op %d: took %d units: %v, with the largest free range %d", op, units, took, largest) do return
+			if !took do continue
+			testing.expect(t, at >= 0 && at + units <= BLOCK_UNITS)
+			for u in used do if !testing.expectf(t, at + units <= u.offset || u.offset + u.units <= at, "op %d: [%d, %d) overlaps [%d, %d)", op, at, at + units, u.offset, u.offset + u.units) do return
+			append(&used, Used{r, at, units})
+		} else {
+			k := int(next(&seed) % u64(len(used)))
+			tlsf_give(&tl, used[k].range)
+			unordered_remove(&used, k)
+		}
+	}
+	for u in used do tlsf_give(&tl, u.range)
+	clear(&used)
+	largest, ok := check(t, &tl)
+	if ok do testing.expect_value(t, largest, i32(BLOCK_UNITS))
+}
+
 // Draws (optionally) over a clear, copies the target to a CPU-read slab and
 // returns its pixels. With no triangles it draws one, with push as its push
 // block. `written`: the stages in which earlier submits wrote the textures

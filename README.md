@@ -33,7 +33,8 @@ several libraries share, such as table slots.
 - Memory comes in slabs of three kinds: GPU only, CPU writes, and CPU reads
   (cached). A slab has a GPU pointer, and a CPU pointer when the CPU can see
   it; callers carve their slabs up themselves. A slab is a range of a 32 MB
-  block of its kind, or a block of its own when it's over half that, so
+  block of its kind, found by two-level segregated fit (TLSF) in a table
+  beside the block, or a block of its own when it's over half that, so
   making one is a table row, not a driver allocation, and thousands can
   live. Where Vulkan or Metal wants a buffer object (index buffers, copies),
   `gpu/` takes a pointer and finds its slab by address.
