@@ -52,7 +52,7 @@ Texture_Backend :: struct {
 	texture: ^MTL.Texture,
 }
 
-Slab_Backend :: struct {
+Block_Backend :: struct {
 	buffer: ^MTL.Buffer,
 }
 
@@ -345,7 +345,7 @@ _texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
 	row.backend = {}
 }
 
-_slab_create :: proc(d: ^Device, row: ^Slab_Row) -> Error {
+_block_create :: proc(d: ^Device, row: ^Block_Row) -> Error {
 	options: MTL.ResourceOptions
 	switch row.kind {
 	case .Gpu_Only:
@@ -364,7 +364,7 @@ _slab_create :: proc(d: ^Device, row: ^Slab_Row) -> Error {
 	return .None
 }
 
-_slab_destroy :: proc(d: ^Device, row: ^Slab_Row) {
+_block_destroy :: proc(d: ^Device, row: ^Block_Row) {
 	if row.buffer == nil do return
 	d.residency->removeAllocation((^MTL.Allocation)(row.buffer))
 	d.residency->commit()
@@ -683,7 +683,7 @@ _draw :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, vertex_c
 		r.render, .Triangle, NS.UInteger(first_vertex), NS.UInteger(vertex_count), NS.UInteger(instance_count), NS.UInteger(first_instance))
 }
 
-_draw_indexed :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, slab: ^Slab_Row, offset: int, index_type: Index_Type, index_count, instance_count: u32, base_vertex: i32, first_instance: u32) {
+_draw_indexed :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, slab: ^Block_Row, offset: int, index_type: Index_Type, index_count, instance_count: u32, base_vertex: i32, first_instance: u32) {
 	bind_push(r, row, bind, push)
 	MTL.RenderCommandEncoder_drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset_instanceCount_baseVertex_baseInstance(
 		r.render, .Triangle, NS.UInteger(index_count), MTL_INDEX[index_type], slab.buffer, NS.UInteger(offset),
@@ -720,7 +720,7 @@ _barrier :: proc(r: ^Recorder, before, after: Stages) {
 	if r.used > r.epoch do r.wait_from, r.wait_to, r.epoch = r.epoch, r.used, r.used
 }
 
-_copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Slab_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
+_copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Block_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
 	row_bytes := NS.UInteger(region.width) * NS.UInteger(FORMAT_SIZE[tex.format])
 	MTL.BlitCommandEncoder_copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
 		blit_encoder(r), slab.buffer, NS.UInteger(offset), row_bytes, row_bytes * NS.UInteger(region.height),
@@ -735,12 +735,12 @@ _copy_texture_to_texture :: proc(r: ^Recorder, from: ^Texture_Row, region: Textu
 		into.texture, NS.UInteger(at.layer), NS.UInteger(at.level), MTL.Origin{NS.UInteger(at.x), NS.UInteger(at.y), 0})
 }
 
-_copy_buffer_to_buffer :: proc(r: ^Recorder, from: ^Slab_Row, from_at: int, into: ^Slab_Row, into_at: int, size: int) {
+_copy_buffer_to_buffer :: proc(r: ^Recorder, from: ^Block_Row, from_at: int, into: ^Block_Row, into_at: int, size: int) {
 	MTL.BlitCommandEncoder_copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
 		blit_encoder(r), from.buffer, NS.UInteger(from_at), into.buffer, NS.UInteger(into_at), NS.UInteger(size))
 }
 
-_copy_texture_to_buffer :: proc(r: ^Recorder, tex: ^Texture_Row, slab: ^Slab_Row, offset: int, region: Texture_Region) {
+_copy_texture_to_buffer :: proc(r: ^Recorder, tex: ^Texture_Row, slab: ^Block_Row, offset: int, region: Texture_Region) {
 	row_bytes := NS.UInteger(region.width) * NS.UInteger(FORMAT_SIZE[tex.format])
 	MTL.BlitCommandEncoder_copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
 		blit_encoder(r), tex.texture, NS.UInteger(region.layer), NS.UInteger(region.level), MTL.Origin{NS.UInteger(region.x), NS.UInteger(region.y), 0},

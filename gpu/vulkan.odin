@@ -80,7 +80,7 @@ Texture_Backend :: struct {
 	aspect:    vk.ImageAspectFlags, // DEPTH for a depth format, COLOR otherwise
 }
 
-Slab_Backend :: struct {
+Block_Backend :: struct {
 	buffer: vk.Buffer,
 	memory: vk.DeviceMemory,
 }
@@ -878,7 +878,7 @@ _texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
 	row.backend = {}
 }
 
-_slab_create :: proc(d: ^Device, row: ^Slab_Row) -> Error {
+_block_create :: proc(d: ^Device, row: ^Block_Row) -> Error {
 	bci := vk.BufferCreateInfo {
 		sType       = .BUFFER_CREATE_INFO,
 		size        = vk.DeviceSize(row.size),
@@ -888,29 +888,38 @@ _slab_create :: proc(d: ^Device, row: ^Slab_Row) -> Error {
 	check(vk.CreateBuffer(d.vk_device, &bci, nil, &row.buffer)) or_return
 	req: vk.MemoryRequirements
 	vk.GetBufferMemoryRequirements(d.vk_device, row.buffer, &req)
-	type: u32
-	ok: bool
+	want, prefer: vk.MemoryPropertyFlags
 	switch row.kind {
 	case .Gpu_Only:
-		type, ok = memory_type(d, req.memoryTypeBits, {.DEVICE_LOCAL}, {})
+		want = {.DEVICE_LOCAL}
 	case .Cpu_Write:
-		// Device-local where the device maps it (ReBAR), else system memory.
-		type, ok = memory_type(d, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT}, {.DEVICE_LOCAL})
+		// Device-local where the device maps it (resizable BAR, or a small BAR
+		// heap), else system memory.
+		want, prefer = {.HOST_VISIBLE, .HOST_COHERENT}, {.DEVICE_LOCAL}
 	case .Cpu_Read:
-		type, ok = memory_type(d, req.memoryTypeBits, {.HOST_VISIBLE, .HOST_COHERENT}, {.HOST_CACHED})
+		want, prefer = {.HOST_VISIBLE, .HOST_COHERENT}, {.HOST_CACHED}
 	}
-	if !ok do return .Out_Of_Memory
 	mafi := vk.MemoryAllocateFlagsInfo {
 		sType = .MEMORY_ALLOCATE_FLAGS_INFO,
 		flags = {.DEVICE_ADDRESS},
 	}
 	mai := vk.MemoryAllocateInfo {
-		sType           = .MEMORY_ALLOCATE_INFO,
-		pNext           = &mafi,
-		allocationSize  = req.size,
-		memoryTypeIndex = type,
+		sType          = .MEMORY_ALLOCATE_INFO,
+		pNext          = &mafi,
+		allocationSize = req.size,
 	}
-	check(vk.AllocateMemory(d.vk_device, &mai, nil, &row.memory)) or_return
+	// A type out of room (a 256 MB BAR heap without resizable BAR, shared
+	// with other processes) gives way to the next that has `want`.
+	bits := req.memoryTypeBits
+	for {
+		type, ok := memory_type(d, bits, want, prefer)
+		if !ok do return .Out_Of_Memory
+		mai.memoryTypeIndex = type
+		res := vk.AllocateMemory(d.vk_device, &mai, nil, &row.memory)
+		if res == .SUCCESS do break
+		if res != .ERROR_OUT_OF_DEVICE_MEMORY && res != .ERROR_OUT_OF_HOST_MEMORY do return check(res)
+		bits &~= 1 << type
+	}
 	check(vk.BindBufferMemory(d.vk_device, row.buffer, row.memory, 0)) or_return
 	if row.kind != .Gpu_Only {
 		p: rawptr
@@ -925,7 +934,7 @@ _slab_create :: proc(d: ^Device, row: ^Slab_Row) -> Error {
 	return .None
 }
 
-_slab_destroy :: proc(d: ^Device, row: ^Slab_Row) {
+_block_destroy :: proc(d: ^Device, row: ^Block_Row) {
 	if row.buffer != 0 do vk.DestroyBuffer(d.vk_device, row.buffer, nil)
 	if row.memory != 0 do vk.FreeMemory(d.vk_device, row.memory, nil)
 	row.backend = {}
@@ -1215,7 +1224,7 @@ _draw :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, vertex_c
 	vk.CmdDraw(r.cmd, vertex_count, instance_count, first_vertex, first_instance)
 }
 
-_draw_indexed :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, slab: ^Slab_Row, offset: int, index_type: Index_Type, index_count, instance_count: u32, base_vertex: i32, first_instance: u32) {
+_draw_indexed :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, slab: ^Block_Row, offset: int, index_type: Index_Type, index_count, instance_count: u32, base_vertex: i32, first_instance: u32) {
 	if bind do vk.CmdBindPipeline(r.cmd, .GRAPHICS, row.pipeline)
 	if len(push) > 0 do vk.CmdPushConstants(r.cmd, r.device.layout, {.VERTEX, .FRAGMENT, .COMPUTE}, 0, u32(len(push)), raw_data(push))
 	vk.CmdBindIndexBuffer(r.cmd, slab.buffer, vk.DeviceSize(offset), VK_INDEX[index_type])
@@ -1304,7 +1313,7 @@ buffer_image_copy :: proc(tex: ^Texture_Row, offset: int, region: Texture_Region
 	}
 }
 
-_copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Slab_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
+_copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Block_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
 	copy := buffer_image_copy(tex, offset, region)
 	vk.CmdCopyBufferToImage(r.cmd, slab.buffer, tex.image, .GENERAL, 1, &copy)
 }
@@ -1320,7 +1329,7 @@ _copy_texture_to_texture :: proc(r: ^Recorder, from: ^Texture_Row, region: Textu
 	vk.CmdCopyImage(r.cmd, from.image, .GENERAL, into.image, .GENERAL, 1, &copy)
 }
 
-_copy_buffer_to_buffer :: proc(r: ^Recorder, from: ^Slab_Row, from_at: int, into: ^Slab_Row, into_at: int, size: int) {
+_copy_buffer_to_buffer :: proc(r: ^Recorder, from: ^Block_Row, from_at: int, into: ^Block_Row, into_at: int, size: int) {
 	copy := vk.BufferCopy {
 		srcOffset = vk.DeviceSize(from_at),
 		dstOffset = vk.DeviceSize(into_at),
@@ -1329,7 +1338,7 @@ _copy_buffer_to_buffer :: proc(r: ^Recorder, from: ^Slab_Row, from_at: int, into
 	vk.CmdCopyBuffer(r.cmd, from.buffer, into.buffer, 1, &copy)
 }
 
-_copy_texture_to_buffer :: proc(r: ^Recorder, tex: ^Texture_Row, slab: ^Slab_Row, offset: int, region: Texture_Region) {
+_copy_texture_to_buffer :: proc(r: ^Recorder, tex: ^Texture_Row, slab: ^Block_Row, offset: int, region: Texture_Region) {
 	copy := buffer_image_copy(tex, offset, region)
 	vk.CmdCopyImageToBuffer(r.cmd, tex.image, .GENERAL, slab.buffer, 1, &copy)
 }

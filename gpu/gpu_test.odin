@@ -3,7 +3,9 @@ package gpu
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:slice"
 import "core:testing"
+import "core:time"
 
 // A process has one Device (device_init), so these tests run one at a time:
 // make test passes -define:ODIN_TEST_THREADS=1. A test that fails an
@@ -298,6 +300,137 @@ test_one_device :: proc(t: ^testing.T) {
 	device_destroy(&d)
 	if !testing.expect_value(t, device_init(&second, {vulkan_library = library}), Error.None) do return
 	device_destroy(&second)
+}
+
+// Slabs as ranges of shared blocks: a thousand of mixed sizes and kinds
+// (past the old 64), each at SLAB_ALIGN and none overlapping; the GPU copies
+// out of 200 of them read back what the CPU wrote, so each slab's pointer and
+// its bytes are the same memory; freeing half and making as many again reuses
+// their room without new blocks; a slab over half a block takes a block of
+// its own, freed with it; with every slab gone, at most one block of a kind
+// is left; slab_find finds a pointer's slab and nothing past a slab's end.
+@(test)
+test_slabs :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	N :: 1000
+	COPIED :: 200
+	slabs: [N]Slab
+	sizes: [N]int
+	kinds: [N]Memory_Kind
+	start := time.tick_now()
+	for i in 0 ..< N {
+		kinds[i] = .Cpu_Write if i < COPIED || i % 3 == 0 else .Gpu_Only if i % 3 == 1 else .Cpu_Read
+		sizes[i] = 4 * (1 + (i * 37) % 3000)
+		err: Error
+		slabs[i], err = slab_create(&d, kinds[i], sizes[i])
+		if !testing.expectf(t, err == .None, "slab %d: %v", i, err) do return
+	}
+	made := time.tick_since(start)
+	blocks :: proc(d: ^Device) -> (n: int) {
+		for live in d.block_slots.live do if live do n += 1
+		return
+	}
+	disjoint :: proc(t: ^testing.T, d: ^Device, slabs: []Slab) -> bool {
+		rows := make([]^Slab_Row, len(slabs), context.temp_allocator)
+		for s, i in slabs do rows[i] = &d.slabs[slots_check(&d.slab_slots, u32(s))]
+		slice.sort_by(rows, proc(a, b: ^Slab_Row) -> bool {return a.gpu < b.gpu})
+		for r, i in rows {
+			if !testing.expectf(t, r.gpu % SLAB_ALIGN == 0, "slab at %x isn't at SLAB_ALIGN", r.gpu) do return false
+			if i > 0 && !testing.expectf(t, rows[i - 1].gpu + Gpu_Ptr(rows[i - 1].size) <= r.gpu, "slabs at %x and %x overlap", rows[i - 1].gpu, r.gpu) do return false
+		}
+		return true
+	}
+	if !disjoint(t, &d, slabs[:]) do return
+	fmt.printfln("%s: %d slabs made in %.2f ms (%.1f us each), in %d blocks", d.name, N, time.duration_milliseconds(made), time.duration_microseconds(made) / N, blocks(&d))
+
+	// The CPU fills the first COPIED, the GPU copies each into one readback.
+	total := 0
+	for i in 0 ..< COPIED do total += sizes[i]
+	back, berr := slab_create(&d, .Cpu_Read, total)
+	if !testing.expect_value(t, berr, Error.None) do return
+	for i in 0 ..< COPIED {
+		for &b, k in slab_cpu(&d, slabs[i]) do b = u8(i * 31 + k * 7)
+	}
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	begin(&r)
+	at := 0
+	for i in 0 ..< COPIED {
+		copy_buffer_to_buffer(&r, slab_gpu(&d, slabs[i]), slab_gpu(&d, back) + Gpu_Ptr(at), sizes[i])
+		at += sizes[i]
+	}
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	got := slab_cpu(&d, back)
+	at = 0
+	wrong := 0
+	for i in 0 ..< COPIED {
+		for k in 0 ..< sizes[i] do if got[at + k] != u8(i * 31 + k * 7) do wrong += 1
+		at += sizes[i]
+	}
+	testing.expectf(t, wrong == 0, "%d of %d copied bytes wrong", wrong, total)
+	slab_destroy(&d, back)
+
+	// A copy between two slabs of one block (a buffer copied into itself,
+	// apart): slab 0's bytes into slab 1.
+	{
+		a := &d.slabs[slots_check(&d.slab_slots, u32(slabs[0]))]
+		b := &d.slabs[slots_check(&d.slab_slots, u32(slabs[1]))]
+		testing.expect(t, a.block == b.block, "slabs 0 and 1 aren't in one block")
+		n := min(sizes[0], sizes[1])
+		begin(&r)
+		copy_buffer_to_buffer(&r, slab_gpu(&d, slabs[0]), slab_gpu(&d, slabs[1]), n)
+		barrier(&r, {.Copy}, {.Host})
+		if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+		into := slab_cpu(&d, slabs[1])
+		same := 0
+		for k in 0 ..< n do if into[k] == u8(k * 7) do same += 1
+		testing.expectf(t, same == n, "%d of %d bytes copied within a block", same, n)
+	}
+
+	// slab_find: a pointer inside a slab, and one just past a slab's end.
+	{
+		row := &d.slabs[slots_check(&d.slab_slots, u32(slabs[5]))]
+		found, off, ok := slab_find(&d, row.gpu + 12)
+		testing.expect(t, ok && found == row && off == 12)
+		if row.size % SLAB_ALIGN != 0 {
+			_, _, past := slab_find(&d, row.gpu + Gpu_Ptr(row.size))
+			testing.expect(t, !past, "a pointer past a slab's end found a slab")
+		}
+	}
+
+	// Free every other, make as many again: the room is reused.
+	before := blocks(&d)
+	start = time.tick_now()
+	for i := 0; i < N; i += 2 do slab_destroy(&d, slabs[i])
+	for i := 0; i < N; i += 2 {
+		err: Error
+		slabs[i], err = slab_create(&d, kinds[i], sizes[i])
+		if !testing.expectf(t, err == .None, "slab %d again: %v", i, err) do return
+	}
+	again := time.tick_since(start)
+	testing.expectf(t, blocks(&d) == before, "remade slabs took %d blocks where %d held them", blocks(&d), before)
+	if !disjoint(t, &d, slabs[:]) do return
+	fmt.printfln("%s: %d slabs freed and made again in %.2f ms", d.name, N / 2, time.duration_milliseconds(again))
+
+	// Over half a block: its own block, freed with it.
+	before = blocks(&d)
+	big, gerr := slab_create(&d, .Gpu_Only, BLOCK_SIZE / 2 + 1)
+	if !testing.expect_value(t, gerr, Error.None) do return
+	big_row := &d.slabs[slots_check(&d.slab_slots, u32(big))]
+	testing.expect(t, d.blocks[big_row.block].own && blocks(&d) == before + 1)
+	slab_destroy(&d, big)
+	testing.expect_value(t, blocks(&d), before)
+
+	for s in slabs do slab_destroy(&d, s)
+	per_kind: [Memory_Kind]int
+	for live, i in d.block_slots.live do if live do per_kind[d.blocks[i].kind] += 1
+	for n, k in per_kind do testing.expectf(t, n <= 1, "%v keeps %d blocks with no slabs", k, n)
+	testing.expect_value(t, len(d.by_address), 0)
+	testing.expect_value(t, d.validation_errors, 0)
 }
 
 // Draws (optionally) over a clear, copies the target to a CPU-read slab and

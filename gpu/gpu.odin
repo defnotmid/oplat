@@ -13,7 +13,17 @@ import "core:sync"
 // What one draw or dispatch's push block may hold (GPU_LAYOUT.md).
 PUSH_SIZE :: 128
 MAX_COLOR_TARGETS :: 4
-MAX_SLABS :: 64
+// Slabs are ranges of blocks, each block one driver allocation (a VkBuffer
+// and its memory, or an MTLBuffer) of one Memory_Kind, made as slabs need
+// them: BLOCK_SIZE shared by the slabs that fit, or a slab's own when it is
+// over half that. A slab is a table row, so many are cheap; the driver sees
+// a few allocations.
+MAX_SLABS :: 4096
+MAX_BLOCKS :: 256
+BLOCK_SIZE :: 32 << 20
+// Where a slab starts in its block, and the multiple its size is rounded
+// up to there.
+SLAB_ALIGN :: 256
 MAX_SURFACES :: 8
 // The surfaces one recorder may acquire before its submit.
 MAX_ACQUIRED :: 4
@@ -400,11 +410,29 @@ Surface_Image :: enum u8 {
 }
 
 Slab_Row :: struct {
+	kind:   Memory_Kind,
+	size:   int,
+	gpu:    Gpu_Ptr,
+	cpu:    [^]u8,
+	block:  int, // its block's slot
+	offset: int, // where it starts in the block
+	span:   int, // what it takes of the block: its size, rounded up
+}
+
+Block_Row :: struct {
 	kind:          Memory_Kind,
 	size:          int,
 	gpu:           Gpu_Ptr,
 	cpu:           [^]u8,
-	using backend: Slab_Backend,
+	own:           bool, // one slab's own block
+	used:          int, // what its slabs take
+	// A shared block's free ranges, in offset order, none touching.
+	free:          [dynamic]Range,
+	using backend: Block_Backend,
+}
+
+Range :: struct {
+	offset, size: int,
 }
 
 Pipeline_Row :: struct {
@@ -438,6 +466,10 @@ Device :: struct {
 	textures:          []Texture_Row,
 	slab_slots:        Slots,
 	slabs:             []Slab_Row,
+	// The live slabs' slots in address order, for finding a pointer's slab.
+	by_address:        [dynamic]u16,
+	block_slots:       Slots,
+	blocks:            []Block_Row,
 	pipeline_slots:    Slots,
 	pipelines:         []Pipeline_Row,
 	compute_slots:     Slots,
@@ -492,6 +524,9 @@ device_init :: proc(d: ^Device, desc: Device_Desc, allocator := context.allocato
 	d.textures = make([]Texture_Row, n, allocator)
 	slots_init(&d.slab_slots, MAX_SLABS, allocator)
 	d.slabs = make([]Slab_Row, MAX_SLABS, allocator)
+	d.by_address = make([dynamic]u16, 0, MAX_SLABS, allocator)
+	slots_init(&d.block_slots, MAX_BLOCKS, allocator)
+	d.blocks = make([]Block_Row, MAX_BLOCKS, allocator)
 	slots_init(&d.pipeline_slots, 1024, allocator)
 	d.pipelines = make([]Pipeline_Row, 1024, allocator)
 	slots_init(&d.compute_slots, 1024, allocator)
@@ -520,18 +555,21 @@ device_destroy :: proc(d: ^Device) {
 	// Views before the textures they view.
 	for live, i in d.texture_slots.live do if live && d.textures[i].view_of != 0 do _texture_destroy(d, &d.textures[i])
 	for live, i in d.texture_slots.live do if live && d.textures[i].view_of == 0 do _texture_destroy(d, &d.textures[i])
-	for live, i in d.slab_slots.live do if live do _slab_destroy(d, &d.slabs[i])
+	for live, i in d.block_slots.live do if live do block_free(d, i)
 	// Slot 0's texture, the table's zeros, is the device's own.
 	if len(d.textures) > 0 do _texture_destroy(d, &d.textures[0])
 	_device_destroy(d)
 	slots_destroy(&d.texture_slots, allocator)
 	slots_destroy(&d.slab_slots, allocator)
+	slots_destroy(&d.block_slots, allocator)
 	slots_destroy(&d.pipeline_slots, allocator)
 	slots_destroy(&d.compute_slots, allocator)
 	slots_destroy(&d.surface_slots, allocator)
 	delete(d.surfaces, allocator)
 	delete(d.textures, allocator)
 	delete(d.slabs, allocator)
+	delete(d.by_address)
+	delete(d.blocks, allocator)
 	delete(d.pipelines, allocator)
 	delete(d.computes, allocator)
 	if d.live do sync.atomic_store(&g_device_live, false)
@@ -599,18 +637,30 @@ texture_destroy :: proc(d: ^Device, t: Texture) {
 	slots_give(&d.texture_slots, slot)
 }
 
+// A slab of `size` bytes, at SLAB_ALIGN, as a range of a block (MAX_SLABS).
 slab_create :: proc(d: ^Device, kind: Memory_Kind, size: int) -> (Slab, Error) {
 	assert(size > 0)
 	sync.guard(&d.mutex)
 	slot, h, ok := slots_take(&d.slab_slots)
 	if !ok do return 0, .Full
-	row := &d.slabs[slot]
-	row^ = {kind = kind, size = size}
-	if err := _slab_create(d, row); err != .None {
-		_slab_destroy(d, row)
+	span := (size + SLAB_ALIGN - 1) &~ (SLAB_ALIGN - 1)
+	block, offset, err := block_take(d, kind, span)
+	if err != .None {
 		slots_give(&d.slab_slots, slot)
 		return 0, err
 	}
+	b := &d.blocks[block]
+	row := &d.slabs[slot]
+	row^ = {kind = kind, size = size, gpu = b.gpu + Gpu_Ptr(offset), block = block, offset = offset, span = span}
+	if b.cpu != nil do row.cpu = b.cpu[offset:]
+	// Into address order.
+	lo, hi := 0, len(d.by_address)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if d.slabs[d.by_address[mid]].gpu < row.gpu do lo = mid + 1
+		else do hi = mid
+	}
+	inject_at(&d.by_address, lo, u16(slot))
 	return Slab(h), .None
 }
 
@@ -618,8 +668,131 @@ slab_create :: proc(d: ^Device, kind: Memory_Kind, size: int) -> (Slab, Error) {
 slab_destroy :: proc(d: ^Device, s: Slab) {
 	sync.guard(&d.mutex)
 	slot := slots_check(&d.slab_slots, u32(s))
-	_slab_destroy(d, &d.slabs[slot])
+	row := &d.slabs[slot]
+	for v, i in d.by_address do if int(v) == slot {
+		ordered_remove(&d.by_address, i)
+		break
+	}
+	b := &d.blocks[row.block]
+	if b.own {
+		block_free(d, row.block)
+	} else {
+		range_give(&b.free, {row.offset, row.span})
+		b.used -= row.span
+		// An empty shared block goes, but the kind's last stays, so a slab
+		// made and freed each frame doesn't make and free a block each frame.
+		if b.used == 0 {
+			for live, i in d.block_slots.live do if live && i != row.block && d.blocks[i].kind == b.kind && !d.blocks[i].own {
+				block_free(d, row.block)
+				break
+			}
+		}
+	}
+	row^ = {}
 	slots_give(&d.slab_slots, slot)
+}
+
+// A range of `span` bytes for a slab: a block of its own when it is over
+// half BLOCK_SIZE, else the best-fitting range of the first shared block of
+// the kind with room (so later blocks drain and can go), or a new one.
+@(private)
+block_take :: proc(d: ^Device, kind: Memory_Kind, span: int) -> (block, offset: int, err: Error) {
+	if span > BLOCK_SIZE / 2 {
+		block = block_new(d, kind, span, true) or_return
+		d.blocks[block].used = span
+		return block, 0, .None
+	}
+	for live, i in d.block_slots.live do if live && d.blocks[i].kind == kind && !d.blocks[i].own {
+		if at, ok := range_take(&d.blocks[i].free, span); ok {
+			d.blocks[i].used += span
+			return i, at, .None
+		}
+	}
+	block = block_new(d, kind, BLOCK_SIZE, false) or_return
+	b := &d.blocks[block]
+	b.free = make([dynamic]Range, 0, 16, d.allocator)
+	append(&b.free, Range{0, BLOCK_SIZE})
+	at, _ := range_take(&b.free, span)
+	b.used = span
+	return block, at, .None
+}
+
+// A block; out of block slots or memory, the kept empty blocks of every
+// kind go and it tries once more.
+@(private)
+block_new :: proc(d: ^Device, kind: Memory_Kind, size: int, own: bool) -> (int, Error) {
+	slot, err := block_make(d, kind, size, own)
+	if err == .Full || err == .Out_Of_Memory {
+		freed := false
+		for live, i in d.block_slots.live do if live && !d.blocks[i].own && d.blocks[i].used == 0 {
+			block_free(d, i)
+			freed = true
+		}
+		if freed do slot, err = block_make(d, kind, size, own)
+	}
+	return slot, err
+}
+
+@(private)
+block_make :: proc(d: ^Device, kind: Memory_Kind, size: int, own: bool) -> (int, Error) {
+	slot, _, ok := slots_take(&d.block_slots)
+	if !ok do return 0, .Full
+	b := &d.blocks[slot]
+	b^ = {kind = kind, size = size, own = own}
+	if err := _block_create(d, b); err != .None {
+		_block_destroy(d, b)
+		b^ = {}
+		slots_give(&d.block_slots, slot)
+		return 0, err
+	}
+	// Slabs start at SLAB_ALIGN within it, so it must start at one too:
+	// drivers place buffers at least that far apart.
+	assert(b.gpu % SLAB_ALIGN == 0, "a block's GPU address isn't at SLAB_ALIGN")
+	return slot, .None
+}
+
+@(private)
+block_free :: proc(d: ^Device, slot: int) {
+	b := &d.blocks[slot]
+	_block_destroy(d, b)
+	delete(b.free)
+	b^ = {}
+	slots_give(&d.block_slots, slot)
+}
+
+// The smallest free range that holds `span`, which then starts with it.
+@(private)
+range_take :: proc(free: ^[dynamic]Range, span: int) -> (offset: int, ok: bool) {
+	best := -1
+	for r, i in free do if r.size >= span && (best < 0 || r.size < free[best].size) do best = i
+	if best < 0 do return 0, false
+	r := &free[best]
+	offset = r.offset
+	r.offset += span
+	r.size -= span
+	if r.size == 0 do ordered_remove(free, best)
+	return offset, true
+}
+
+// Returns a range, merging it with the free ranges it touches.
+@(private)
+range_give :: proc(free: ^[dynamic]Range, r: Range) {
+	i := 0
+	for i < len(free) && free[i].offset < r.offset do i += 1
+	before := i > 0 && free[i - 1].offset + free[i - 1].size == r.offset
+	after := i < len(free) && r.offset + r.size == free[i].offset
+	switch {
+	case before && after:
+		free[i - 1].size += r.size + free[i].size
+		ordered_remove(free, i)
+	case before:
+		free[i - 1].size += r.size
+	case after:
+		free[i].offset = r.offset
+		free[i].size += r.size
+	case:
+		inject_at(free, i, r)
+	}
 }
 
 slab_gpu :: proc(d: ^Device, s: Slab) -> Gpu_Ptr {
@@ -803,7 +976,8 @@ draw_indexed_bytes :: proc(r: ^Recorder, p: Graphics_Pipeline, push: []u8, index
 	assert(offset % int(INDEX_SIZE[index_type]) == 0, "index data must be aligned to the index size")
 	assert(offset + int(index_count) * int(INDEX_SIZE[index_type]) <= slab.size, "index data runs past its slab")
 	if r.scissor_empty do return
-	_draw_indexed(r, row, p != r.bound, push, slab, offset, index_type, index_count, instance_count, base_vertex, first_instance)
+	block, at := in_block(d, slab, offset)
+	_draw_indexed(r, row, p != r.bound, push, block, at, index_type, index_count, instance_count, base_vertex, first_instance)
 	r.bound = p
 }
 
@@ -841,7 +1015,9 @@ copy_buffer_to_texture :: proc(r: ^Recorder, src: Gpu_Ptr, dst: Texture, region 
 	tex := &d.textures[slots_check(&d.texture_slots, u32(dst))]
 	assert(tex.surface == .None, "a surface's image isn't copied into: a pass draws to it")
 	slab, offset := slab_of(d, src)
-	_copy_buffer_to_texture(r, slab, offset, tex, copy_region(tex, slab, offset, region))
+	whole := copy_region(tex, slab, offset, region)
+	block, at := in_block(d, slab, offset)
+	_copy_buffer_to_texture(r, block, at, tex, whole)
 }
 
 // Copies a region of `src`, by default the whole of level 0, to `dst`, rows
@@ -852,7 +1028,9 @@ copy_texture_to_buffer :: proc(r: ^Recorder, src: Texture, dst: Gpu_Ptr, region 
 	tex := &d.textures[slots_check(&d.texture_slots, u32(src))]
 	assert(tex.surface != .Window, "only a headless surface's image is copied from")
 	slab, offset := slab_of(d, dst)
-	_copy_texture_to_buffer(r, tex, slab, offset, copy_region(tex, slab, offset, region))
+	whole := copy_region(tex, slab, offset, region)
+	block, at := in_block(d, slab, offset)
+	_copy_texture_to_buffer(r, tex, block, at, whole)
 }
 
 // Copies a region of `src` into `dst`, same-sized, at `at`'s level, layer
@@ -884,7 +1062,9 @@ copy_buffer_to_buffer :: proc(r: ^Recorder, src: Gpu_Ptr, dst: Gpu_Ptr, size: in
 	assert(from_at % 4 == 0 && into_at % 4 == 0, "buffer copies are aligned to 4")
 	assert(from_at + size <= from.size && into_at + size <= into.size, "a buffer copy runs past its slab")
 	assert(from != into || from_at + size <= into_at || into_at + size <= from_at, "a buffer copy overlaps itself")
-	_copy_buffer_to_buffer(r, from, from_at, into, into_at, size)
+	from_block, from_in := in_block(d, from, from_at)
+	into_block, into_in := in_block(d, into, into_at)
+	_copy_buffer_to_buffer(r, from_block, from_in, into_block, into_in, size)
 }
 
 // A region with a zero size made the whole level, checked against the
@@ -1117,13 +1297,24 @@ slab_of :: proc(d: ^Device, p: Gpu_Ptr) -> (^Slab_Row, int) {
 	return row, offset
 }
 
-// It scans every slab, so it takes the lock: another thread may be creating
-// one.
+// A binary search of the live slabs in address order, under the lock:
+// another thread may be making or freeing one.
 slab_find :: proc(d: ^Device, p: Gpu_Ptr) -> (row: ^Slab_Row, offset: int, found: bool) {
 	sync.guard(&d.mutex)
-	for live, i in d.slab_slots.live {
-		r := &d.slabs[i]
-		if live && p >= r.gpu && p < r.gpu + Gpu_Ptr(r.size) do return r, int(p - r.gpu), true
+	lo, hi := 0, len(d.by_address)
+	for lo < hi {
+		mid := (lo + hi) / 2
+		if d.slabs[d.by_address[mid]].gpu <= p do lo = mid + 1
+		else do hi = mid
 	}
-	return nil, 0, false
+	if lo == 0 do return nil, 0, false
+	r := &d.slabs[d.by_address[lo - 1]]
+	if p >= r.gpu + Gpu_Ptr(r.size) do return nil, 0, false
+	return r, int(p - r.gpu), true
+}
+
+// The block a slab is in, and where `offset` into the slab is in it.
+@(private)
+in_block :: proc(d: ^Device, slab: ^Slab_Row, offset: int) -> (^Block_Row, int) {
+	return &d.blocks[slab.block], slab.offset + offset
 }

@@ -32,9 +32,11 @@ several libraries share, such as table slots.
 
 - Memory comes in slabs of three kinds: GPU only, CPU writes, and CPU reads
   (cached). A slab has a GPU pointer, and a CPU pointer when the CPU can see
-  it; callers carve their slabs up themselves. Where Vulkan or Metal wants a
-  buffer object (index buffers, copies), `gpu/` takes a pointer and finds its
-  slab.
+  it; callers carve their slabs up themselves. A slab is a range of a 32 MB
+  block of its kind, or a block of its own when it's over half that, so
+  making one is a table row, not a driver allocation, and thousands can
+  live. Where Vulkan or Metal wants a buffer object (index buffers, copies),
+  `gpu/` takes a pointer and finds its slab by address.
 - Textures are indices into one shared table, from a free list:
   `texture_create` takes a slot and `texture_destroy` gives it back. A
   texture gets its own memory. Samplers are fixed: every combination of
