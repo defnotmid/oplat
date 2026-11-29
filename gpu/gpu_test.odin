@@ -209,10 +209,10 @@ Layers :: struct {
 	layer, lod: f32,
 }
 
-// material.vert's and material.frag's: a texture and a sampler handle, and
-// a tint, behind the push block's pointer.
+// material.vert's and material.frag's: two texture handles, a sampler
+// handle and a tint, behind the push block's pointer.
 Material :: struct {
-	albedo: Texture,
+	albedo: [2]Texture,
 	smp:    Sampler,
 	tint:   [4]f32,
 }
@@ -1896,11 +1896,13 @@ test_texture_view :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
-// Handles behind a pointer (GPU_LAYOUT.md): material.frag reads its
-// texture, its sampler and a tint from a Material through the push block's
-// pointer, at a constant index. Two Materials sit in one slab, each with its
-// own texture; the draw's pointer is at the second, whose texture, sampled
-// texel for pixel with Nearest and tinted, is what lands.
+// Handles behind a pointer (GPU_LAYOUT.md): material.frag reads the second
+// of two textures, a sampler and a tint from a Material through the push
+// block's pointer, at constant indices. Two Materials sit in one slab; the
+// draw's pointer is at the second, whose second texture, sampled texel for
+// pixel with Nearest and tinted, is what lands. Its first texture is the
+// other one, so reading the wrong element of the array shows (oksl v0.1.14
+// declared such an array in MSL as one handle).
 @(test)
 test_material :: proc(t: ^testing.T) {
 	d: Device
@@ -1929,8 +1931,8 @@ test_material :: proc(t: ^testing.T) {
 	v[1] = {pos = {3, -1, 0}, uv = {2, 1}}
 	v[2] = {pos = {-1, 3, 0}, uv = {0, -1}}
 	mats := ([^]Material)(&cpu[MATS_AT])[:2]
-	mats[0] = {albedo = textures[0], smp = sampler({}), tint = {1, 1, 1, 1}}
-	mats[1] = {albedo = textures[1], smp = sampler({filter = .Nearest}), tint = {1, 0.5, 1, 1}}
+	mats[0] = {albedo = {textures[1], textures[1]}, smp = sampler({}), tint = {1, 1, 1, 1}}
+	mats[1] = {albedo = {textures[0], textures[1]}, smp = sampler({filter = .Nearest}), tint = {1, 0.5, 1, 1}}
 	texels := ([^][4]u8)(&cpu[TEXELS_AT])[:2 * W * H]
 	for &p in texels[:W * H] do p = {255, 0, 0, 255}
 	for &p, i in texels[W * H:] {

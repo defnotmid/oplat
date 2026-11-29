@@ -87,7 +87,7 @@ struct ok_Vertex {
 };
 
 struct ok_Material {
-	uint ok_albedo;
+	array<uint, 2> ok_albedo;
 	uint ok_smp;
 	float4 ok_tint;
 };
@@ -105,17 +105,17 @@ inline ok_Vertex oksl_unpack_Vertex(const device oksl_push_Vertex& p) {
 }
 
 struct oksl_push_Material {
-	uint ok_albedo;
+	uint ok_albedo[2];
 	uint ok_smp;
 	packed_float4 ok_tint;
 };
-static_assert(sizeof(oksl_push_Material) == 24, "");
+static_assert(sizeof(oksl_push_Material) == 28, "");
 static_assert(alignof(oksl_push_Material) == 4, "");
 static_assert(__builtin_offsetof(oksl_push_Material, ok_albedo) == 0, "");
-static_assert(__builtin_offsetof(oksl_push_Material, ok_smp) == 4, "");
-static_assert(__builtin_offsetof(oksl_push_Material, ok_tint) == 8, "");
+static_assert(__builtin_offsetof(oksl_push_Material, ok_smp) == 8, "");
+static_assert(__builtin_offsetof(oksl_push_Material, ok_tint) == 12, "");
 inline ok_Material oksl_unpack_Material(const device oksl_push_Material& p) {
-	return ok_Material{p.ok_albedo, p.ok_smp, float4(p.ok_tint)};
+	return ok_Material{array<uint, 2>{p.ok_albedo[0], p.ok_albedo[1]}, p.ok_smp, float4(p.ok_tint)};
 }
 
 struct ok_Material_Draw {

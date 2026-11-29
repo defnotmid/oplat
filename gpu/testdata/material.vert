@@ -1,13 +1,14 @@
 #version 300 es
 // oksl's testdata/oplat/pointee_handles.vert, with gpu/'s Vertex: the
-// texture and sampler handles sit in a Material behind a pointer.
+// texture and sampler handles sit in a Material behind a pointer, the
+// textures as an array.
 struct Vertex {
 	vec3 pos;
 	vec2 uv;
 };
 
 struct Material {
-	texture2D albedo;
+	texture2D albedo[2];
 	sampler smp;
 	vec4 tint;
 };
