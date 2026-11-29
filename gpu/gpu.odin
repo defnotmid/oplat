@@ -70,6 +70,10 @@ Format :: enum u8 {
 	R16_Float,
 	RG16_Float,
 	RGBA16_Float,
+	// Mandatory on Metal; on Vulkan texture_create fails with
+	// .Missing_Feature where the device lacks it for the usage, and linear
+	// filtering is the device's to have (RADV, NVIDIA and Apple do).
+	R16_Unorm,
 	// Sampled with Nearest, never blended and never resolved: neither API
 	// promises linear filtering, blending or a multisample resolve of
 	// 32-bit floats (Apple's GPUs have none of them).
@@ -85,6 +89,7 @@ FORMAT_SIZE := [Format]u32 {
 	.R16_Float    = 2,
 	.RG16_Float   = 4,
 	.RGBA16_Float = 8,
+	.R16_Unorm    = 2,
 	.R32_Float    = 4,
 	.D32_Float    = 4,
 }
@@ -422,6 +427,9 @@ Device :: struct {
 // submit returned is done.
 Recorder :: struct {
 	device:        ^Device,
+	// The point its last submit returned, for code that recorded into it but
+	// didn't submit it (ovg records into a host's recorder).
+	point:         Timeline,
 	bound:         Graphics_Pipeline,
 	in_pass:       bool,
 	pass_width:    u32,
@@ -579,14 +587,23 @@ slab_cpu :: proc(d: ^Device, s: Slab) -> []u8 {
 	return row.cpu[:row.size] if row.cpu != nil else nil
 }
 
+// Compiles outside the device's lock: a shader's first compile can take a
+// tenth of a second (Metal compiles MSL source; it keeps what it compiled,
+// so the same shader in another pipeline is quick), and other threads keep
+// submitting meanwhile. The slot is taken first, so only this caller sees
+// the row until the handle is returned.
 pipeline_create :: proc(d: ^Device, desc: Graphics_Pipeline_Desc) -> (Graphics_Pipeline, Error) {
 	for c in desc.colors do assert(!c.blend || c.format != .R32_Float, "R32_Float isn't blended")
-	sync.guard(&d.mutex)
-	slot, h, ok := slots_take(&d.pipeline_slots)
+	slot, h, ok := 0, u32(0), false
+	{
+		sync.guard(&d.mutex)
+		slot, h, ok = slots_take(&d.pipeline_slots)
+	}
 	if !ok do return 0, .Full
 	d.pipelines[slot] = {samples = max(desc.samples, 1)}
 	if err := _pipeline_create(d, &d.pipelines[slot], desc); err != .None {
 		_pipeline_destroy(d, &d.pipelines[slot])
+		sync.guard(&d.mutex)
 		slots_give(&d.pipeline_slots, slot)
 		return 0, err
 	}
@@ -602,13 +619,18 @@ pipeline_destroy :: proc(d: ^Device, p: Graphics_Pipeline) {
 
 compute_pipeline_create :: proc(d: ^Device, desc: Compute_Pipeline_Desc) -> (Compute_Pipeline, Error) {
 	assert(desc.group_size.x > 0 && desc.group_size.y > 0 && desc.group_size.z > 0)
-	sync.guard(&d.mutex)
-	slot, h, ok := slots_take(&d.compute_slots)
+	// Compiled outside the device's lock, as pipeline_create is.
+	slot, h, ok := 0, u32(0), false
+	{
+		sync.guard(&d.mutex)
+		slot, h, ok = slots_take(&d.compute_slots)
+	}
 	if !ok do return 0, .Full
 	row := &d.computes[slot]
 	row^ = {group_size = desc.group_size}
 	if err := _compute_create(d, row, desc); err != .None {
 		_compute_destroy(d, row)
+		sync.guard(&d.mutex)
 		slots_give(&d.compute_slots, slot)
 		return 0, err
 	}
@@ -860,6 +882,14 @@ submit :: proc(r: ^Recorder) -> Timeline {
 	_submit(r, d.timeline)
 	for s in r.acquired[:r.acquired_n] do d.surfaces[slots_check(&d.surface_slots, u32(s))].pending = false
 	r.acquired_n = 0
+	r.point = Timeline(d.timeline)
+	return r.point
+}
+
+// The point the device's newest submit returned: a texture another thread
+// may have sampled is free once it is done.
+submitted :: proc(d: ^Device) -> Timeline {
+	sync.guard(&d.mutex)
 	return Timeline(d.timeline)
 }
 

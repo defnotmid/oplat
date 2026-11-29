@@ -108,6 +108,7 @@ VK_FORMAT := [Format]vk.Format {
 	.R16_Float    = .R16_SFLOAT,
 	.RG16_Float   = .R16G16_SFLOAT,
 	.RGBA16_Float = .R16G16B16A16_SFLOAT,
+	.R16_Unorm    = .R16_UNORM,
 	.R32_Float    = .R32_SFLOAT,
 	.D32_Float    = .D32_SFLOAT,
 }
@@ -785,6 +786,9 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 		sharingMode   = .EXCLUSIVE,
 		initialLayout = .UNDEFINED,
 	}
+	// Formats beyond Vulkan's mandatory ones (R16_UNORM) may be missing.
+	ifp: vk.ImageFormatProperties
+	if vk.GetPhysicalDeviceImageFormatProperties(d.physical, ici.format, ici.imageType, ici.tiling, ici.usage, ici.flags, &ifp) != .SUCCESS do return .Missing_Feature
 	check(vk.CreateImage(d.vk_device, &ici, nil, &row.image)) or_return
 	req: vk.MemoryRequirements
 	vk.GetImageMemoryRequirements(d.vk_device, row.image, &req)

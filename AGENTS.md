@@ -25,8 +25,10 @@ and `audio/`.
 - An OS's code is checked on that OS before it's tagged: Linux, macOS and
   Windows, each on a machine running it. A cross-compile only checks that it
   type-checks.
-- Until SDL is gone, ovg's SDL_GPU backend is the reference: ovg's frames on
-  `gpu` match it byte for byte, or the difference is named and reviewed.
+- A sibling's port onto `gpu` is judged as it judges its renderers today:
+  ovg's against its exact-truth tests, and against its software renderer
+  within its tolerance. Matching its SDL_GPU backend isn't the goal, and
+  the port may differ from it wherever that is better.
 - Every change is a gated commit (`make check test`), released as a lightweight
   tag; users pin a tag and never build from this working tree.
 - Confirm with the user before every push or tag.

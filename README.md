@@ -101,9 +101,10 @@ Each step ships, and nothing breaks between steps.
    `gpu/`; onimite, oicut's viewer and the apps above them onto `window/`
    and `audio/`. Their own APIs change too, wherever that makes them
    simpler, more alike and more idiomatic Odin: none is bound to what it is
-   today. Each sibling's SDL_GPU code is
-   its reference until its frames match or the difference is named, and then
-   nothing imports `vendor:sdl3`.
+   today. Each port is judged as the sibling judges its renderers today
+   (ovg: its exact-truth tests, and its software renderer within its
+   tolerance), not by matching its SDL_GPU code, and once every sibling has
+   moved nothing imports `vendor:sdl3`.
 4. Later, the web, through WebGPU, not WebGL, which has no compute, storage
    buffers or texture tables. `window/` and `audio/` come first, as a canvas
    showing CPU pixels and WebAudio; `gpu/` follows once WebGPU's texture
@@ -118,7 +119,7 @@ Each example stands in for what a sibling needs:
 | A window showing CPU pixels | ovg's and o3d's CPU renderers |
 | The rungs above | everyone |
 | Offscreen render and readback, no window | onimite's renders, ovg's `read_image` |
-| Two colour targets, then level l of a texture drawn from l-1 | ovg's motion blur and mip builder |
+| Two colour targets, then level l of a texture drawn from l-1 | ovg's motion blur, o3d's mip pass |
 | A worker thread rendering into a texture the window thread samples | onimite's preview |
 | A tone | oicut's viewer |
 

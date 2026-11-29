@@ -1263,12 +1263,17 @@ test_formats :: proc(t: ^testing.T) {
 	formats := [?]struct {
 		format:   Format,
 		channels: int,
-	}{{.R8_Unorm, 1}, {.R16_Float, 1}, {.RG16_Float, 2}, {.RGBA16_Float, 4}, {.R32_Float, 1}}
+	}{{.R8_Unorm, 1}, {.R16_Float, 1}, {.RG16_Float, 2}, {.RGBA16_Float, 4}, {.R16_Unorm, 1}, {.R32_Float, 1}}
 	for f in formats {
 		tris, perr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = f.format}, {}, {}, {}}})
 		if !testing.expect_value(t, perr, Error.None) do return
 		defer pipeline_destroy(&d, tris)
 		tex, terr := texture_create(&d, {width = W, height = H, format = f.format, usage = {.Color_Target, .Sampled}})
+		// R16_Unorm is optional on Vulkan.
+		if terr == .Missing_Feature && f.format == .R16_Unorm {
+			fmt.printfln("%v: not on %s, skipped", f.format, d.name)
+			continue
+		}
 		if !testing.expect_value(t, terr, Error.None) do return
 		defer texture_destroy(&d, tex)
 		begin(&r)
@@ -1299,6 +1304,9 @@ test_formats :: proc(t: ^testing.T) {
 			for c in 0 ..< f.channels {
 				if f.format == .R8_Unorm {
 					testing.expectf(t, abs(f32(texel[c]) - want[c] * 255) <= 1, "%v at %v: stored %d, want %v", f.format, p, texel[c], want[c] * 255)
+				} else if f.format == .R16_Unorm {
+					got := (^u16)(&texel[0])^
+					testing.expectf(t, abs(f32(got) - want[c] * 65535) <= 1, "%v at %v: stored %d, want %v", f.format, p, got, want[c] * 65535)
 				} else if f.format == .R32_Float {
 					got := (^f32)(&texel[0])^
 					testing.expectf(t, got == want[c], "%v at %v: stored %v, want %v", f.format, p, got, want[c])

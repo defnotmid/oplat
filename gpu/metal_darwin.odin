@@ -95,6 +95,7 @@ MTL_FORMAT := [Format]MTL.PixelFormat {
 	.R16_Float    = .R16Float,
 	.RG16_Float   = .RG16Float,
 	.RGBA16_Float = .RGBA16Float,
+	.R16_Unorm    = .R16Unorm,
 	.R32_Float    = .R32Float,
 	.D32_Float    = .Depth32Float,
 }
@@ -717,6 +718,11 @@ _surface_create :: proc(d: ^Device, row: ^Surface_Row, desc: Surface_Desc) -> Er
 	// copied out (tests).
 	layer->setFramebufferOnly(!row.headless)
 	layer->setOpaque(true)
+	// Tagged sRGB, so a wide-gamut display shows the bytes as sRGB rather
+	// than stretching them over its own gamut.
+	srgb := CG.ColorSpaceCreateWithName(CG.ColorSpaceSRGB)
+	layer->setColorspace(srgb)
+	CG.ColorSpaceRelease(srgb)
 	// One drawable shown and `latency` waiting (surface_wait), 2 or 3.
 	layer->setMaximumDrawableCount(NS.UInteger(clamp(row.latency + 1, 2, 3)))
 	// During a live resize Core Animation shows the layer's last frame at
