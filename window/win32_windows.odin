@@ -851,17 +851,29 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 
 	case win.WM_CHAR:
 		r, ok := decode_utf16_unit(&b.pending_surrogate, u16(wparam))
-		if ok && r >= 0x20 && r != 0x7F {
-			enc, n := utf8.encode_rune(r)
-			if n > 0 {
+		if ok {
+			mods := query_modifiers()
+			if r == '\r' && !(.Ctrl in mods) && !(.Super in mods) {
 				ev := Event{
 					kind     = .Text,
 					window   = handle,
-					mods     = query_modifiers(),
-					text_len = u8(n),
+					mods     = mods,
+					text_len = 1,
 				}
-				mem.copy(&ev.text_buf[0], &enc[0], n)
+				ev.text_buf[0] = '\n'
 				push_event(ev)
+			} else if r >= 0x20 && r != 0x7F {
+				enc, n := utf8.encode_rune(r)
+				if n > 0 {
+					ev := Event{
+						kind     = .Text,
+						window   = handle,
+						mods     = mods,
+						text_len = u8(n),
+					}
+					mem.copy(&ev.text_buf[0], &enc[0], n)
+					push_event(ev)
+				}
 			}
 		}
 		return 0

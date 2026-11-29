@@ -902,7 +902,16 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 			repeat = ev->isARepeat(),
 		})
 		if !(.Ctrl in mods) && !(.Super in mods) {
-			if chars := ev->characters(); chars != nil {
+			if key == .Enter || key == .Numpad_Enter {
+				tev := Event{
+					kind     = .Text,
+					window   = handle,
+					mods     = mods,
+					text_len = 1,
+				}
+				tev.text_buf[0] = '\n'
+				push_event(tev)
+			} else if chars := ev->characters(); chars != nil {
 				s := NS.tmp_to_odin_string(chars)
 				for r in s {
 					if r < 0x20 || r == 0x7F || (r >= 0xE000 && r <= 0xF8FF) {

@@ -245,6 +245,18 @@ set_cursor_shape_internal :: proc(shape: u32) {
 
 @(private)
 emit_key_text :: proc(w: Window, code: u32) {
+	key := evdev_to_key(code)
+	if (key == .Enter || key == .Numpad_Enter) && !(.Ctrl in g_wl_state.mods) && !(.Super in g_wl_state.mods) {
+		ev := Event{
+			kind     = .Text,
+			window   = w,
+			mods     = g_wl_state.mods,
+			text_len = 1,
+		}
+		ev.text_buf[0] = '\n'
+		push_event(ev)
+		return
+	}
 	if g_wl_state.xkb_state == nil {
 		return
 	}

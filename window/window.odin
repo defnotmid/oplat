@@ -145,6 +145,7 @@ Event_Kind :: enum u8 {
 	Focus,
 	Key_Down,
 	Key_Up,
+	// Text carries UTF-8 text input; Enter / Numpad_Enter emits "\n" when Ctrl and Super are not held.
 	Text,
 	Mouse_Move,
 	Mouse_Enter,
