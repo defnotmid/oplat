@@ -480,7 +480,10 @@ Device :: struct {
 Recorder :: struct {
 	device:        ^Device,
 	// The point its last submit returned, for code that recorded into it but
-	// didn't submit it (ovg records into a host's recorder).
+	// didn't submit it (ovg and o3d record into a host's recorder). Before
+	// its first submit, the device's newest point when recorder_init ran: a
+	// recorder made again at the same address still reads as past any point
+	// it held before, and waiting on it waits no less than its work needs.
 	point:         Timeline,
 	bound:         Graphics_Pipeline,
 	in_pass:       bool,
@@ -825,7 +828,7 @@ compute_pipeline_destroy :: proc(d: ^Device, p: Compute_Pipeline) {
 }
 
 recorder_init :: proc(d: ^Device, r: ^Recorder) -> Error {
-	r^ = {device = d}
+	r^ = {device = d, point = submitted(d)}
 	return _recorder_init(r)
 }
 

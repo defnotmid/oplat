@@ -603,6 +603,15 @@ test_timeline :: proc(t: ^testing.T) {
 	testing.expect(t, wait(&d, b, WAIT_NS))
 	testing.expect(t, done(&d, a) && done(&d, b))
 	testing.expect(t, done(&d, 0))
+
+	// A recorder made again at the same address, as a host may each frame:
+	// its point still moves past what a library saw while recording into it.
+	begin(&r)
+	was := r.point
+	testing.expect(t, wait(&d, submit(&r), WAIT_NS))
+	recorder_destroy(&r)
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	testing.expectf(t, r.point > was && r.point == submitted(&d), "a remade recorder's point is %d, after %d (newest %d)", r.point, was, submitted(&d))
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
