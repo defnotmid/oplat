@@ -739,6 +739,43 @@ modifier_key_from_code :: proc(code: u16) -> (Key, AK.EventModifierFlag, bool) {
 }
 
 @(private)
+perform_titlebar_double_click :: proc(slot: ^Window_Slot) {
+	ns_win := slot.backend.ns_window
+	if ns_win == nil {
+		return
+	}
+	action := "Maximize"
+	if defaults := NS.UserDefaults.standardUserDefaults(); defaults != nil {
+		key_ns := NS.to_ns_string("AppleActionOnDoubleClick")
+		defer key_ns->release()
+		if val := defaults->stringForKey(key_ns); val != nil {
+			if cs := val->UTF8String(); cs != nil {
+				action = string(cs)
+			}
+		}
+	}
+	switch action {
+	case "None":
+		return
+	case "Minimize":
+		ns_win->miniaturize(nil)
+	case "Fill":
+		if .Resizable in slot.flags {
+			fill_sel := ObjC.sel_registerName("_zoomFill:")
+			if ns_win->respondsToSelector(fill_sel) {
+				ns_win->performSelector_withObject(fill_sel, nil)
+			} else {
+				ns_win->zoom(nil)
+			}
+		}
+	case:
+		if .Resizable in slot.flags {
+			ns_win->zoom(nil)
+		}
+	}
+}
+
+@(private)
 handle_nsevent :: proc(ev: ^AK.Event) {
 	if ev == nil {
 		return
@@ -763,7 +800,11 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 		lx, ly := event_view_coords(slot, ev)
 		if ev_type == .LeftMouseDown && (.Borderless in slot.flags) && !slot.fullscreen {
 			if eval_hit_test(slot, lx, ly) == .Draggable {
-				b.ns_window->performWindowDragWithEvent(ev)
+				if ev->clickCount() == 2 {
+					perform_titlebar_double_click(slot)
+				} else {
+					b.ns_window->performWindowDragWithEvent(ev)
+				}
 				return
 			}
 		}

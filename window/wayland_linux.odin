@@ -36,6 +36,10 @@ BTN_EXTRA :: u32(0x114)
 MAX_OUTPUTS :: 16
 @(private)
 SHM_SLOTS :: 3
+@(private)
+DRAG_DOUBLE_CLICK_MS :: u32(400)
+@(private)
+DRAG_DOUBLE_CLICK_DIST :: f32(5.0)
 
 @(private)
 Shm_Buffer :: struct {
@@ -127,6 +131,11 @@ Wayland_State :: struct {
 	scroll_v120_x:        bool,
 	scroll_v120_y:        bool,
 	scroll_pending:       bool,
+	last_drag_click_win:  Window,
+	last_drag_click_time: u32,
+	last_drag_click_x:    f32,
+	last_drag_click_y:    f32,
+	has_last_drag_click:  bool,
 
 	pending_offer:              rawptr,
 	pending_offer_mime:         [64]u8,
@@ -553,6 +562,7 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 		}
 	case 1: // leave(serial, surface)
 		flush_pending_scroll()
+		g_wl_state.has_last_drag_click = false
 		slot := slot_for_surface(args[1].o)
 		if slot != nil {
 			w := handle_for_slot(slot)
@@ -605,10 +615,30 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 		if pressed && btn_code == BTN_LEFT && (.Borderless in slot.flags) && !slot.fullscreen && g_wl_state.seat != nil {
 			ht := eval_hit_test(slot, g_wl_state.pointer_x, g_wl_state.pointer_y)
 			if ht == .Draggable {
+				w := g_wl_state.pointer_win
+				click_time := args[1].u
+				is_double := g_wl_state.has_last_drag_click &&
+					g_wl_state.last_drag_click_win == w &&
+					(click_time - g_wl_state.last_drag_click_time) <= DRAG_DOUBLE_CLICK_MS &&
+					abs(g_wl_state.pointer_x - g_wl_state.last_drag_click_x) <= DRAG_DOUBLE_CLICK_DIST &&
+					abs(g_wl_state.pointer_y - g_wl_state.last_drag_click_y) <= DRAG_DOUBLE_CLICK_DIST
+				if is_double {
+					g_wl_state.has_last_drag_click = false
+					if .Resizable in slot.flags {
+						backend_set_maximized(slot, !slot.maximized)
+					}
+					return 0
+				}
+				g_wl_state.has_last_drag_click = true
+				g_wl_state.last_drag_click_win = w
+				g_wl_state.last_drag_click_time = click_time
+				g_wl_state.last_drag_click_x = g_wl_state.pointer_x
+				g_wl_state.last_drag_click_y = g_wl_state.pointer_y
 				move_args := [2]Wl_Argument{{o = g_wl_state.seat}, {u = serial}}
 				wl_call(slot.backend.xdg_toplevel, 5, move_args[:]) // move
 				return 0
 			} else if ht != .Normal {
+				g_wl_state.has_last_drag_click = false
 				edge := hit_test_to_xdg_edge(ht)
 				if edge != 0 {
 					res_args := [3]Wl_Argument{{o = g_wl_state.seat}, {u = serial}, {u = edge}}
@@ -616,6 +646,9 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 					return 0
 				}
 			}
+		}
+		if pressed {
+			g_wl_state.has_last_drag_click = false
 		}
 
 		btn: Mouse_Button
@@ -1410,6 +1443,10 @@ backend_close :: proc(slot: ^Window_Slot) {
 	}
 	if g_wl_state.dnd_win == w {
 		clear_dnd_offer()
+	}
+	if g_wl_state.last_drag_click_win == w {
+		g_wl_state.has_last_drag_click = false
+		g_wl_state.last_drag_click_win = 0
 	}
 
 	for i := 0; i < SHM_SLOTS; i += 1 {
