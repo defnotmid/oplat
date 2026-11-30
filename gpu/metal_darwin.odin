@@ -15,7 +15,9 @@
 //   after a barrier waits for the fences of the encoders between the barrier
 //   before and it: a pass at its fragment stage, and at its vertex stage only
 //   for what the last barrier naming Vertex waited for, so on a tile GPU a
-//   pass's vertex work overlaps the fragment work before it. Each submit ends with an empty encoder that waits for all
+//   pass's vertex work overlaps the fragment work before it. A compute ->
+//   compute barrier with the open compute encoder the only one since the
+//   last is a memory barrier inside it, which stays open. Each submit ends with an empty encoder that waits for all
 //   of its command buffer's fences and for the submit before's tail, then
 //   updates a tail fence of its own; across command buffers a barrier waits
 //   for the last tail submitted before it was recorded, on the GPU, not for
@@ -824,6 +826,17 @@ _dispatch :: proc(r: ^Recorder, row: ^Compute_Row, push: []u8, groups: [3]u32) {
 // one side orders nothing more.
 _barrier :: proc(r: ^Recorder, before, after: Stages) {
 	if before <= {.Host} || after <= {.Host} do return
+	d := r.device
+	// Compute after compute, with the open compute encoder the only encoder
+	// since the last barrier and no newer submit to wait for: a memory
+	// barrier inside it, which stays open, not a new encoder and fences.
+	if r.compute != nil && r.used == r.epoch && before == {.Compute} && after == {.Compute} {
+		sync.guard(&d.mutex)
+		if d.tail == nil || d.tail == r.tail {
+			MTL.ComputeCommandEncoder_memoryBarrierWithScope(r.compute, {.Buffers, .Textures})
+			return
+		}
+	}
 	end_encoder(r)
 	// The encoders since the last barrier, which followed what came before
 	// them; two barriers with no encoder between them wait for the same.
@@ -832,7 +845,6 @@ _barrier :: proc(r: ^Recorder, before, after: Stages) {
 		r.tail_wait = nil
 	}
 	// Earlier command buffers: the last tail, unless this one waits for it.
-	d := r.device
 	sync.guard(&d.mutex)
 	if d.tail != nil && d.tail != r.tail {
 		r.tail, r.tail_wait = d.tail, d.tail
