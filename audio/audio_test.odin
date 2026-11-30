@@ -158,3 +158,115 @@ test_coreaudio_asbd :: proc(t: ^testing.T) {
 		testing.expect_value(t, asbd.mBitsPerChannel, u32(32))
 	}
 }
+
+@(private)
+verify_dc_ramp_bounds :: proc(t: ^testing.T, out: []f32, ch: int, sample_rate: u32, label: string) {
+	frames := len(out) / ch
+	max_step := volume_ramp_step(sample_rate)
+	for f := 1; f < frames; f += 1 {
+		for c := 0; c < ch; c += 1 {
+			testing.expectf(t, out[f * ch + c] == out[f * ch], "%s: frame %d channel %d mismatch", label, f, c)
+			diff := abs(out[f * ch + c] - out[(f - 1) * ch + c])
+			testing.expectf(t, diff <= max_step + 1e-6, "%s: frame %d step %.7f exceeds 5 ms bound %.7f", label, f, diff, max_step)
+		}
+	}
+}
+
+@(test)
+test_volume_ramp_step_bounds :: proc(t: ^testing.T) {
+	for rate in ([?]u32{44100, 48000}) {
+		src := make([]f32, 800 * 2, context.temp_allocator)
+		for i := 0; i < len(src); i += 1 {
+			src[i] = 1.0
+		}
+		out := make([]f32, 800 * 2, context.temp_allocator)
+		step := volume_ramp_step(rate)
+
+		// 1 -> 0 -> 1 over 400 + 400 frames (> 5 ms each way).
+		g := copy_scaled_frames(&out[0], &src[0], 400, 2, 1.0, 0.0, step)
+		testing.expect(t, abs(g) < 1e-5, "ramp 1 -> 0 must settle at 0.0")
+		g = copy_scaled_frames(&out[400 * 2], &src[400 * 2], 400, 2, g, 1.0, step)
+		testing.expect(t, abs(g - 1.0) < 1e-5, "ramp 0 -> 1 must settle at 1.0")
+		testing.expect(t, abs(out[0] - (1.0 - step)) < 1e-5, "first stepped frame should advance by one step")
+		testing.expect(t, abs(out[len(out) - 1] - 1.0) < 1e-5, "final frame must reach 1.0")
+		verify_dc_ramp_bounds(t, out, 2, rate, "1->0->1")
+
+		// Mid-ramp reversal (1 -> 0 for 100 frames, then back toward 1).
+		g = copy_scaled_frames(&out[0], &src[0], 100, 2, 1.0, 0.0, step)
+		g = copy_scaled_frames(&out[100 * 2], &src[100 * 2], 400, 2, g, 1.0, step)
+		testing.expect(t, abs(g - 1.0) < 1e-5, "mid-ramp reversal must return to 1.0")
+		verify_dc_ramp_bounds(t, out[:500 * 2], 2, rate, "reversal")
+	}
+}
+
+@(test)
+test_coreaudio_volume_ramp :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin {
+		CAP :: 512
+		CH :: 2
+		RATE :: u32(48000)
+		state := CoreAudio_State{
+			ring        = make([]f32, CAP * CH, context.temp_allocator),
+			cap_frames  = CAP,
+			period_frames = 200,
+			channels    = CH,
+			sample_rate = RATE,
+			gain_target = 1.0,
+			gain_cur    = 1.0,
+		}
+		for i := 0; i < len(state.ring); i += 1 {
+			state.ring[i] = 1.0
+		}
+
+		// Queue two wrapped segments of 400 frames so ring wraparound is covered.
+		state.read_pos = 300
+		state.ring_frames = 400
+		b := Backend_Stream{state = &state}
+		out: [800 * CH]f32
+
+		testing.expect(t, backend_set_volume(&b, 0.0), "set_volume(0.0) must succeed")
+		testing.expect_value(t, coreaudio_fill_pcm(&state, &out[0], 200), 200)
+		testing.expect_value(t, coreaudio_fill_pcm(&state, &out[200 * CH], 200), 200)
+		testing.expect(t, abs(state.gain_cur) < 1e-5, "CoreAudio ramp 1 -> 0 must finish within 400 frames")
+
+		state.ring_frames = 400
+		testing.expect(t, backend_set_volume(&b, 1.0), "set_volume(1.0) must succeed")
+		testing.expect_value(t, coreaudio_fill_pcm(&state, &out[400 * CH], 200), 200)
+		testing.expect_value(t, coreaudio_fill_pcm(&state, &out[600 * CH], 200), 200)
+		testing.expect(t, abs(state.gain_cur - 1.0) < 1e-5, "CoreAudio ramp 0 -> 1 must finish within 400 frames")
+		testing.expect(t, abs(out[0] - (1.0 - volume_ramp_step(RATE))) < 1e-5, "first frame must step down linearly")
+		testing.expect(t, abs(out[399 * CH]) < 1e-5, "midpoint before ramp-up must be 0.0")
+		testing.expect(t, abs(out[len(out) - 1] - 1.0) < 1e-5, "last frame must be 1.0")
+		verify_dc_ramp_bounds(t, out[:], CH, RATE, "coreaudio")
+	}
+}
+
+@(test)
+test_wasapi_volume_ramp :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		CH :: u32(2)
+		RATE :: u32(48000)
+		b := Backend_Stream{
+			sample_rate = RATE,
+			gain_target = 1.0,
+			gain_cur    = 1.0,
+		}
+		src: [400 * 2]f32
+		for i := 0; i < len(src); i += 1 {
+			src[i] = 1.0
+		}
+		out: [800 * 2]f32
+
+		testing.expect(t, backend_set_volume(&b, 0.0), "set_volume(0.0) must succeed")
+		wasapi_fill_buffer(&b, CH, &out[0], &src[0], 400)
+		testing.expect(t, abs(b.gain_cur) < 1e-5, "WASAPI ramp 1 -> 0 must finish within 400 frames")
+
+		testing.expect(t, backend_set_volume(&b, 1.0), "set_volume(1.0) must succeed")
+		wasapi_fill_buffer(&b, CH, &out[400 * 2], &src[0], 400)
+		testing.expect(t, abs(b.gain_cur - 1.0) < 1e-5, "WASAPI ramp 0 -> 1 must finish within 400 frames")
+		testing.expect(t, abs(out[0] - (1.0 - volume_ramp_step(RATE))) < 1e-5, "first frame must step down linearly")
+		testing.expect(t, abs(out[399 * 2]) < 1e-5, "midpoint before ramp-up must be 0.0")
+		testing.expect(t, abs(out[len(out) - 1] - 1.0) < 1e-5, "last frame must be 1.0")
+		verify_dc_ramp_bounds(t, out[:], int(CH), RATE, "wasapi")
+	}
+}

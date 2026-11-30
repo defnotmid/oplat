@@ -4,7 +4,6 @@ package audio
 // (mmdeviceapi.h, audioclient.h, mmreg.h): shared mode, event-driven,
 // f32 interleaved with AUTOCONVERTPCM | SRC_DEFAULT_QUALITY.
 
-import "core:mem"
 import win "core:sys/windows"
 
 @(private)
@@ -32,8 +31,6 @@ IID_IMMDeviceEnumerator := win.GUID{0xA95664D2, 0x9614, 0x4F35, {0xA7, 0x46, 0xD
 IID_IAudioClient := win.GUID{0x1CB9AD4C, 0xDBFA, 0x4C32, {0xB1, 0x78, 0xC2, 0xF5, 0x68, 0xA7, 0x03, 0xB2}}
 @(private)
 IID_IAudioRenderClient := win.GUID{0xF294ACFC, 0x3146, 0x4483, {0xA7, 0xBF, 0xAD, 0xDC, 0xA7, 0xC2, 0x60, 0xE2}}
-@(private)
-IID_IAudioStreamVolume := win.GUID{0x93014887, 0x242D, 0x4068, {0x8A, 0x15, 0xCF, 0x5E, 0x93, 0xB9, 0x0F, 0xE3}}
 @(private)
 KSDATAFORMAT_SUBTYPE_IEEE_FLOAT := win.GUID{0x00000003, 0x0000, 0x0010, {0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71}}
 
@@ -127,30 +124,14 @@ IAudioRenderClient_VTable :: struct {
 }
 
 @(private)
-IAudioStreamVolume :: struct #raw_union {
-	#subtype IUnknown: win.IUnknown,
-	using vtbl:        ^IAudioStreamVolume_VTable,
-}
-
-@(private)
-IAudioStreamVolume_VTable :: struct {
-	using _:          win.IUnknown_VTable,
-	GetChannelCount:  proc "system" (this: ^IAudioStreamVolume, pdwCount: ^u32) -> win.HRESULT,
-	SetChannelVolume: proc "system" (this: ^IAudioStreamVolume, dwIndex: u32, fLevel: f32) -> win.HRESULT,
-	GetChannelVolume: proc "system" (this: ^IAudioStreamVolume, dwIndex: u32, pfLevel: ^f32) -> win.HRESULT,
-	SetAllVolumes:    proc "system" (this: ^IAudioStreamVolume, dwCount: u32, pfVolumes: ^f32) -> win.HRESULT,
-	GetAllVolumes:    proc "system" (this: ^IAudioStreamVolume, dwCount: u32, pfVolumes: ^f32) -> win.HRESULT,
-}
-
-@(private)
 Backend_Stream :: struct {
 	client:         ^IAudioClient,
 	render:         ^IAudioRenderClient,
-	stream_vol:     ^IAudioStreamVolume,
 	event:          win.HANDLE,
 	buffer_frames:  u32,
 	sample_rate:    u32,
-	vol:            f32,
+	gain_target:    f32,
+	gain_cur:       f32,
 	paused:         bool,
 	co_initialized: bool,
 }
@@ -257,15 +238,6 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 		render->Release()
 	}
 
-	stream_vol: ^IAudioStreamVolume
-	hr = client->GetService(&IID_IAudioStreamVolume, (^rawptr)(&stream_vol))
-	if hr < 0 || stream_vol == nil {
-		return {}, .Open_Failed
-	}
-	defer if !succeeded {
-		stream_vol->Release()
-	}
-
 	hr = client->Start()
 	if hr < 0 {
 		return {}, .Open_Failed
@@ -275,11 +247,11 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 	return Backend_Stream{
 		client         = client,
 		render         = render,
-		stream_vol     = stream_vol,
 		event          = ev,
 		buffer_frames  = buf_frames,
 		sample_rate    = desc.sample_rate,
-		vol            = 1.0,
+		gain_target    = 1.0,
+		gain_cur       = 1.0,
 		paused         = false,
 		co_initialized = co_init,
 	}, .None
@@ -289,9 +261,6 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 backend_close :: proc(b: ^Backend_Stream) {
 	if b.client != nil {
 		_ = b.client->Stop()
-	}
-	if b.stream_vol != nil {
-		b.stream_vol->Release()
 	}
 	if b.render != nil {
 		b.render->Release()
@@ -306,6 +275,12 @@ backend_close :: proc(b: ^Backend_Stream) {
 		win.CoUninitialize()
 	}
 	b^ = {}
+}
+
+// wasapi_fill_buffer copies frames from src into WASAPI's buffer with the 5 ms gain ramp.
+@(private)
+wasapi_fill_buffer :: proc "contextless" (b: ^Backend_Stream, ch: u32, dst, src: [^]f32, frames: int) {
+	b.gain_cur = copy_scaled_frames(dst, src, frames, int(ch), b.gain_cur, b.gain_target, volume_ramp_step(b.sample_rate))
 }
 
 @(private)
@@ -335,8 +310,7 @@ backend_push :: proc(b: ^Backend_Stream, ch: u32, samples: []f32) -> (int, Error
 		return 0, .Write_Failed
 	}
 
-	byte_count := to_write * int(ch) * size_of(f32)
-	mem.copy(data, raw_data(samples), byte_count)
+	wasapi_fill_buffer(b, ch, ([^]f32)(data), ([^]f32)(raw_data(samples)), to_write)
 	hr = b.render->ReleaseBuffer(u32(to_write), 0)
 	if hr < 0 {
 		return 0, .Write_Failed
@@ -379,30 +353,19 @@ backend_latency_frames :: proc(b: ^Backend_Stream) -> int {
 
 @(private)
 backend_set_volume :: proc(b: ^Backend_Stream, gain: f32) -> bool {
-	if b.stream_vol == nil {
+	if b.sample_rate == 0 {
 		return false
 	}
-	count: u32
-	if b.stream_vol->GetChannelCount(&count) < 0 || count == 0 || count > 8 {
-		return false
-	}
-	vols: [8]f32
-	for i := u32(0); i < count; i += 1 {
-		vols[i] = gain
-	}
-	if b.stream_vol->SetAllVolumes(count, &vols[0]) < 0 {
-		return false
-	}
-	b.vol = gain
+	b.gain_target = gain
 	return true
 }
 
 @(private)
 backend_volume :: proc(b: ^Backend_Stream) -> f32 {
-	if b.client == nil {
+	if b.sample_rate == 0 {
 		return 0
 	}
-	return b.vol
+	return b.gain_target
 }
 
 @(private)

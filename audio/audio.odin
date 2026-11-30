@@ -1,5 +1,10 @@
 package audio
 
+import "core:mem"
+
+@(private)
+VOLUME_RAMP_MS :: 5
+
 // Stream is an opaque, generational handle to an audio playback stream.
 // Zero represents no stream.
 Stream :: distinct u32
@@ -231,6 +236,61 @@ channels :: proc(s: Stream) -> u32 {
 		return 0
 	}
 	return slot.channels
+}
+
+@(private)
+volume_ramp_step :: proc "contextless" (sample_rate: u32) -> f32 {
+	return 1.0 / f32(max(int(sample_rate) * VOLUME_RAMP_MS / 1000, 1))
+}
+
+// step_gain advances g linearly toward target by at most step per frame.
+@(private)
+step_gain :: proc "contextless" (g, target, step: f32) -> f32 {
+	if g < target {
+		return min(g + step, target)
+	}
+	if g > target {
+		return max(g - step, target)
+	}
+	return g
+}
+
+@(private)
+advance_gain :: proc "contextless" (g, target, step: f32, frames: int) -> f32 {
+	if frames <= 0 || g == target {
+		return g
+	}
+	diff := target - g
+	max_delta := step * f32(frames)
+	if abs(diff) <= max_delta {
+		return target
+	}
+	return g + max_delta if diff > 0 else g - max_delta
+}
+
+// copy_scaled_frames copies frames from src to dst while ramping gain per frame.
+@(private)
+copy_scaled_frames :: proc "contextless" (dst, src: [^]f32, frames, ch: int, g_start, target, step: f32) -> f32 {
+	if frames <= 0 {
+		return g_start
+	}
+	if g_start == 1.0 && target == 1.0 {
+		mem.copy(dst, src, frames * ch * size_of(f32))
+		return 1.0
+	}
+	if g_start == 0.0 && target == 0.0 {
+		mem.zero(dst, frames * ch * size_of(f32))
+		return 0.0
+	}
+	g := g_start
+	for f := 0; f < frames; f += 1 {
+		g = step_gain(g, target, step)
+		base := f * ch
+		for c := 0; c < ch; c += 1 {
+			dst[base + c] = src[base + c] * g
+		}
+	}
+	return g
 }
 
 // shutdown closes all open streams and unloads the underlying audio library.

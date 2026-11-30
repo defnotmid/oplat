@@ -60,8 +60,6 @@ SPA_PARAM_Format :: u32(4)
 @(private)
 OPEN_NEGOTIATE_TIMEOUT :: 500 * time.Millisecond
 @(private)
-VOLUME_RAMP_MS :: 5
-@(private)
 SPA_MEDIA_TYPE_audio :: u32(1)
 @(private)
 SPA_MEDIA_SUBTYPE_raw :: u32(1)
@@ -340,30 +338,29 @@ pw_on_param_changed :: proc "c" (data: rawptr, id: u32, param: rawptr) {
 	sync.mutex_unlock(&state.mu)
 }
 
-// step_gain advances g linearly toward target by at most step per frame.
+// pipewire_fill_buffer reads up to want_frames from state.ring into dst with
+// the 5 ms gain ramp, zero-padding any tail. Caller holds state.mu.
 @(private)
-step_gain :: proc "contextless" (g, target, step: f32) -> f32 {
-	if g < target {
-		return min(g + step, target)
-	}
-	if g > target {
-		return max(g - step, target)
-	}
-	return g
-}
-
-// copy_scaled_frames copies frames from src to dst while ramping gain per frame.
-@(private)
-copy_scaled_frames :: proc "contextless" (dst, src: [^]f32, frames, ch: int, g_start, target, step: f32) -> f32 {
-	g := g_start
-	for f := 0; f < frames; f += 1 {
-		g = step_gain(g, target, step)
-		base := f * ch
-		for c := 0; c < ch; c += 1 {
-			dst[base + c] = src[base + c] * g
+pipewire_fill_buffer :: proc(state: ^PipeWire_State, dst: [^]f32, want_frames: int) -> int {
+	ch := int(state.channels)
+	step := volume_ramp_step(state.sample_rate)
+	taken := min(state.ring_frames, want_frames)
+	if taken > 0 {
+		first := min(taken, state.cap_frames - state.read_pos)
+		cur := copy_scaled_frames(dst, &state.ring[state.read_pos * ch], first, ch, state.gain_cur, state.gain_target, step)
+		if taken > first {
+			cur = copy_scaled_frames(&dst[first * ch], &state.ring[0], taken - first, ch, cur, state.gain_target, step)
 		}
+		state.gain_cur = cur
+		state.read_pos = (state.read_pos + taken) % state.cap_frames
+		state.ring_frames -= taken
 	}
-	return g
+	rem := want_frames - taken
+	if rem > 0 {
+		mem.zero(&dst[taken * ch], rem * ch * size_of(f32))
+		state.gain_cur = advance_gain(state.gain_cur, state.gain_target, step, rem)
+	}
+	return taken
 }
 
 #assert(size_of(rawptr) == 8)
@@ -481,47 +478,10 @@ pw_on_process :: proc "c" (data: rawptr) {
 	dst := ([^]f32)(d.data)
 	sync.mutex_lock(&state.mu)
 	reclaim_pw_buffer(state, buf)
-	target_gain := state.gain_target
-	cur_gain := state.gain_cur
-	taken := min(state.ring_frames, want_frames)
+	taken := pipewire_fill_buffer(state, dst, want_frames)
 	if taken > 0 {
-		first := min(taken, state.cap_frames - state.read_pos)
-		if cur_gain == 1.0 && target_gain == 1.0 {
-			mem.copy(dst, &state.ring[state.read_pos * ch], first * stride)
-			if taken > first {
-				mem.copy(&dst[first * ch], &state.ring[0], (taken - first) * stride)
-			}
-		} else if cur_gain == 0.0 && target_gain == 0.0 {
-			mem.zero(dst, taken * stride)
-		} else {
-			ramp_step := f32(1.0) / f32(max(int(state.sample_rate) * VOLUME_RAMP_MS / 1000, 1))
-			cur_gain = copy_scaled_frames(dst, &state.ring[state.read_pos * ch], first, ch, cur_gain, target_gain, ramp_step)
-			if taken > first {
-				cur_gain = copy_scaled_frames(&dst[first * ch], &state.ring[0], taken - first, ch, cur_gain, target_gain, ramp_step)
-			}
-			state.gain_cur = cur_gain
-		}
-		state.read_pos = (state.read_pos + taken) % state.cap_frames
-		state.ring_frames -= taken
 		state.in_flight_frames += taken
 		buf.user_data = pack_pw_userdata(state.clear_gen, taken)
-	} else if cur_gain != target_gain {
-		ramp_step := f32(1.0) / f32(max(int(state.sample_rate) * VOLUME_RAMP_MS / 1000, 1))
-		diff := target_gain - cur_gain
-		max_delta := ramp_step * f32(want_frames)
-		if abs(diff) <= max_delta {
-			state.gain_cur = target_gain
-		} else if diff > 0 {
-			state.gain_cur = cur_gain + max_delta
-		} else {
-			state.gain_cur = cur_gain - max_delta
-		}
-	}
-	rem := want_frames - taken
-	if rem > 0 {
-		mem.zero(&dst[taken * ch], rem * stride)
-	}
-	if taken > 0 {
 		sync.cond_broadcast(&state.space_cond)
 	}
 	if state.ring_frames == 0 && state.in_flight_frames == 0 {
