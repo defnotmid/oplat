@@ -15,7 +15,9 @@ package gpu
 // class's smallest (every range there holds it, so an exact hole is used
 // first), else from the class above. Only when that finds none is the
 // size's own class walked, so a take fails only when no free range holds
-// it.
+// it. A take at a larger alignment looks for its size plus the alignment
+// less one unit, which an aligned range always fits in, and the free range
+// before the aligned start stays free.
 
 import "base:intrinsics"
 import "base:runtime"
@@ -64,20 +66,22 @@ tlsf_destroy :: proc(t: ^Tlsf) {
 	delete(t.spare)
 }
 
-// A range of `units`: its record, which tlsf_give takes back, and its offset
-// in units.
+// A range of `units` at a multiple of `align` units (a power of two): its
+// record, which tlsf_give takes back, and its offset in units.
 @(private)
-tlsf_take :: proc(t: ^Tlsf, units: i32) -> (range, offset: i32, ok: bool) {
-	assert(units > 0 && units <= BLOCK_UNITS)
-	fl, sl := tlsf_class(units)
+tlsf_take :: proc(t: ^Tlsf, units: i32, align: i32 = 1) -> (range, offset: i32, ok: bool) {
+	assert(align > 0 && align & (align - 1) == 0)
+	need := units + align - 1
+	assert(units > 0 && need <= BLOCK_UNITS)
+	fl, sl := tlsf_class(need)
 	found := i32(-1)
 	// Every free range in the own class holds `units` when it's the class's
 	// smallest size, and in any higher class always: the first such class
 	// in this first level, else the first in a higher one.
 	first := sl
-	if units >= 2 * SL_COUNT {
-		top := 31 - i32(intrinsics.count_leading_zeros(u32(units)))
-		if units & ((1 << u32(top - SL_LOG2)) - 1) != 0 do first = sl + 1
+	if need >= 2 * SL_COUNT {
+		top := 31 - i32(intrinsics.count_leading_zeros(u32(need)))
+		if need & ((1 << u32(top - SL_LOG2)) - 1) != 0 do first = sl + 1
 	}
 	sl_map := t.sl[fl] & (~u32(0) << u32(first))
 	if sl_map == 0 {
@@ -92,7 +96,7 @@ tlsf_take :: proc(t: ^Tlsf, units: i32) -> (range, offset: i32, ok: bool) {
 	} else {
 		// Else one of its own class's may (fl and sl are still its own).
 		for i := t.heads[fl][sl]; i >= 0; i = t.ranges[i].next_free {
-			if t.ranges[i].units >= units {
+			if t.ranges[i].units >= need {
 				found = i
 				break
 			}
@@ -101,6 +105,16 @@ tlsf_take :: proc(t: ^Tlsf, units: i32) -> (range, offset: i32, ok: bool) {
 	if found < 0 do return -1, 0, false
 	tlsf_remove(t, found)
 	r := t.ranges[found]
+	if lead := (r.offset + align - 1) &~ (align - 1) - r.offset; lead > 0 {
+		// The part before the aligned start stays free.
+		before := tlsf_record(t, {offset = r.offset, units = lead, prev = r.prev, next = found})
+		if r.prev >= 0 do t.ranges[r.prev].next = before
+		t.ranges[found].offset += lead
+		t.ranges[found].units -= lead
+		t.ranges[found].prev = before
+		tlsf_insert(t, before)
+		r = t.ranges[found]
+	}
 	if r.units > units {
 		// The rest after it stays free.
 		rest := tlsf_record(t, {offset = r.offset + units, units = r.units - units, prev = found, next = r.next})

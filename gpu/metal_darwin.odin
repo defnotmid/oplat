@@ -2,12 +2,15 @@
 // (https://developer.apple.com/documentation/metal) and the Metal Shading
 // Language Specification, version 3.0.
 //
-// - Every texture and slab is in one residency set on the queue (macOS 15),
-//   so memory reached only through a pointer or a table is resident.
+// - Every block is in one residency set on the queue (macOS 15), so memory
+//   reached only through a pointer or a table is resident. A block of
+//   textures is a placement heap, each texture placed at its range
+//   (block_take); the zeros are a texture of their own.
 // - The timeline is one MTLSharedEvent: each command buffer signals its point.
 // - Clip space is Metal's own +Y up (GPU_LAYOUT.md), so nothing flips.
-// - Metal orders encoders that name the same tracked texture or buffer, but
-//   not reads through the tables or pointers, so a barrier is the caller's:
+// - Metal orders encoders that name the same tracked buffer, but textures
+//   are untracked (their heaps are), and reads through the tables or
+//   pointers never are, so a barrier is the caller's:
 //   each encoder updates a fence of its own when done, and every encoder
 //   after a barrier waits for the fences of the encoders between the barrier
 //   before and it. Across command buffers a barrier also waits on the
@@ -53,7 +56,8 @@ Texture_Backend :: struct {
 }
 
 Block_Backend :: struct {
-	buffer: ^MTL.Buffer,
+	buffer: ^MTL.Buffer, // a block of slabs
+	heap:   ^MTL.Heap, // a block of textures: a placement heap, nothing over it
 }
 
 Pipeline_Backend :: struct {
@@ -325,24 +329,35 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 	if .Storage in desc.usage do usage += {.ShaderRead, .ShaderWrite}
 	td->setUsage(usage)
 	td->setStorageMode(.Private)
-	row.texture = d.mtl->newTextureWithDescriptor(td)
+	td->setHazardTrackingMode(.Untracked)
+	// Its memory is a range of a block of textures (a placement heap, which
+	// is resident), at the texture's alignment.
+	sa := d.mtl->heapTextureSizeAndAlignWithDescriptor(td)
+	align := max(int(sa.align), SLAB_ALIGN)
+	span := (int(sa.size) + align - 1) &~ (align - 1)
+	block, offset, range := block_take(d, .Gpu_Only, span, align, true) or_return
+	row.block, row.range, row.span = block, range, span
+	row.texture = d.blocks[block].heap->newTextureWithDescriptor(td, NS.UInteger(offset))
+	return .None if row.texture != nil else .Out_Of_Memory
+}
+
+// A view of one level of `of`, every layer. It shares `of`'s memory, in a
+// resident heap, but Metal's shader validation counts a view of a heap's
+// texture resident only when the view is in the residency set itself.
+_texture_view :: proc(d: ^Device, row: ^Texture_Row, of: ^Texture_Row, level: u32) -> Error {
+	layers := NS.UInteger(max(of.layers, 1))
+	row.texture = of.texture->newTextureViewWithPixelFormat(MTL_FORMAT[of.format], ._2DArray if of.layers > 0 else ._2D, {NS.UInteger(level), 1}, {0, layers})
 	if row.texture == nil do return .Out_Of_Memory
 	d.residency->addAllocation((^MTL.Allocation)(row.texture))
 	d.residency->commit()
 	return .None
 }
 
-// A view of one level of `of`, every layer. It shares `of`'s memory, which
-// is resident already.
-_texture_view :: proc(d: ^Device, row: ^Texture_Row, of: ^Texture_Row, level: u32) -> Error {
-	layers := NS.UInteger(max(of.layers, 1))
-	row.texture = of.texture->newTextureViewWithPixelFormat(MTL_FORMAT[of.format], ._2DArray if of.layers > 0 else ._2D, {NS.UInteger(level), 1}, {0, layers})
-	return .None if row.texture != nil else .Out_Of_Memory
-}
-
 _texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
 	if row.texture == nil do return
-	if row.view_of == 0 {
+	// A texture placed in a heap is resident with it; a view, or a texture
+	// with no block range (the zeros), is resident by itself.
+	if row.view_of != 0 || row.span == 0 {
 		d.residency->removeAllocation((^MTL.Allocation)(row.texture))
 		d.residency->commit()
 	}
@@ -350,7 +365,24 @@ _texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
 	row.backend = {}
 }
 
-_block_create :: proc(d: ^Device, row: ^Block_Row) -> Error {
+_block_create :: proc(d: ^Device, row: ^Block_Row, types: u32) -> Error {
+	if row.images {
+		// Textures' memory: a placement heap with nothing over it, so no
+		// texture aliases another resource. Untracked, as reads through
+		// the tables already are: the caller's barriers order the work in
+		// it (the header).
+		hd := MTL.HeapDescriptor.alloc()->init()
+		defer hd->release()
+		hd->setType(.Placement)
+		hd->setStorageMode(.Private)
+		hd->setHazardTrackingMode(.Untracked)
+		hd->setSize(NS.UInteger(row.size))
+		row.heap = d.mtl->newHeapWithDescriptor(hd)
+		if row.heap == nil do return .Out_Of_Memory
+		d.residency->addAllocation((^MTL.Allocation)(row.heap))
+		d.residency->commit()
+		return .None
+	}
 	options: MTL.ResourceOptions
 	switch row.kind {
 	case .Gpu_Only:
@@ -370,10 +402,12 @@ _block_create :: proc(d: ^Device, row: ^Block_Row) -> Error {
 }
 
 _block_destroy :: proc(d: ^Device, row: ^Block_Row) {
-	if row.buffer == nil do return
-	d.residency->removeAllocation((^MTL.Allocation)(row.buffer))
-	d.residency->commit()
-	row.buffer->release()
+	for a in ([2]^MTL.Allocation{(^MTL.Allocation)(row.heap), (^MTL.Allocation)(row.buffer)}) do if a != nil {
+		d.residency->removeAllocation(a)
+		d.residency->commit()
+	}
+	if row.heap != nil do row.heap->release()
+	if row.buffer != nil do row.buffer->release()
 	row.backend = {}
 	row.cpu = nil
 }

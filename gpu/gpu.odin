@@ -335,7 +335,9 @@ Pass :: struct {
 	depth:  Depth_Target,
 	// The GPU's clock is read at the pass's start and at its end, for
 	// pass_ticks: the end minus the start is the pass's GPU time, which may
-	// take in work on either side that overlaps it (none across a barrier).
+	// take in work on either side that overlaps it (none across a barrier),
+	// so passes with no barrier between them can sum to more than the
+	// frame; a profiler that wants each pass alone puts a barrier before it.
 	// On Metal a pass with no draws has no fragment stage, and its end is
 	// its vertex stage's. Ignored where the device has no timestamps
 	// (Device.tick_ns is 0).
@@ -416,6 +418,12 @@ Texture_Row :: struct {
 	// of its own.
 	view_of:       Texture,
 	surface:       Surface_Image,
+	// Its memory: a range of a block of textures (block_take), as a slab's
+	// is of a block of slabs. span is 0 for a view, a surface's image and
+	// Metal's zeros, which have none of their own there.
+	block:         int,
+	range:         i32,
+	span:          int,
 	using backend: Texture_Backend,
 }
 
@@ -444,8 +452,12 @@ Block_Row :: struct {
 	size:          int,
 	gpu:           Gpu_Ptr,
 	cpu:           [^]u8,
-	own:           bool, // one slab's own block
-	used:          int, // what its slabs take
+	own:           bool, // one slab's or texture's own block
+	// Textures' memory, with no buffer over it (and gpu 0), in a memory
+	// type its textures take; a slab's block holds slabs only.
+	images:        bool,
+	memory_type:   u32, // Vulkan's memory type index; 0 on Metal
+	used:          int, // what its slabs or textures take
 	ranges:        Tlsf, // a shared block's (tlsf.odin)
 	using backend: Block_Backend,
 }
@@ -573,9 +585,10 @@ device_destroy :: proc(d: ^Device) {
 	// Views before the textures they view.
 	for live, i in d.texture_slots.live do if live && d.textures[i].view_of != 0 do _texture_destroy(d, &d.textures[i])
 	for live, i in d.texture_slots.live do if live && d.textures[i].view_of == 0 do _texture_destroy(d, &d.textures[i])
-	for live, i in d.block_slots.live do if live do block_free(d, i)
 	// Slot 0's texture, the table's zeros, is the device's own.
 	if len(d.textures) > 0 do _texture_destroy(d, &d.textures[0])
+	// Then the blocks, with every texture's and slab's memory.
+	for live, i in d.block_slots.live do if live do block_free(d, i)
 	_device_destroy(d)
 	slots_destroy(&d.texture_slots, allocator)
 	slots_destroy(&d.slab_slots, allocator)
@@ -614,6 +627,7 @@ texture_create :: proc(d: ^Device, desc: Texture_Desc) -> (Texture, Error) {
 	row^ = {width = desc.width, height = desc.height, format = desc.format, usage = desc.usage, levels = desc.levels, samples = desc.samples, layers = desc.layers}
 	if err := _texture_create(d, row, desc); err != .None {
 		_texture_destroy(d, row)
+		if row.span > 0 do block_give(d, row.block, row.range, row.span)
 		slots_give(&d.texture_slots, slot)
 		return 0, err
 	}
@@ -653,6 +667,8 @@ texture_destroy :: proc(d: ^Device, t: Texture) {
 	row := &d.textures[slot]
 	if row.usage & {.Sampled, .Storage} != {} do _table_set(d, slot, &d.textures[0])
 	_texture_destroy(d, row)
+	if row.span > 0 do block_give(d, row.block, row.range, row.span)
+	row^ = {}
 	slots_give(&d.texture_slots, slot)
 }
 
@@ -692,73 +708,91 @@ slab_destroy :: proc(d: ^Device, s: Slab) {
 		ordered_remove(&d.by_address, i)
 		break
 	}
-	b := &d.blocks[row.block]
-	if b.own {
-		block_free(d, row.block)
-	} else {
-		tlsf_give(&b.ranges, row.range)
-		b.used -= row.span
-		// An empty shared block goes, but the kind's last stays, so a slab
-		// made and freed each frame doesn't make and free a block each frame.
-		if b.used == 0 {
-			for live, i in d.block_slots.live do if live && i != row.block && d.blocks[i].kind == b.kind && !d.blocks[i].own {
-				block_free(d, row.block)
-				break
-			}
-		}
-	}
+	block_give(d, row.block, row.range, row.span)
 	row^ = {}
 	slots_give(&d.slab_slots, slot)
 }
 
-// A range of `span` bytes for a slab: a block of its own when it is over
-// half BLOCK_SIZE, else a range of the first shared block of the kind with
-// room (so later blocks drain and can go), or of a new one.
+// A range of `span` bytes at `align` (a power of two, at least SLAB_ALIGN),
+// for a slab, or for a texture with `images` (a Gpu_Only range, in one of
+// the memory types `types` names): a block of its own when it is over half
+// BLOCK_SIZE, else a range of the first shared block that holds such
+// ranges and has room (so later blocks drain and can go), or of a new one.
 @(private)
-block_take :: proc(d: ^Device, kind: Memory_Kind, span: int) -> (block, offset: int, range: i32, err: Error) {
+block_take :: proc(d: ^Device, kind: Memory_Kind, span: int, align := SLAB_ALIGN, images := false, types := ~u32(0)) -> (block, offset: int, range: i32, err: Error) {
+	assert(span % SLAB_ALIGN == 0 && align >= SLAB_ALIGN && align & (align - 1) == 0)
+	assert(!images || kind == .Gpu_Only)
 	if span > BLOCK_SIZE / 2 {
-		block = block_new(d, kind, span, true) or_return
+		block = block_new(d, kind, span, true, images, types) or_return
 		d.blocks[block].used = span
 		return block, 0, -1, .None
 	}
-	units := i32(span / SLAB_ALIGN)
-	for live, i in d.block_slots.live do if live && d.blocks[i].kind == kind && !d.blocks[i].own {
-		if r, at, ok := tlsf_take(&d.blocks[i].ranges, units); ok {
+	units, a := i32(span / SLAB_ALIGN), i32(align / SLAB_ALIGN)
+	for live, i in d.block_slots.live do if live && block_holds(&d.blocks[i], kind, images, types) {
+		if r, at, ok := tlsf_take(&d.blocks[i].ranges, units, a); ok {
 			d.blocks[i].used += span
 			return i, int(at) * SLAB_ALIGN, r, .None
 		}
 	}
-	block = block_new(d, kind, BLOCK_SIZE, false) or_return
+	block = block_new(d, kind, BLOCK_SIZE, false, images, types) or_return
 	b := &d.blocks[block]
 	tlsf_init(&b.ranges, BLOCK_UNITS, d.allocator)
-	r, at, _ := tlsf_take(&b.ranges, units)
+	r, at, _ := tlsf_take(&b.ranges, units, a)
 	b.used = span
 	return block, int(at) * SLAB_ALIGN, r, .None
+}
+
+// Gives back what block_take took, once nothing in flight uses it.
+@(private)
+block_give :: proc(d: ^Device, block: int, range: i32, span: int) {
+	b := &d.blocks[block]
+	if b.own {
+		block_free(d, block)
+		return
+	}
+	tlsf_give(&b.ranges, range)
+	b.used -= span
+	// One empty shared block of each sort stays, so slabs or textures whose
+	// need rises and falls by a block don't make and free one each time:
+	// one that empties goes only when another empty one of its sort is kept.
+	if b.used == 0 {
+		for live, i in d.block_slots.live do if live && i != block && d.blocks[i].used == 0 && block_holds(&d.blocks[i], b.kind, b.images, 1 << b.memory_type) {
+			block_free(d, block)
+			break
+		}
+	}
+}
+
+// Whether a shared block holds ranges of `kind` for slabs, or for textures
+// in one of the memory types `types` names.
+@(private)
+block_holds :: proc(b: ^Block_Row, kind: Memory_Kind, images: bool, types: u32) -> bool {
+	return !b.own && b.kind == kind && b.images == images && (!images || types & (1 << b.memory_type) != 0)
 }
 
 // A block; out of block slots or memory, the kept empty blocks of every
 // kind go and it tries once more.
 @(private)
-block_new :: proc(d: ^Device, kind: Memory_Kind, size: int, own: bool) -> (int, Error) {
-	slot, err := block_make(d, kind, size, own)
+block_new :: proc(d: ^Device, kind: Memory_Kind, size: int, own, images: bool, types: u32) -> (int, Error) {
+	slot, err := block_make(d, kind, size, own, images, types)
 	if err == .Full || err == .Out_Of_Memory {
 		freed := false
 		for live, i in d.block_slots.live do if live && !d.blocks[i].own && d.blocks[i].used == 0 {
 			block_free(d, i)
 			freed = true
 		}
-		if freed do slot, err = block_make(d, kind, size, own)
+		if freed do slot, err = block_make(d, kind, size, own, images, types)
 	}
 	return slot, err
 }
 
 @(private)
-block_make :: proc(d: ^Device, kind: Memory_Kind, size: int, own: bool) -> (int, Error) {
+block_make :: proc(d: ^Device, kind: Memory_Kind, size: int, own, images: bool, types: u32) -> (int, Error) {
 	slot, _, ok := slots_take(&d.block_slots)
 	if !ok do return 0, .Full
 	b := &d.blocks[slot]
-	b^ = {kind = kind, size = size, own = own}
-	if err := _block_create(d, b); err != .None {
+	b^ = {kind = kind, size = size, own = own, images = images}
+	if err := _block_create(d, b, types); err != .None {
 		_block_destroy(d, b)
 		b^ = {}
 		slots_give(&d.block_slots, slot)

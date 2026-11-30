@@ -427,7 +427,7 @@ test_slabs :: proc(t: ^testing.T) {
 
 	for s in slabs do slab_destroy(&d, s)
 	per_kind: [Memory_Kind]int
-	for live, i in d.block_slots.live do if live do per_kind[d.blocks[i].kind] += 1
+	for live, i in d.block_slots.live do if live && !d.blocks[i].images do per_kind[d.blocks[i].kind] += 1
 	for n, k in per_kind do testing.expectf(t, n <= 1, "%v keeps %d blocks with no slabs", k, n)
 	testing.expect_value(t, len(d.by_address), 0)
 	testing.expect_value(t, d.validation_errors, 0)
@@ -440,7 +440,8 @@ test_slabs :: proc(t: ^testing.T) {
 // block both ways, no two free ones touch, each free one is in its class's
 // list (linked both ways) and the bitmaps say which lists hold one; a take
 // succeeds exactly when some free range holds it, and what it returns
-// overlaps nothing in use. Given everything back, the block is one free
+// overlaps nothing in use, at the alignment asked for (the range before an
+// aligned start stays free). Given everything back, the block is one free
 // range.
 @(test)
 test_tlsf :: proc(t: ^testing.T) {
@@ -513,10 +514,14 @@ test_tlsf :: proc(t: ^testing.T) {
 			units := i32(1 + next(&seed) % 64)
 			if roll < 5 do units = i32(1 + next(&seed) % (BLOCK_UNITS / 2))
 			else if roll < 20 do units = i32(1 + next(&seed) % 2048)
-			r, at, took := tlsf_take(&tl, units)
-			if !testing.expectf(t, took == (largest >= units), "op %d: took %d units: %v, with the largest free range %d", op, units, took, largest) do return
+			// A quarter at a larger alignment, up to 64 KB, as textures take.
+			align := i32(1)
+			if next(&seed) % 4 == 0 do align = 1 << u32(next(&seed) % 9)
+			r, at, took := tlsf_take(&tl, units, align)
+			if !testing.expectf(t, took == (largest >= units + align - 1), "op %d: took %d units at %d: %v, with the largest free range %d", op, units, align, took, largest) do return
 			if !took do continue
 			testing.expect(t, at >= 0 && at + units <= BLOCK_UNITS)
+			if !testing.expectf(t, at % align == 0, "op %d: %d units at %d went to %d", op, units, align, at) do return
 			for u in used do if !testing.expectf(t, at + units <= u.offset || u.offset + u.units <= at, "op %d: [%d, %d) overlaps [%d, %d)", op, at, at + units, u.offset, u.offset + u.units) do return
 			append(&used, Used{r, at, units})
 		} else {
@@ -627,6 +632,156 @@ test_timeline :: proc(t: ^testing.T) {
 	recorder_destroy(&r)
 	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
 	testing.expectf(t, r.point > was && r.point == submitted(&d), "a remade recorder's point is %d, after %d (newest %d)", r.point, was, submitted(&d))
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// Making a texture submits nothing and waits for nothing: its first layout
+// change rides the next submit. Twenty are made with no submit between (more
+// than the eight setup submits gpu/ once kept in flight), and five of them
+// destroyed before any submit. One made after a recorder began is cleared
+// and read back by that recorder. One destroyed straight after a submit that
+// carried its layout change, and used nothing of it, waits for that submit.
+@(test)
+test_texture_setup :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	desc := Texture_Desc{width = W, height = H, format = .RGBA8_Unorm, usage = {.Sampled, .Color_Target}}
+	before := submitted(&d)
+	made: [20]Texture
+	for &tex in made {
+		err: Error
+		tex, err = texture_create(&d, desc)
+		if !testing.expect_value(t, err, Error.None) do return
+	}
+	testing.expectf(t, submitted(&d) == before, "making textures submitted: the newest point is %d, was %d", submitted(&d), before)
+	for tex in made[:5] do texture_destroy(&d, tex)
+
+	slab, serr := slab_create(&d, .Cpu_Read, W * H * 4)
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, slab)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	begin(&r)
+	target, terr := texture_create(&d, desc)
+	if !testing.expect_value(t, terr, Error.None) do return
+	pass := Pass{}
+	pass.colors[0] = {texture = target, load = .Clear, clear = {1, 0, 0, 1}}
+	pass_begin(&r, pass)
+	pass_end(&r)
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, target, slab_gpu(&d, slab))
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS)) do return
+	pixels: [W * H][4]u8
+	copy(([^]u8)(&pixels[0])[:size_of(pixels)], slab_cpu(&d, slab))
+	wrong := 0
+	for p in pixels do if p != {255, 0, 0, 255} do wrong += 1
+	testing.expectf(t, wrong == 0, "%d of %d pixels aren't the clear colour; first is %v", wrong, W * H, pixels[0])
+	texture_destroy(&d, target)
+	for tex in made[5:] do texture_destroy(&d, tex)
+
+	late, lerr := texture_create(&d, desc)
+	if !testing.expect_value(t, lerr, Error.None) do return
+	begin(&r)
+	submit(&r)
+	texture_destroy(&d, late)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
+// A texture's memory is a range of a block of textures, which holds no
+// slab: twenty textures add at most one shared block of textures and share
+// it, and a Gpu_Only slab is in a block of slabs. A texture over half a
+// block has a block of its own, which goes with it. When eight 8 MB
+// textures that spilled into more blocks go, one emptied block stays and the
+// rest go, and the next such texture takes no new block. Textures made and
+// freed in turn, each in ranges the last one gave back, leave a neighbour's
+// pixels as they were.
+@(test)
+test_texture_memory :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	count :: proc(d: ^Device, own: bool) -> (n: int) {
+		for live, i in d.block_slots.live do if live && d.blocks[i].images && d.blocks[i].own == own do n += 1
+		return
+	}
+	shared, owned := count(&d, false), count(&d, true)
+	desc := Texture_Desc{width = W, height = H, format = .RGBA8_Unorm, usage = {.Sampled, .Color_Target}}
+	made: [20]Texture
+	for &tex in made {
+		err: Error
+		tex, err = texture_create(&d, desc)
+		if !testing.expect_value(t, err, Error.None) do return
+	}
+	defer for tex in made do texture_destroy(&d, tex)
+	slab, serr := slab_create(&d, .Gpu_Only, 4096)
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, slab)
+	testing.expectf(t, count(&d, false) == max(shared, 1), "%d shared blocks of textures, from %d", count(&d, false), shared)
+	first := d.textures[slots_check(&d.texture_slots, u32(made[0]))].block
+	for tex in made do testing.expect(t, d.textures[slots_check(&d.texture_slots, u32(tex))].block == first, "the textures' memory is in more than one block")
+	testing.expect(t, !d.blocks[d.slabs[slots_check(&d.slab_slots, u32(slab))].block].images, "a slab is in a block of textures")
+
+	big, berr := texture_create(&d, {width = 4096, height = 2048, format = .RGBA8_Unorm, usage = {.Sampled}})
+	if !testing.expect_value(t, berr, Error.None) do return
+	testing.expect_value(t, count(&d, true), owned + 1)
+	texture_destroy(&d, big)
+	testing.expect_value(t, count(&d, true), owned)
+
+	wide := Texture_Desc{width = 2048, height = 1024, format = .RGBA8_Unorm, usage = {.Sampled}}
+	wides: [8]Texture
+	for &w in wides {
+		werr: Error
+		w, werr = texture_create(&d, wide)
+		if !testing.expect_value(t, werr, Error.None) do return
+	}
+	held := count(&d, false)
+	testing.expectf(t, held >= max(shared, 1) + 2, "eight 8 MB textures took %d shared blocks of textures", held)
+	for w in wides do texture_destroy(&d, w)
+	testing.expectf(t, count(&d, false) == max(shared, 1) + 1, "%d shared blocks of textures after the 8 MB ones went, want the small ones' and one empty", count(&d, false))
+	again, aerr := texture_create(&d, wide)
+	if !testing.expect_value(t, aerr, Error.None) do return
+	testing.expectf(t, count(&d, false) == max(shared, 1) + 1, "an 8 MB texture made a block where an empty one was kept")
+	texture_destroy(&d, again)
+
+	read, rerr := slab_create(&d, .Cpu_Read, W * H * 4)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, read)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	// Clears `tex` to `colour` (unless it's nil), copies it out and counts
+	// the pixels that aren't `want`.
+	wrong :: proc(t: ^testing.T, d: ^Device, r: ^Recorder, tex: Texture, read: Slab, colour: Maybe([4]f32), want: [4]u8) -> int {
+		begin(r)
+		if c, ok := colour.?; ok {
+			pass := Pass{}
+			pass.colors[0] = {texture = tex, load = .Clear, clear = c}
+			pass_begin(r, pass)
+			pass_end(r)
+			barrier(r, {.Color_Output}, {.Copy})
+		}
+		copy_texture_to_buffer(r, tex, slab_gpu(d, read))
+		barrier(r, {.Copy}, {.Host})
+		if !testing.expect(t, wait(d, submit(r), WAIT_NS)) do return W * H
+		pixels: [W * H][4]u8
+		copy(([^]u8)(&pixels[0])[:size_of(pixels)], slab_cpu(d, read))
+		n := 0
+		for p in pixels do if p != want do n += 1
+		return n
+	}
+	BLUE :: [4]u8{0, 0, 255, 255}
+	RED :: [4]u8{255, 0, 0, 255}
+	testing.expect_value(t, wrong(t, &d, &r, made[10], read, [4]f32{0, 0, 1, 1}, BLUE), 0)
+	for _ in 0 ..< 8 {
+		churn, cerr := texture_create(&d, desc)
+		if !testing.expect_value(t, cerr, Error.None) do return
+		testing.expect_value(t, wrong(t, &d, &r, churn, read, [4]f32{1, 0, 0, 1}, RED), 0)
+		texture_destroy(&d, churn)
+	}
+	testing.expect_value(t, wrong(t, &d, &r, made[10], read, nil, BLUE), 0)
 	testing.expect_value(t, d.validation_errors, 0)
 }
 

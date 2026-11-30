@@ -32,7 +32,12 @@ when ODIN_OS == .Windows {
 	PLATFORM_SURFACE :: "VK_KHR_wayland_surface"
 }
 MAX_SWAPCHAIN_IMAGES :: 16
-SETUP_RING :: 8
+
+// A setup command buffer and the point of the submit it last went in.
+Setup_Cmd :: struct {
+	cmd:   vk.CommandBuffer,
+	point: u64,
+}
 
 Device_Backend :: struct {
 	lib:          dynlib.Library,
@@ -51,12 +56,14 @@ Device_Backend :: struct {
 	set:          vk.DescriptorSet,
 	samplers:     [MAX_SAMPLERS]vk.Sampler,
 	setup_pool:   vk.CommandPool,
-	// Setup work (a new image's first layout transition) goes through a small
-	// ring of command buffers, each reused once its point is done, so creating
-	// a texture never waits for the queue.
-	setup_cmds:   [SETUP_RING]vk.CommandBuffer,
-	setup_points: [SETUP_RING]u64,
-	setup_next:   int,
+	// A new texture's first layout transition waits in `pending`, by slot,
+	// and rides the next submit: one barrier for all of them, in a setup
+	// command buffer ahead of the recorder's in the same batch. A setup
+	// command buffer is reused once its submit is done, and another is made
+	// when none is, so neither texture_create nor submit waits for the queue.
+	setup_cmds:   [dynamic]Setup_Cmd,
+	pending:      [dynamic]u16,
+	setup_barriers: [dynamic]vk.ImageMemoryBarrier2, // setup_begin's scratch
 	memory:       vk.PhysicalDeviceMemoryProperties,
 	// The workgroup limits a compute pipeline's group_size is checked against.
 	max_group:    [3]u32,
@@ -74,14 +81,13 @@ Texture_Backend :: struct {
 	// A view per level and layer (level * layers + layer), to render into,
 	// for a colour target with several levels or array layers.
 	target_views: []vk.ImageView,
-	memory:    vk.DeviceMemory,
 	vk_format: vk.Format,
-	ready:     u64, // the point of its first layout transition
+	ready:     u64, // the point of the submit its first layout transition rode; 0 while pending
 	aspect:    vk.ImageAspectFlags, // DEPTH for a depth format, COLOR otherwise
 }
 
 Block_Backend :: struct {
-	buffer: vk.Buffer,
+	buffer: vk.Buffer, // over all of it, for slabs; none in a block of textures
 	memory: vk.DeviceMemory,
 }
 
@@ -531,13 +537,9 @@ _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
 		queueFamilyIndex = d.family,
 	}
 	check(vk.CreateCommandPool(d.vk_device, &pci, nil, &d.setup_pool)) or_return
-	ai := vk.CommandBufferAllocateInfo {
-		sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
-		commandPool        = d.setup_pool,
-		level              = .PRIMARY,
-		commandBufferCount = SETUP_RING,
-	}
-	check(vk.AllocateCommandBuffers(d.vk_device, &ai, &d.setup_cmds[0])) or_return
+	d.setup_cmds = make([dynamic]Setup_Cmd, d.allocator)
+	d.pending = make([dynamic]u16, d.allocator)
+	d.setup_barriers = make([dynamic]vk.ImageMemoryBarrier2, d.allocator)
 	return tables_fill(d)
 }
 
@@ -619,30 +621,48 @@ tables_fill :: proc(d: ^Device) -> Error {
 	zero := &d.textures[0]
 	zero^ = {width = 1, height = 1, format = .RGBA8_Unorm, usage = {.Sampled}, levels = 1}
 	_texture_create(d, zero, {width = 1, height = 1, format = .RGBA8_Unorm, usage = {.Sampled}, levels = 1}) or_return
-	clear :: proc(cmd: vk.CommandBuffer, user: rawptr) {
-		row := (^Texture_Row)(user)
-		value: vk.ClearColorValue
-		range := vk.ImageSubresourceRange {
-			aspectMask = {.COLOR},
-			levelCount = 1,
-			layerCount = 1,
-		}
-		vk.CmdClearColorImage(cmd, row.image, .GENERAL, &value, 1, &range)
-		mb := vk.MemoryBarrier2 {
-			sType         = .MEMORY_BARRIER_2,
-			srcStageMask  = {.CLEAR},
-			srcAccessMask = {.TRANSFER_WRITE},
-			dstStageMask  = {.ALL_COMMANDS},
-			dstAccessMask = {.MEMORY_READ},
-		}
-		di := vk.DependencyInfo {
-			sType              = .DEPENDENCY_INFO,
-			memoryBarrierCount = 1,
-			pMemoryBarriers    = &mb,
-		}
-		vk.CmdPipelineBarrier2(cmd, &di)
+	// Its transition, then its zeros, in the device's first submit.
+	d.timeline += 1
+	cmd := setup_begin(d, d.timeline) or_return
+	value: vk.ClearColorValue
+	range := vk.ImageSubresourceRange {
+		aspectMask = {.COLOR},
+		levelCount = 1,
+		layerCount = 1,
 	}
-	zero.ready = setup_run(d, clear, zero) or_return
+	vk.CmdClearColorImage(cmd, zero.image, .GENERAL, &value, 1, &range)
+	mb := vk.MemoryBarrier2 {
+		sType         = .MEMORY_BARRIER_2,
+		srcStageMask  = {.CLEAR},
+		srcAccessMask = {.TRANSFER_WRITE},
+		dstStageMask  = {.ALL_COMMANDS},
+		dstAccessMask = {.MEMORY_READ},
+	}
+	di := vk.DependencyInfo {
+		sType              = .DEPENDENCY_INFO,
+		memoryBarrierCount = 1,
+		pMemoryBarriers    = &mb,
+	}
+	vk.CmdPipelineBarrier2(cmd, &di)
+	vk.EndCommandBuffer(cmd)
+	cbi := vk.CommandBufferSubmitInfo {
+		sType         = .COMMAND_BUFFER_SUBMIT_INFO,
+		commandBuffer = cmd,
+	}
+	ssi := vk.SemaphoreSubmitInfo {
+		sType     = .SEMAPHORE_SUBMIT_INFO,
+		semaphore = d.semaphore,
+		value     = d.timeline,
+		stageMask = {.ALL_COMMANDS},
+	}
+	si := vk.SubmitInfo2 {
+		sType                    = .SUBMIT_INFO_2,
+		commandBufferInfoCount   = 1,
+		pCommandBufferInfos      = &cbi,
+		signalSemaphoreInfoCount = 1,
+		pSignalSemaphoreInfos    = &ssi,
+	}
+	check(vk.QueueSubmit2(d.queue, 1, &si, 0)) or_return
 	images := make([]vk.DescriptorImageInfo, len(d.textures), context.temp_allocator)
 	for &info in images do info = {imageView = zero.view, imageLayout = .GENERAL}
 	samplers: [MAX_SAMPLERS]vk.DescriptorImageInfo
@@ -702,6 +722,9 @@ _device_wait_idle :: proc(d: ^Device) {
 _device_destroy :: proc(d: ^Device) {
 	if d.vk_device != nil {
 		if d.setup_pool != 0 do vk.DestroyCommandPool(d.vk_device, d.setup_pool, nil)
+		delete(d.setup_cmds)
+		delete(d.pending)
+		delete(d.setup_barriers)
 		for smp in d.samplers do if smp != 0 do vk.DestroySampler(d.vk_device, smp, nil)
 		if d.set_pool != 0 do vk.DestroyDescriptorPool(d.vk_device, d.set_pool, nil)
 		if d.set_layout != 0 do vk.DestroyDescriptorSetLayout(d.vk_device, d.set_layout, nil)
@@ -728,51 +751,65 @@ memory_type :: proc(d: ^Device, bits: u32, want, prefer: vk.MemoryPropertyFlags)
 	return found, ok
 }
 
-// Submits one command buffer of setup work (a layout transition) and returns
-// its point, without waiting: everything submitted later on the queue comes
-// after it. Called with d.mutex held. It waits only when the ring wraps while
-// all of it is still in flight.
+// Begins a setup command buffer for the submit that reaches `point`, holding
+// every pending texture's first layout transition (UNDEFINED to GENERAL) in
+// one barrier, and marks those textures ready at `point`. Its second scope
+// takes in everything after it on the queue. The buffer is one a finished
+// submit is done with, or a new one, so it never waits. Called with d.mutex
+// held; the caller records anything else, ends it and submits it.
 @(private = "file")
-setup_run :: proc(d: ^Device, record: proc(cmd: vk.CommandBuffer, user: rawptr), user: rawptr) -> (point: u64, err: Error) {
-	i := d.setup_next
-	d.setup_next = (i + 1) % SETUP_RING
-	if d.setup_points[i] > _completed(d) do _wait(d, d.setup_points[i], max(u64))
-	cmd := d.setup_cmds[i]
-	vk.ResetCommandBuffer(cmd, {})
+setup_begin :: proc(d: ^Device, point: u64) -> (cmd: vk.CommandBuffer, err: Error) {
+	done := _completed(d)
+	free := -1
+	for s, i in d.setup_cmds {
+		if s.point <= done {
+			free = i
+			break
+		}
+	}
+	if free < 0 {
+		ai := vk.CommandBufferAllocateInfo {
+			sType              = .COMMAND_BUFFER_ALLOCATE_INFO,
+			commandPool        = d.setup_pool,
+			level              = .PRIMARY,
+			commandBufferCount = 1,
+		}
+		made: vk.CommandBuffer
+		check(vk.AllocateCommandBuffers(d.vk_device, &ai, &made)) or_return
+		append(&d.setup_cmds, Setup_Cmd{cmd = made})
+		free = len(d.setup_cmds) - 1
+	}
+	s := &d.setup_cmds[free]
+	s.point = point
 	bi := vk.CommandBufferBeginInfo {
 		sType = .COMMAND_BUFFER_BEGIN_INFO,
 		flags = {.ONE_TIME_SUBMIT},
 	}
-	vk.BeginCommandBuffer(cmd, &bi)
-	record(cmd, user)
-	vk.EndCommandBuffer(cmd)
-	d.timeline += 1
-	point = d.timeline
-	submit_signal(d, cmd, point) or_return
-	d.setup_points[i] = point
-	return point, .None
-}
-
-@(private = "file")
-submit_signal :: proc(d: ^Device, cmd: vk.CommandBuffer, point: u64) -> Error {
-	cbi := vk.CommandBufferSubmitInfo {
-		sType         = .COMMAND_BUFFER_SUBMIT_INFO,
-		commandBuffer = cmd,
+	vk.BeginCommandBuffer(s.cmd, &bi)
+	clear(&d.setup_barriers)
+	for slot in d.pending {
+		row := &d.textures[slot]
+		row.ready = point
+		append(&d.setup_barriers, vk.ImageMemoryBarrier2 {
+			sType = .IMAGE_MEMORY_BARRIER_2,
+			dstStageMask = {.ALL_COMMANDS},
+			dstAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
+			oldLayout = .UNDEFINED,
+			newLayout = .GENERAL,
+			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+			image = row.image,
+			subresourceRange = {aspectMask = row.aspect, levelCount = vk.REMAINING_MIP_LEVELS, layerCount = vk.REMAINING_ARRAY_LAYERS},
+		})
 	}
-	ssi := vk.SemaphoreSubmitInfo {
-		sType     = .SEMAPHORE_SUBMIT_INFO,
-		semaphore = d.semaphore,
-		value     = point,
-		stageMask = {.ALL_COMMANDS},
+	clear(&d.pending)
+	di := vk.DependencyInfo {
+		sType                   = .DEPENDENCY_INFO,
+		imageMemoryBarrierCount = u32(len(d.setup_barriers)),
+		pImageMemoryBarriers    = raw_data(d.setup_barriers),
 	}
-	si := vk.SubmitInfo2 {
-		sType                    = .SUBMIT_INFO_2,
-		commandBufferInfoCount   = 1,
-		pCommandBufferInfos      = &cbi,
-		signalSemaphoreInfoCount = 1,
-		pSignalSemaphoreInfos    = &ssi,
-	}
-	return check(vk.QueueSubmit2(d.queue, 1, &si, 0))
+	vk.CmdPipelineBarrier2(s.cmd, &di)
+	return s.cmd, .None
 }
 
 _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Error {
@@ -804,17 +841,15 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 	if vk.GetPhysicalDeviceImageFormatProperties(d.physical, ici.format, ici.imageType, ici.tiling, ici.usage, ici.flags, &ifp) != .SUCCESS do return .Missing_Feature
 	if !(ici.samples <= ifp.sampleCounts) do return .Missing_Feature
 	check(vk.CreateImage(d.vk_device, &ici, nil, &row.image)) or_return
+	// Its memory is a range of a block of textures, at the image's
+	// alignment, in a memory type the image takes.
 	req: vk.MemoryRequirements
 	vk.GetImageMemoryRequirements(d.vk_device, row.image, &req)
-	type, ok := memory_type(d, req.memoryTypeBits, {.DEVICE_LOCAL}, {})
-	if !ok do return .Out_Of_Memory
-	mai := vk.MemoryAllocateInfo {
-		sType           = .MEMORY_ALLOCATE_INFO,
-		allocationSize  = req.size,
-		memoryTypeIndex = type,
-	}
-	check(vk.AllocateMemory(d.vk_device, &mai, nil, &row.memory)) or_return
-	check(vk.BindImageMemory(d.vk_device, row.image, row.memory, 0)) or_return
+	align := max(int(req.alignment), SLAB_ALIGN)
+	span := (int(req.size) + align - 1) &~ (align - 1)
+	block, offset, range := block_take(d, .Gpu_Only, span, align, true, req.memoryTypeBits) or_return
+	row.block, row.range, row.span = block, range, span
+	check(vk.BindImageMemory(d.vk_device, row.image, d.blocks[block].memory, vk.DeviceSize(offset))) or_return
 	layers := max(row.layers, 1)
 	vci := vk.ImageViewCreateInfo {
 		sType = .IMAGE_VIEW_CREATE_INFO,
@@ -833,27 +868,9 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 			check(vk.CreateImageView(d.vk_device, &vci, nil, &row.target_views[l * layers + a])) or_return
 		}
 	}
-	// UNDEFINED to GENERAL, once; the image stays in GENERAL.
-	to_general :: proc(cmd: vk.CommandBuffer, user: rawptr) {
-		ib := vk.ImageMemoryBarrier2 {
-			sType = .IMAGE_MEMORY_BARRIER_2,
-			dstStageMask = {.ALL_COMMANDS},
-			dstAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
-			oldLayout = .UNDEFINED,
-			newLayout = .GENERAL,
-			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
-			image = (^Texture_Row)(user).image,
-			subresourceRange = {aspectMask = (^Texture_Row)(user).aspect, levelCount = vk.REMAINING_MIP_LEVELS, layerCount = vk.REMAINING_ARRAY_LAYERS},
-		}
-		di := vk.DependencyInfo {
-			sType                   = .DEPENDENCY_INFO,
-			imageMemoryBarrierCount = 1,
-			pImageMemoryBarriers    = &ib,
-		}
-		vk.CmdPipelineBarrier2(cmd, &di)
-	}
-	row.ready = setup_run(d, to_general, row) or_return
+	// UNDEFINED to GENERAL, once, with the next submit (setup_begin); the
+	// image stays in GENERAL.
+	append(&d.pending, u16(intrinsics.ptr_sub(row, &d.textures[0])))
 	return .None
 }
 
@@ -872,18 +889,43 @@ _texture_view :: proc(d: ^Device, row: ^Texture_Row, of: ^Texture_Row, level: u3
 }
 
 _texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
-	// The caller waited for every point that used the texture; its own first
-	// transition may still be running if nothing ever did.
-	if row.ready > 0 && row.ready > _completed(d) do _wait(d, row.ready, max(u64))
+	if row.image != 0 && row.ready == 0 {
+		// Made since the last submit: its transition hasn't been recorded,
+		// and now won't be.
+		slot := u16(intrinsics.ptr_sub(row, &d.textures[0]))
+		for s, i in d.pending {
+			if s == slot {
+				unordered_remove(&d.pending, i)
+				break
+			}
+		}
+	} else if row.ready > _completed(d) {
+		// The caller waited for every point that used the texture; the
+		// submit its transition rode may still be running if none did.
+		_wait(d, row.ready, max(u64))
+	}
 	if row.view != 0 do vk.DestroyImageView(d.vk_device, row.view, nil)
 	for v in row.target_views do if v != 0 do vk.DestroyImageView(d.vk_device, v, nil)
 	delete(row.target_views, d.allocator)
 	if row.image != 0 do vk.DestroyImage(d.vk_device, row.image, nil)
-	if row.memory != 0 do vk.FreeMemory(d.vk_device, row.memory, nil)
 	row.backend = {}
 }
 
-_block_create :: proc(d: ^Device, row: ^Block_Row) -> Error {
+_block_create :: proc(d: ^Device, row: ^Block_Row, types: u32) -> Error {
+	if row.images {
+		// Textures' memory: no buffer over it, so nothing aliases an image,
+		// in the first device-local type the textures opening it take.
+		type, ok := memory_type(d, types, {.DEVICE_LOCAL}, {})
+		if !ok do return .Out_Of_Memory
+		mai := vk.MemoryAllocateInfo {
+			sType           = .MEMORY_ALLOCATE_INFO,
+			allocationSize  = vk.DeviceSize(row.size),
+			memoryTypeIndex = type,
+		}
+		check(vk.AllocateMemory(d.vk_device, &mai, nil, &row.memory)) or_return
+		row.memory_type = type
+		return .None
+	}
 	bci := vk.BufferCreateInfo {
 		sType       = .BUFFER_CREATE_INFO,
 		size        = vk.DeviceSize(row.size),
@@ -921,7 +963,10 @@ _block_create :: proc(d: ^Device, row: ^Block_Row) -> Error {
 		if !ok do return .Out_Of_Memory
 		mai.memoryTypeIndex = type
 		res := vk.AllocateMemory(d.vk_device, &mai, nil, &row.memory)
-		if res == .SUCCESS do break
+		if res == .SUCCESS {
+			row.memory_type = type
+			break
+		}
 		if res != .ERROR_OUT_OF_DEVICE_MEMORY && res != .ERROR_OUT_OF_HOST_MEMORY do return check(res)
 		bits &~= 1 << type
 	}
@@ -1366,16 +1411,24 @@ _submit :: proc(r: ^Recorder, point: u64) {
 	}
 	vk.EndCommandBuffer(r.cmd)
 	signals[0] = {sType = .SEMAPHORE_SUBMIT_INFO, semaphore = d.semaphore, value = point, stageMask = {.ALL_COMMANDS}}
-	cbi := vk.CommandBufferSubmitInfo {
-		sType         = .COMMAND_BUFFER_SUBMIT_INFO,
-		commandBuffer = r.cmd,
+	// The textures made since the last submit, transitioned ahead of r's
+	// commands in the same batch.
+	cbis: [2]vk.CommandBufferSubmitInfo
+	nc := 0
+	if len(d.pending) > 0 {
+		setup, err := setup_begin(d, point)
+		assert(err == .None, "vkAllocateCommandBuffers failed")
+		vk.EndCommandBuffer(setup)
+		cbis[0] = {sType = .COMMAND_BUFFER_SUBMIT_INFO, commandBuffer = setup}
+		nc = 1
 	}
+	cbis[nc] = {sType = .COMMAND_BUFFER_SUBMIT_INFO, commandBuffer = r.cmd}
 	si := vk.SubmitInfo2 {
 		sType                    = .SUBMIT_INFO_2,
 		waitSemaphoreInfoCount   = u32(n),
 		pWaitSemaphoreInfos      = &waits[0],
-		commandBufferInfoCount   = 1,
-		pCommandBufferInfos      = &cbi,
+		commandBufferInfoCount   = u32(nc + 1),
+		pCommandBufferInfos      = &cbis[0],
 		signalSemaphoreInfoCount = u32(n + 1),
 		pSignalSemaphoreInfos    = &signals[0],
 	}

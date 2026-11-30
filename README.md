@@ -40,9 +40,13 @@ several libraries share, such as table slots.
   `gpu/` takes a pointer and finds its slab by address.
 - Textures are indices into one shared table, from a free list:
   `texture_create` takes a slot and `texture_destroy` gives it back. A
-  texture gets its own memory. Samplers are fixed: every combination of
-  filter and address mode, named by `gpu.sampler(desc)`, with nothing to
-  create or free.
+  texture's memory is a range of a 32 MB block of textures, found by the
+  same TLSF as a slab's, at the image's alignment (a block of its own when
+  it's over half that), so making one asks the driver for no memory, and
+  on Vulkan its first layout change rides the next submit. A block of
+  textures has no buffer over it, so no texture aliases a slab. Samplers
+  are fixed: every combination of filter and address mode, named by
+  `gpu.sampler(desc)`, with nothing to create or free.
 - Each draw or dispatch gets a push block of up to 128 bytes, which the
   caller fills and `gpu/` doesn't read: pointers, table indices and small
   values. It is the caller's Odin struct, which the shader declares field for
