@@ -1784,35 +1784,32 @@ backend_poll :: proc() {
 }
 
 @(private)
-backend_wait :: proc(timeout_ms: i32) {
+backend_wait :: proc(timeout_ms: i32) -> bool {
 	NS.scoped_autoreleasepool()
 	pump_events()
 	if g_events.count > 0 {
-		return
+		return true
 	}
 	if g_ak.app == nil {
-		return
+		return false
 	}
-
-	if any_fallback_frame_pending() {
-		exp := NS.Date.dateWithTimeIntervalSinceNow(0.016)
-		ev := g_ak.app->nextEventMatchingMask(AK.EventMaskAny, exp, NS.DefaultRunLoopMode, true)
-		if ev != nil {
-			handle_nsevent(ev)
-		}
-		pump_events()
-		return
-	}
-
 	if timeout_ms == 0 {
-		return
+		return true
 	}
-	exp := NS.Date.distantFuture() if timeout_ms < 0 else NS.Date.dateWithTimeIntervalSinceNow(NS.TimeInterval(f64(timeout_ms) / 1000.0))
+
+	exp: ^NS.Date
+	if any_fallback_frame_pending() {
+		ms := i32(16) if timeout_ms < 0 else min(timeout_ms, i32(16))
+		exp = NS.Date.dateWithTimeIntervalSinceNow(NS.TimeInterval(f64(ms) / 1000.0))
+	} else {
+		exp = NS.Date.distantFuture() if timeout_ms < 0 else NS.Date.dateWithTimeIntervalSinceNow(NS.TimeInterval(f64(timeout_ms) / 1000.0))
+	}
 	ev := g_ak.app->nextEventMatchingMask(AK.EventMaskAny, exp, NS.DefaultRunLoopMode, true)
 	if ev != nil {
 		handle_nsevent(ev)
 	}
 	pump_events()
+	return true
 }
 
 @(private)
@@ -1856,7 +1853,9 @@ backend_show :: proc(slot: ^Window_Slot) {
 @(private)
 backend_hide :: proc(slot: ^Window_Slot) {
 	if slot.backend.ns_window != nil {
+		NS.scoped_autoreleasepool()
 		slot.backend.ns_window->orderOut(nil)
+		CA.Transaction.flush()
 	}
 }
 

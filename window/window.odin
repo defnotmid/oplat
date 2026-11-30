@@ -2,6 +2,7 @@ package window
 
 import "core:math"
 import "core:mem"
+import "core:time"
 
 // Window is an opaque, generational handle to an OS window.
 // Zero represents no window.
@@ -983,14 +984,52 @@ poll :: proc(out: []Event) -> []Event {
 	return ring_drain(&g_events, out)
 }
 
-// wait returns queued events or waits up to timeout_ms (-1 = indefinitely) for
-// new OS events before draining into out.
+@(private)
+has_event_source :: proc() -> bool {
+	for i := 1; i < len(g_windows); i += 1 {
+		if g_windows[i].active {
+			return true
+		}
+	}
+	for i := 1; i < len(g_trays); i += 1 {
+		if g_trays[i].active {
+			return true
+		}
+	}
+	return false
+}
+
+// wait returns queued events or waits up to timeout_ms (-1 = indefinitely) until
+// at least one event is queued, the timeout expires, or no window/tray event
+// source is active.
 wait :: proc(out: []Event, timeout_ms: i32 = -1) -> []Event {
 	if g_events.queued_drops == 0 {
 		drop_store_reset(&g_drops)
 	}
-	if g_events.count == 0 {
-		backend_wait(timeout_ms)
+	if g_events.count > 0 {
+		return ring_drain(&g_events, out)
+	}
+	if timeout_ms == 0 || !has_event_source() {
+		backend_poll()
+		return ring_drain(&g_events, out)
+	}
+	infinite := timeout_ms < 0
+	deadline := time.tick_now()
+	if !infinite {
+		deadline = time.tick_add(deadline, time.Duration(timeout_ms) * time.Millisecond)
+	}
+	for g_events.count == 0 && has_event_source() {
+		rem_ms := i32(-1)
+		if !infinite {
+			rem := time.tick_diff(time.tick_now(), deadline)
+			if rem <= 0 {
+				break
+			}
+			rem_ms = i32((rem + time.Millisecond - 1) / time.Millisecond)
+		}
+		if !backend_wait(rem_ms) {
+			break
+		}
 	}
 	return ring_drain(&g_events, out)
 }
@@ -1085,6 +1124,12 @@ show :: proc(w: Window) {
 	backend_show(slot)
 }
 
+// hide unmaps w and flushes the compositor connection before returning
+// (wl_display_roundtrip on Wayland, CATransaction.flush on macOS, DwmFlush on
+// Windows). On Windows (outside headless Session 0) DWM has composed a frame;
+// on Wayland and macOS the compositor/window server has processed the unmap,
+// though hide animations or asynchronous scanout can still race an immediate
+// screen capture.
 hide :: proc(w: Window) {
 	slot := resolve_slot(w)
 	if slot == nil {

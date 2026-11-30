@@ -1,6 +1,7 @@
 package window
 
 import "core:testing"
+import "core:time"
 import "core:unicode/utf8"
 
 @(test)
@@ -855,4 +856,40 @@ test_macos_layout_key :: proc(t: ^testing.T) {
 		testing.expect_value(t, macos_layout_key(6, .Z), Key.Z) // kVK_ANSI_Z
 		testing.expect_value(t, macos_layout_key(87, .Numpad_5), Key.Numpad_5)
 	}
+}
+
+@(test)
+test_wait_zero_and_no_source :: proc(t: ^testing.T) {
+	testing.expect(t, !has_event_source(), "no window or tray should be active initially")
+
+	evs: [16]Event
+	_ = poll(evs[:])
+
+	t0 := time.tick_now()
+	got0 := wait(evs[:], 0)
+	testing.expect_value(t, len(got0), 0)
+	testing.expect(t, time.tick_since(t0) < 25 * time.Millisecond, "wait(0) must return at once")
+
+	tn := time.tick_now()
+	gotn := wait(evs[:], -1)
+	testing.expect_value(t, len(gotn), 0)
+	testing.expect(t, time.tick_since(tn) < 25 * time.Millisecond, "wait(-1) with no event source must return at once")
+
+	tp := time.tick_now()
+	gotp := wait(evs[:], 50)
+	testing.expect_value(t, len(gotp), 0)
+	testing.expect(t, time.tick_since(tp) < 25 * time.Millisecond, "wait(50) with no event source must return at once")
+
+	saved_win := g_windows[1]
+	defer g_windows[1] = saved_win
+	g_windows[1].active = true
+	testing.expect(t, has_event_source(), "active window must count as event source")
+	testing.expect_value(t, len(wait(evs[:], 0)), 0)
+	g_windows[1] = saved_win
+
+	saved_tray := g_trays[1]
+	defer g_trays[1] = saved_tray
+	g_trays[1].active = true
+	testing.expect(t, has_event_source(), "active tray must count as event source")
+	testing.expect_value(t, len(wait(evs[:], 0)), 0)
 }

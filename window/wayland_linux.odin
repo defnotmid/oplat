@@ -1722,26 +1722,31 @@ backend_close :: proc(slot: ^Window_Slot) {
 }
 
 @(private)
-pump_wayland :: proc(timeout_ms: i32) {
+pump_wayland :: proc(timeout_ms: i32) -> bool {
 	tray_linux_dispatch()
 	dpy := g_wl_state.display
 	if dpy == nil {
 		tray_pfds: [16]linux.Poll_Fd
 		n_tray := tray_linux_poll_fds(tray_pfds[:])
-		if n_tray > 0 && timeout_ms != 0 {
+		if n_tray == 0 {
+			return false
+		}
+		if timeout_ms != 0 {
 			rc, perr := linux.poll(tray_pfds[:n_tray], timeout_ms)
 			if perr == .NONE && rc > 0 {
 				tray_linux_dispatch()
+			} else if perr != .NONE && perr != .EINTR {
+				return false
 			}
 		}
-		return
+		return true
 	}
 	g_wl.display_dispatch_pending(dpy)
 	g_wl.display_flush(dpy)
 
 	if g_wl.display_prepare_read(dpy) != 0 {
 		g_wl.display_dispatch_pending(dpy)
-		return
+		return true
 	}
 
 	pfds: [17]linux.Poll_Fd
@@ -1752,30 +1757,42 @@ pump_wayland :: proc(timeout_ms: i32) {
 	n_tray := tray_linux_poll_fds(pfds[1:])
 	rc, perr := linux.poll(pfds[:1 + n_tray], timeout_ms)
 	if perr == .NONE && rc > 0 && (.IN in pfds[0].revents) {
-		g_wl.display_read_events(dpy)
-		g_wl.display_dispatch_pending(dpy)
+		if g_wl.display_read_events(dpy) < 0 {
+			return false
+		}
+		if g_wl.display_dispatch_pending(dpy) < 0 {
+			return false
+		}
 	} else {
 		g_wl.display_cancel_read(dpy)
+	}
+	if (.ERR in pfds[0].revents) || (.HUP in pfds[0].revents) {
+		return false
+	}
+	if perr != .NONE && perr != .EINTR {
+		return false
 	}
 	if perr == .NONE && rc > 0 && n_tray > 0 {
 		tray_linux_dispatch()
 	}
+	return true
 }
 
 @(private)
 backend_poll :: proc() {
-	pump_wayland(0)
+	_ = pump_wayland(0)
 	service_key_repeat()
 }
 
 @(private)
-backend_wait :: proc(timeout_ms: i32) {
+backend_wait :: proc(timeout_ms: i32) -> bool {
 	service_key_repeat()
 	if g_events.count > 0 {
-		return
+		return true
 	}
-	pump_wayland(repeat_timeout_ms(timeout_ms))
+	ok := pump_wayland(repeat_timeout_ms(timeout_ms))
 	service_key_repeat()
+	return ok
 }
 
 @(private)
@@ -1851,7 +1868,7 @@ backend_hide :: proc(slot: ^Window_Slot) {
 	wl_call(b.wl_surface, 1, att_args[:]) // attach(nil) unmaps surface
 	wl_call(b.wl_surface, 6, nil) // commit
 	if g_wl_state.display != nil {
-		g_wl.display_flush(g_wl_state.display)
+		g_wl.display_roundtrip(g_wl_state.display)
 	}
 }
 

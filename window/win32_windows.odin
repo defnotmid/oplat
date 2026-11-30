@@ -1113,26 +1113,31 @@ backend_poll :: proc() {
 }
 
 @(private)
-backend_wait :: proc(timeout_ms: i32) {
+backend_wait :: proc(timeout_ms: i32) -> bool {
 	pump_messages()
 	if g_events.count > 0 {
-		return
+		return true
+	}
+	if timeout_ms == 0 {
+		return true
 	}
 
 	if any_frame_pending() {
 		// DwmFlush synchronizes CPU-presented windows with DWM's vsync.
 		// In headless/session-0 environments DwmFlush fails; fall back cleanly.
 		if win.DwmFlush() < 0 {
-			_ = win.MsgWaitForMultipleObjects(0, nil, false, 16, win.QS_ALLINPUT)
+			ms := win.DWORD(16) if timeout_ms < 0 else win.DWORD(min(timeout_ms, i32(16)))
+			_ = win.MsgWaitForMultipleObjects(0, nil, false, ms, win.QS_ALLINPUT)
 		}
 		pump_messages()
 		emit_pending_frames()
-		return
+		return true
 	}
 
 	ms := win.INFINITE if timeout_ms < 0 else win.DWORD(timeout_ms)
 	_ = win.MsgWaitForMultipleObjects(0, nil, false, ms, win.QS_ALLINPUT)
 	pump_messages()
+	return true
 }
 
 @(private)
@@ -1183,6 +1188,8 @@ backend_show :: proc(slot: ^Window_Slot) {
 backend_hide :: proc(slot: ^Window_Slot) {
 	if slot.backend.hwnd != nil {
 		_ = win.ShowWindow(slot.backend.hwnd, win.SW_HIDE)
+		// Wait for DWM to compose a frame with the window hidden; fails harmlessly in Session 0.
+		_ = win.DwmFlush()
 	}
 }
 
