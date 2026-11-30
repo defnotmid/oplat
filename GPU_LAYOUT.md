@@ -190,6 +190,13 @@ that cost is measured. Handles behind a pointer are (above): a handle is a
 u32 there. o3d's heaviest draw reads 16 textures and 4 samplers beside 7
 pointers, 136 bytes, past what the push block holds.
 
+A subscript's index is 32-bit. One whose 32-bit arithmetic wraps is
+undefined, as a read outside the buffer is; `p[base + uint(i)]` with `i`
+negative and `base + i >= 0` still reads element `base + i`. oksl sends a
+sum to the GPU one term at a time (nested access chains in SPIR-V, a 64-bit
+sum in MSL), so a driver folds a constant term into the load's offset and
+merges neighbouring loads. oksl's CPU VM keeps 32-bit wrapping indices.
+
 A `Gpu_Ptr` is opaque. Callers only add an offset to a pointer within the
 slab it came from; they never build one, or compare pointers from different
 slabs, and shaders only index through it. That keeps WebGPU possible later:

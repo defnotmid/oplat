@@ -159,15 +159,15 @@ __attribute__((always_inline)) inline uint ok_luma(int3 ok_c, constant ok_Nv12Pu
 __attribute__((always_inline)) inline void ok_main(constant ok_Nv12Push& u, thread Oksl_Globals& g, constant Tables& tables) {
 	uint _t0 = {};
 	uint _t1 = {};
-	uint _t2 = {};
+	long _t2 = {};
 	uint _t3 = {};
-	uint _t4 = {};
+	long _t4 = {};
 	uint _t5 = {};
-	uint _t6 = {};
+	long _t6 = {};
 	uint _t7 = {};
 	uint _t8 = {};
 	uint _t9 = {};
-	uint _t10 = {};
+	long _t10 = {};
 	uint _t11 = {};
 	uint3 ok_id = g.in_gl_GlobalInvocationID;
 	uint ok_y_stride = uint4(u.ok_size).z;
@@ -201,12 +201,12 @@ __attribute__((always_inline)) inline void ok_main(constant ok_Nv12Push& u, thre
 	uint ok_stride_words = (ok_y_stride >> 2u);
 	uint ok_row0 = (((uint(ok_y0) * ok_y_stride) + (ok_id.x * 8u)) >> 2u);
 	((_t0 = uint(ok_row0)), (_t1 = ok_y_words[0]), (u.ok_destination[_t0] = _t1), _t1);
-	((_t2 = uint((ok_row0 + 1u))), (_t3 = ok_y_words[1]), (u.ok_destination[_t2] = _t3), _t3);
-	((_t4 = uint((ok_row0 + ok_stride_words))), (_t5 = ok_y_words[2]), (u.ok_destination[_t4] = _t5), _t5);
-	((_t6 = uint(((ok_row0 + ok_stride_words) + 1u))), (_t7 = ok_y_words[3]), (u.ok_destination[_t6] = _t7), _t7);
+	((_t2 = (long(int(ok_row0)) + 1l)), (_t3 = ok_y_words[1]), (u.ok_destination[_t2] = _t3), _t3);
+	((_t4 = (long(int(ok_row0)) + long(int(ok_stride_words)))), (_t5 = ok_y_words[2]), (u.ok_destination[_t4] = _t5), _t5);
+	((_t6 = (long(int(ok_row0)) + long(int(ok_stride_words)) + 1l)), (_t7 = ok_y_words[3]), (u.ok_destination[_t6] = _t7), _t7);
 	uint ok_chroma = (((uint4(u.ok_size).w + (ok_id.y * ok_y_stride)) + (ok_id.x * 8u)) >> 2u);
 	((_t8 = uint(ok_chroma)), (_t9 = ok_uv_words[0]), (u.ok_destination[_t8] = _t9), _t9);
-	((_t10 = uint((ok_chroma + 1u))), (_t11 = ok_uv_words[1]), (u.ok_destination[_t10] = _t11), _t11);
+	((_t10 = (long(int(ok_chroma)) + 1l)), (_t11 = ok_uv_words[1]), (u.ok_destination[_t10] = _t11), _t11);
 }
 
 kernel void oksl_main(uint3 oksl_global_id [[thread_position_in_grid]], constant ok_Nv12Push& u [[buffer(0)]], constant Tables& tables [[buffer(1)]]) {
