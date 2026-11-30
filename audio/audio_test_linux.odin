@@ -270,3 +270,16 @@ restore_posix_env :: proc(name: cstring, had: bool, val: string) {
 	cval := strings.clone_to_cstring(val, context.temp_allocator)
 	_ = posix.setenv(name, cval, true)
 }
+
+@(test)
+test_pipewire_app_name :: proc(t: ^testing.T) {
+	testing.expect_value(t, basename_from_path("/usr/bin/my_app"), "my_app")
+	testing.expect_value(t, basename_from_path("/opt/My App/my app"), "my app")
+	testing.expect_value(t, basename_from_path("/usr/bin/my_app///"), "my_app")
+	testing.expect_value(t, basename_from_path("/"), "oplat")
+	testing.expect_value(t, basename_from_path(""), "oplat")
+
+	buf: [256]u8
+	got := string(pipewire_app_name(buf[:]))
+	testing.expect(t, len(got) > 0, "pipewire_app_name must return non-empty name")
+}

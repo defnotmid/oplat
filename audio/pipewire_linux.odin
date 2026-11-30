@@ -11,6 +11,7 @@ import "core:dynlib"
 import "core:fmt"
 import "core:mem"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 
 @(private)
@@ -178,6 +179,7 @@ PipeWire_Api :: struct {
 	pw_init:                proc "c" (argc: ^c.int, argv: rawptr),
 	pw_deinit:              proc "c" (),
 	pw_properties_new_str:  proc "c" (str: cstring) -> rawptr,
+	pw_properties_set:      proc "c" (props: rawptr, key: cstring, value: cstring) -> c.int,
 	pw_thread_loop_new:     proc "c" (name: cstring, props: rawptr) -> rawptr,
 	pw_thread_loop_destroy: proc "c" (loop: rawptr),
 	pw_thread_loop_get_loop: proc "c" (loop: rawptr) -> rawptr,
@@ -259,6 +261,7 @@ ensure_pipewire :: proc() -> bool {
 	all_ok &= load_sym(lib, &g_pw.pw_init, "pw_init")
 	all_ok &= load_sym(lib, &g_pw.pw_deinit, "pw_deinit")
 	all_ok &= load_sym(lib, &g_pw.pw_properties_new_str, "pw_properties_new_string")
+	all_ok &= load_sym(lib, &g_pw.pw_properties_set, "pw_properties_set")
 	all_ok &= load_sym(lib, &g_pw.pw_thread_loop_new, "pw_thread_loop_new")
 	all_ok &= load_sym(lib, &g_pw.pw_thread_loop_destroy, "pw_thread_loop_destroy")
 	all_ok &= load_sym(lib, &g_pw.pw_thread_loop_get_loop, "pw_thread_loop_get_loop")
@@ -511,6 +514,38 @@ cleanup_state :: proc(state: ^PipeWire_State) {
 }
 
 @(private)
+basename_from_path :: proc(path: string) -> string {
+	s := path
+	for len(s) > 0 && s[len(s) - 1] == '/' {
+		s = s[:len(s) - 1]
+	}
+	if len(s) == 0 {
+		return "oplat"
+	}
+	for i := len(s) - 1; i >= 0; i -= 1 {
+		if s[i] == '/' {
+			base := s[i + 1:]
+			return base if len(base) > 0 else "oplat"
+		}
+	}
+	return s
+}
+
+@(private)
+pipewire_app_name :: proc(out: []u8) -> cstring {
+	if len(out) < 2 {
+		return "oplat"
+	}
+	path_buf: [512]u8
+	n := posix.readlink("/proc/self/exe", &path_buf[0], c.size_t(len(path_buf)))
+	name := basename_from_path(string(path_buf[:n])) if n > 0 else "oplat"
+	k := min(len(name), len(out) - 1)
+	mem.copy(&out[0], raw_data(name), k)
+	out[k] = 0
+	return cstring(&out[0])
+}
+
+@(private)
 backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 	if !ensure_pipewire() {
 		return {}, .Library_Missing
@@ -544,10 +579,22 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 	}
 
 	g_pw.pw_thread_loop_lock(state.loop)
-	props_buf: [128]u8
-	props_str := fmt.bprintf(props_buf[:len(props_buf) - 1], "media.type=Audio media.category=Playback media.role=Music node.latency=%d/%d", period_frames, desc.sample_rate)
-	props_buf[len(props_str)] = 0
-	props := g_pw.pw_properties_new_str(cstring(&props_buf[0]))
+	name_buf: [256]u8
+	app_name := pipewire_app_name(name_buf[:])
+	lat_buf: [64]u8
+	lat_str := fmt.bprintf(lat_buf[:len(lat_buf) - 1], "%d/%d", period_frames, desc.sample_rate)
+	lat_buf[len(lat_str)] = 0
+
+	props := g_pw.pw_properties_new_str("")
+	if props != nil && g_pw.pw_properties_set != nil {
+		_ = g_pw.pw_properties_set(props, "media.type", "Audio")
+		_ = g_pw.pw_properties_set(props, "media.category", "Playback")
+		_ = g_pw.pw_properties_set(props, "media.role", "Music")
+		_ = g_pw.pw_properties_set(props, "node.latency", cstring(&lat_buf[0]))
+		_ = g_pw.pw_properties_set(props, "application.name", app_name)
+		_ = g_pw.pw_properties_set(props, "node.name", app_name)
+		_ = g_pw.pw_properties_set(props, "media.name", "Playback")
+	}
 
 	state.events = Pw_Stream_Events{
 		version       = PW_VERSION_STREAM_EVENTS,
@@ -559,7 +606,7 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 	}
 	state.stream = g_pw.pw_stream_new_simple(
 		g_pw.pw_thread_loop_get_loop(state.loop),
-		"oplat",
+		app_name,
 		props,
 		&state.events,
 		state,
