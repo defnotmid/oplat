@@ -136,7 +136,10 @@ Texture_Usage :: bit_set[enum u8 {
 	Color_Target,
 	Depth_Target,
 	Sampled, // in the shaders' texture table, at its handle's slot
-	Storage, // in the storage-image table, at the same slot; RGBA8_Unorm only
+	// In the storage-image table, at the same slot; RGBA8_Unorm or
+	// RGBA16_Float. A write to the slot writes level 0; a view
+	// (texture_view) writes its level.
+	Storage,
 }]
 
 Texture_Desc :: struct {
@@ -623,13 +626,14 @@ device_destroy :: proc(d: ^Device) {
 texture_desc :: proc(desc: Texture_Desc) -> Texture_Desc {
 	assert(desc.width > 0 && desc.height > 0 && desc.format != .Invalid)
 	assert(desc.format not_in FORMATS_BC, "BC formats aren't implemented yet")
-	// Every device stores RGBA8_Unorm; BGRA8_Unorm storage is optional on Vulkan.
-	assert(.Storage not_in desc.usage || desc.format == .RGBA8_Unorm, "storage textures are RGBA8_Unorm")
+	// Every Vulkan device stores these, through a format the shader declares
+	// (GPU_LAYOUT.md); BGRA8_Unorm storage is optional.
+	assert(.Storage not_in desc.usage || desc.format == .RGBA8_Unorm || desc.format == .RGBA16_Float, "storage textures are RGBA8_Unorm or RGBA16_Float")
 	desc := desc
 	desc.levels = max(desc.levels, 1)
 	desc.samples = max(desc.samples, 1)
 	assert(desc.levels <= level_count(desc.width, desc.height), "more mip levels than the size has")
-	assert(desc.levels == 1 || (desc.format != .D32_Float && .Storage not_in desc.usage), "depth and storage textures have one level")
+	assert(desc.levels == 1 || desc.format != .D32_Float, "depth textures have one level")
 	assert(desc.samples == 1 || desc.samples == 4, "textures have 1 or 4 samples")
 	assert(desc.samples == 1 || (desc.usage <= {.Color_Target, .Depth_Target} && desc.usage != {} && desc.levels == 1), "a multisampled texture is a target only, with one level")
 	assert(desc.layers == 0 || (desc.format != .D32_Float && desc.samples == 1 && .Storage not_in desc.usage), "arrays are one-sample colour textures, not storage")
@@ -722,19 +726,22 @@ texture_init :: proc(r: ^Recorder, t: Texture) {
 	_texture_init(r, slot)
 }
 
-// A view of one mip level of a sampled texture, every layer, in a table slot
-// of its own: sampled as that level alone, so a pass can render into the
-// next level of the texture while reading this one (a mip chain built level
-// by level). The texture outlives it; texture_destroy frees it.
+// A view of one mip level of a sampled or storage texture, every layer, in
+// a table slot of its own: sampled as that level alone, and of a storage
+// texture written as that level, so a mip chain is built level by level,
+// each read through the view of the level before (a dispatch a level, or a
+// pass rendering into the next level). The texture outlives it;
+// texture_destroy frees it.
 texture_view :: proc(d: ^Device, t: Texture, level: u32) -> (Texture, Error) {
 	sync.guard(&d.mutex)
 	of := &d.textures[slots_check(&d.texture_slots, u32(t))]
-	assert(.Sampled in of.usage && of.view_of == 0 && level < of.levels, "a view is of a level of a sampled texture")
+	usage := of.usage & {.Sampled, .Storage}
+	assert(usage != {} && of.view_of == 0 && level < of.levels, "a view is of a level of a sampled or storage texture")
 	slot, h, ok := slots_take(&d.texture_slots)
 	if !ok do return 0, .Full
 	w, hgt := level_size(of, level)
 	row := &d.textures[slot]
-	row^ = {width = w, height = hgt, format = of.format, usage = {.Sampled}, levels = 1, samples = 1, layers = of.layers, view_of = t}
+	row^ = {width = w, height = hgt, format = of.format, usage = usage, levels = 1, samples = 1, layers = of.layers, view_of = t}
 	if err := _texture_view(d, row, of, level); err != .None {
 		_texture_destroy(d, row)
 		slots_give(&d.texture_slots, slot)

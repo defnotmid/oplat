@@ -921,7 +921,7 @@ _texture_types :: proc(d: ^Device) -> u32 {
 texture_types :: proc(d: ^Device) -> u32 {
 	types := ~u32(0)
 	for f in Format do if f != .Invalid && f not_in FORMATS_BC {
-		usages := [2]Texture_Usage{{.Depth_Target, .Sampled}, {.Depth_Target}} if f == .D32_Float else [2]Texture_Usage{{.Color_Target, .Sampled} + ({.Storage} if f == .RGBA8_Unorm else {}), {.Color_Target}}
+		usages := [2]Texture_Usage{{.Depth_Target, .Sampled}, {.Depth_Target}} if f == .D32_Float else [2]Texture_Usage{{.Color_Target, .Sampled} + ({.Storage} if f == .RGBA8_Unorm || f == .RGBA16_Float else {}), {.Color_Target}}
 		for usage, k in usages {
 			row: Texture_Row
 			desc := Texture_Desc{width = 64, height = 64, format = f, usage = usage, levels = 1, samples = 1 if k == 0 else 4}

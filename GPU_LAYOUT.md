@@ -86,7 +86,7 @@ caller's build.
 | | Vulkan (descriptor set 0) | Metal |
 |---|---|---|
 | Textures | binding 0: one array, aliased by type | `[[buffer(1)]]`: a header of typed pointers, all to one array of `MTLResourceID`s |
-| Storage images | binding 1: aliases with the declared format rgba8, written or read-written (another format when a sibling needs it), 2D (2D arrays when a sibling needs them), at the texture's index | the same header, through `access::write` and `access::read_write` views |
+| Storage images | binding 1: aliases by declared format, rgba8 or rgba16f, written or read-written, 2D (2D arrays when a sibling needs them), at the texture's index | the same header, through `access::write` and `access::read_write` views |
 | Samplers | binding 2 | `[[buffer(2)]]`: an array of sampler `MTLResourceID`s |
 | Debug: (generation, view kind) per slot (reserved; not emitted yet) | binding 3 | `[[buffer(3)]]` |
 
@@ -103,8 +103,15 @@ caller's build.
   variable count, which Vulkan allows only on the highest binding. Binding
   1 is laid out as binding 0, and binding 3 is reserved.
 - A texture made with `.Storage` usage takes its slot's storage entry. It
-  is `RGBA8_Unorm`, the format every device stores, until a sibling needs
-  another. Storage entries start empty, and a destroyed texture's is left
+  is `RGBA8_Unorm` or `RGBA16_Float`, formats every Vulkan device stores,
+  and a slot's storage entry is reached only through its texture's own
+  format and view kind, as a texture-table entry is through its view type
+  (the debug check records the format beside the view kind). A storage
+  write names no level, so it writes its view's first: a multi-level
+  texture's own slot writes level 0, and `texture_view`'s view of level n,
+  in a slot of its own, writes level n, which a mip chain built in compute
+  reads back through the view of the level before. Storage entries start
+  empty, and a destroyed texture's is left
   as it was: slot 0 has no storage view, since no one zero image matches
   every declared format and a writable one would spoil slot 0's zeros. So
   storing to or loading from a slot whose texture isn't `.Storage` is a

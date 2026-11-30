@@ -1761,6 +1761,70 @@ test_storage_image :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
+// A storage texture of three levels: a write through its own slot lands in
+// level 0, whose Vulkan view spans all three, and writes through
+// texture_view's views of levels 1 and 2 land in those, each in a blue of
+// its own (red and green 0). Each level copied out holds its own blue only.
+// An RGBA16_Float storage texture of three levels and a view of one are
+// made too.
+@(test)
+test_storage_levels :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	fill, cerr := compute_pipeline_create(&d, {shader = STORAGE_IMAGE, group_size = StorageImageFill_GROUP_SIZE})
+	if !testing.expect_value(t, cerr, Error.None) do return
+	defer compute_pipeline_destroy(&d, fill)
+	image, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage, .Sampled}, levels = 3})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, image)
+	views: [3]Texture
+	views[0] = image
+	for l in 1 ..< 3 {
+		err: Error
+		views[l], err = texture_view(&d, image, u32(l))
+		if !testing.expect_value(t, err, Error.None) do return
+	}
+	defer for l in 1 ..< 3 do texture_destroy(&d, views[l])
+	ONE :: W * H * 4
+	readback, rerr := slab_create(&d, .Cpu_Read, 3 * ONE)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, readback)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+
+	blues := [3]f32{0.2, 0.6, 1}
+	begin(&r)
+	for l in 0 ..< 3 {
+		w, h := u32(W) >> u32(l), u32(H) >> u32(l)
+		push := StorageImageFill{dst = views[l], size = {w, h}, tint = {0, 0, blues[l], 1}}
+		dispatch(&r, fill, &push, w / 8 + 1, h / 8 + 1)
+	}
+	barrier(&r, {.Compute}, {.Copy})
+	for l in 0 ..< 3 do copy_texture_to_buffer(&r, image, slab_gpu(&d, readback) + Gpu_Ptr(l * ONE), {level = u32(l)})
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	got := slab_cpu(&d, readback)
+	for l in 0 ..< 3 {
+		want := [4]u8{0, 0, u8(blues[l] * 255 + 0.5), 255}
+		texels := int(W >> u32(l)) * int(H >> u32(l))
+		wrong := 0
+		for i in 0 ..< texels do if ([4]u8{got[l * ONE + 4 * i], got[l * ONE + 4 * i + 1], got[l * ONE + 4 * i + 2], got[l * ONE + 4 * i + 3]}) != want do wrong += 1
+		testing.expectf(t, wrong == 0, "level %d: %d of %d texels aren't %v", l, wrong, texels, want)
+	}
+	// RGBA16_Float storage, with views of its levels, is made on every
+	// device; writing it waits for a shader declaring rgba16f.
+	half, herr := texture_create(&d, {width = W, height = H, format = .RGBA16_Float, usage = {.Storage, .Sampled}, levels = 3})
+	if testing.expect_value(t, herr, Error.None) {
+		level, verr := texture_view(&d, half, 2)
+		testing.expect_value(t, verr, Error.None)
+		if verr == .None do texture_destroy(&d, level)
+		texture_destroy(&d, half)
+	}
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
 // The pixel under clip-space point (cx, cy) of a W x H target.
 @(private = "file")
 pixel_at :: proc(px: [][4]u8, cx, cy: f32) -> [4]u8 {
