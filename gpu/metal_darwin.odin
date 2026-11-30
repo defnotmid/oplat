@@ -31,6 +31,7 @@ package gpu
 
 import "base:intrinsics"
 import "core:fmt"
+import "core:slice"
 import "core:sync"
 import CG "core:sys/darwin/CoreGraphics"
 import "core:time"
@@ -107,6 +108,10 @@ Recorder_Backend :: struct {
 	wait_to:   int,
 	tail:      ^MTL.Fence,
 	tail_wait: ^MTL.Fence,
+	// Every tail fence this command buffer waits for, kept from reuse until
+	// its point is done: a recorder that waited for one tail and then a
+	// newer one still waits for both.
+	tails:     [dynamic]^MTL.Fence,
 	// Three timestamps per timed pass, made with the first one: its vertex
 	// stage's start and end, and its fragment stage's end.
 	counters:  ^MTL.CounterSampleBuffer,
@@ -543,6 +548,7 @@ _compute_destroy :: proc(d: ^Device, row: ^Compute_Row) {
 
 _recorder_init :: proc(r: ^Recorder) -> Error {
 	r.fences = make([dynamic]^MTL.Fence, 0, 8)
+	r.tails = make([dynamic]^MTL.Fence, 0, 4)
 	return .None
 }
 
@@ -550,6 +556,7 @@ _recorder_destroy :: proc(r: ^Recorder) {
 	drop(r)
 	for f in r.fences do f->release()
 	delete(r.fences)
+	delete(r.tails)
 	if r.counters != nil do r.counters->release()
 }
 
@@ -585,6 +592,7 @@ _begin :: proc(r: ^Recorder) {
 	r.cmd->retain()
 	r.used, r.epoch, r.wait_from, r.wait_to = 0, 0, 0, 0
 	r.tail, r.tail_wait = nil, nil
+	clear(&r.tails)
 }
 
 // The fence the encoder ending now updates.
@@ -779,7 +787,10 @@ _barrier :: proc(r: ^Recorder, before, after: Stages) {
 	// Earlier command buffers: the last tail, unless this one waits for it.
 	d := r.device
 	sync.guard(&d.mutex)
-	if d.tail != nil && d.tail != r.tail do r.tail, r.tail_wait = d.tail, d.tail
+	if d.tail != nil && d.tail != r.tail {
+		r.tail, r.tail_wait = d.tail, d.tail
+		append(&r.tails, d.tail)
+	}
 }
 
 _copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Block_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
@@ -822,7 +833,7 @@ _submit :: proc(r: ^Recorder, point: u64) {
 		_ = pool
 		done := _completed(d)
 		i := len(d.tails)
-		for t, k in d.tails do if t.busy <= done && t.fence != d.tail && t.fence != r.tail {
+		for t, k in d.tails do if t.busy <= done && t.fence != d.tail && !slice.contains(r.tails[:], t.fence) {
 			i = k
 			break
 		}
@@ -835,7 +846,7 @@ _submit :: proc(r: ^Recorder, point: u64) {
 		if d.tail != nil do tail->waitForFence(d.tail)
 		tail->updateFence(d.tails[i].fence)
 		tail->endEncoding()
-		for &t in d.tails do if t.fence == d.tail || t.fence == r.tail do t.busy = point
+		for &t in d.tails do if t.fence == d.tail || slice.contains(r.tails[:], t.fence) do t.busy = point
 		d.tails[i].busy = point
 		d.tail = d.tails[i].fence
 	}
