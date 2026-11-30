@@ -899,9 +899,11 @@ _texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
 				break
 			}
 		}
-	} else if row.ready > _completed(d) {
+	} else if row.ready > 0 && row.ready > _completed(d) {
 		// The caller waited for every point that used the texture; the
-		// submit its transition rode may still be running if none did.
+		// submit its transition rode may still be running if none did. A
+		// texture no submit carried (a view, or the zeros of a device_init
+		// that failed, with no device to ask) has nothing to wait for.
 		_wait(d, row.ready, max(u64))
 	}
 	if row.view != 0 do vk.DestroyImageView(d.vk_device, row.view, nil)

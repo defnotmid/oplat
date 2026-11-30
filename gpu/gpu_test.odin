@@ -302,6 +302,21 @@ test_one_device :: proc(t: ^testing.T) {
 	device_destroy(&second)
 }
 
+// A device_init that fails frees what it made, with no device to ask, and
+// leaves no Device live, so the next one in the process succeeds. Here the
+// Vulkan library it names isn't there; a machine with no Vulkan device takes
+// the same way out.
+@(test)
+test_device_init_fails :: proc(t: ^testing.T) {
+	when ODIN_OS != .Darwin {
+		d: Device
+		testing.expect_value(t, device_init(&d, {vulkan_library = "oplat-test-no-such-library"}), Error.No_Library)
+		testing.expect(t, !d.live, "a failed device_init left its Device live")
+		if !open(t, &d) do return
+		device_destroy(&d)
+	}
+}
+
 // Slabs as ranges of shared blocks: a thousand of mixed sizes and kinds
 // (past the old 64), each at SLAB_ALIGN and none overlapping; the GPU copies
 // out of 200 of them read back what the CPU wrote, so each slab's pointer and
