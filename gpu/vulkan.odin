@@ -65,6 +65,9 @@ Device_Backend :: struct {
 	pending:      [dynamic]u16,
 	setup_barriers: [dynamic]vk.ImageMemoryBarrier2, // setup_begin's scratch
 	memory:       vk.PhysicalDeviceMemoryProperties,
+	// The memory types every texture oplat admits takes, for heaps
+	// (device_init); 0: none in common.
+	texture_types: u32,
 	// The workgroup limits a compute pipeline's group_size is checked against.
 	max_group:    [3]u32,
 	max_group_invocations: u32,
@@ -104,6 +107,10 @@ Recorder_Backend :: struct {
 	cmd:     vk.CommandBuffer,
 	// Two timestamps per timed pass, made with the first one.
 	queries: vk.QueryPool,
+	// Placed textures texture_init named since the last barrier, by slot,
+	// whose layout changes the next barrier records with its own stages.
+	inits:   [dynamic]u16,
+	init_barriers: [dynamic]vk.ImageMemoryBarrier2, // its scratch
 }
 
 // Each is a mandatory sampled, filtered, colour-attachment and blended
@@ -540,6 +547,9 @@ _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
 	d.setup_cmds = make([dynamic]Setup_Cmd, d.allocator)
 	d.pending = make([dynamic]u16, d.allocator)
 	d.setup_barriers = make([dynamic]vk.ImageMemoryBarrier2, d.allocator)
+	// The memory types heaps can be in, worked out once here, so no call
+	// races to do it.
+	d.texture_types = texture_types(d)
 	return tables_fill(d)
 }
 
@@ -812,7 +822,10 @@ setup_begin :: proc(d: ^Device, point: u64) -> (cmd: vk.CommandBuffer, err: Erro
 	return s.cmd, .None
 }
 
-_texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Error {
+// The image a texture of `desc` is, checked against what the device can
+// make; sets the row's format and aspect.
+@(private = "file")
+image_info :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> (ici: vk.ImageCreateInfo, err: Error) {
 	row.vk_format = VK_FORMAT[desc.format]
 	// A multisampled image is only ever an attachment: other usages can
 	// narrow the sample counts a format allows.
@@ -822,7 +835,7 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 	if .Sampled in desc.usage do usage += {.SAMPLED}
 	if .Storage in desc.usage do usage += {.STORAGE}
 	row.aspect = {.DEPTH} if desc.format == .D32_Float else {.COLOR}
-	ici := vk.ImageCreateInfo {
+	ici = vk.ImageCreateInfo {
 		sType         = .IMAGE_CREATE_INFO,
 		imageType     = .D2,
 		format        = row.vk_format,
@@ -838,8 +851,13 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 	// Formats beyond Vulkan's mandatory ones (R16_UNORM) may be missing, and
 	// a format's sample counts are its own.
 	ifp: vk.ImageFormatProperties
-	if vk.GetPhysicalDeviceImageFormatProperties(d.physical, ici.format, ici.imageType, ici.tiling, ici.usage, ici.flags, &ifp) != .SUCCESS do return .Missing_Feature
-	if !(ici.samples <= ifp.sampleCounts) do return .Missing_Feature
+	if vk.GetPhysicalDeviceImageFormatProperties(d.physical, ici.format, ici.imageType, ici.tiling, ici.usage, ici.flags, &ifp) != .SUCCESS do return ici, .Missing_Feature
+	if !(ici.samples <= ifp.sampleCounts) do return ici, .Missing_Feature
+	return ici, .None
+}
+
+_texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Error {
+	ici := image_info(d, row, desc) or_return
 	check(vk.CreateImage(d.vk_device, &ici, nil, &row.image)) or_return
 	// Its memory is a range of a block of textures, at the image's
 	// alignment, in a memory type the image takes.
@@ -850,6 +868,16 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 	block, offset, range := block_take(d, .Gpu_Only, span, align, true, req.memoryTypeBits) or_return
 	row.block, row.range, row.span = block, range, span
 	check(vk.BindImageMemory(d.vk_device, row.image, d.blocks[block].memory, vk.DeviceSize(offset))) or_return
+	image_views(d, row, desc) or_return
+	// UNDEFINED to GENERAL, once, with the next submit (setup_begin); the
+	// image stays in GENERAL.
+	append(&d.pending, u16(intrinsics.ptr_sub(row, &d.textures[0])))
+	return .None
+}
+
+// A texture's view, and a colour target's per level and layer.
+@(private = "file")
+image_views :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Error {
 	layers := max(row.layers, 1)
 	vci := vk.ImageViewCreateInfo {
 		sType = .IMAGE_VIEW_CREATE_INFO,
@@ -868,10 +896,65 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 			check(vk.CreateImageView(d.vk_device, &vci, nil, &row.target_views[l * layers + a])) or_return
 		}
 	}
-	// UNDEFINED to GENERAL, once, with the next submit (setup_begin); the
-	// image stays in GENERAL.
-	append(&d.pending, u16(intrinsics.ptr_sub(row, &d.textures[0])))
 	return .None
+}
+
+// What an image of `ici` needs of memory, asked without making one, and
+// whether it must have memory of its own.
+@(private = "file")
+image_requirements :: proc(d: ^Device, ici: ^vk.ImageCreateInfo) -> (vk.MemoryRequirements, bool) {
+	ded := vk.MemoryDedicatedRequirements{sType = .MEMORY_DEDICATED_REQUIREMENTS}
+	req := vk.MemoryRequirements2{sType = .MEMORY_REQUIREMENTS_2, pNext = &ded}
+	info := vk.DeviceImageMemoryRequirements{sType = .DEVICE_IMAGE_MEMORY_REQUIREMENTS, pCreateInfo = ici}
+	vk.GetDeviceImageMemoryRequirements(d.vk_device, &info, &req)
+	return req.memoryRequirements, bool(ded.requiresDedicatedAllocation)
+}
+
+_texture_types :: proc(d: ^Device) -> u32 {
+	return d.texture_types
+}
+
+// The memory types a heap can be in: a device-local one every texture oplat
+// admits takes, from each format with each usage it allows, one sample and
+// four.
+@(private = "file")
+texture_types :: proc(d: ^Device) -> u32 {
+	types := ~u32(0)
+	for f in Format do if f != .Invalid && f not_in FORMATS_BC {
+		usages := [2]Texture_Usage{{.Depth_Target, .Sampled}, {.Depth_Target}} if f == .D32_Float else [2]Texture_Usage{{.Color_Target, .Sampled} + ({.Storage} if f == .RGBA8_Unorm else {}), {.Color_Target}}
+		for usage, k in usages {
+			row: Texture_Row
+			desc := Texture_Desc{width = 64, height = 64, format = f, usage = usage, levels = 1, samples = 1 if k == 0 else 4}
+			row.samples = desc.samples
+			row.levels = 1
+			ici, err := image_info(d, &row, desc)
+			if err != .None do continue // not one this device makes
+			req, own := image_requirements(d, &ici)
+			if own do continue
+			types &= req.memoryTypeBits
+		}
+	}
+	t, ok := memory_type(d, types, {.DEVICE_LOCAL}, {})
+	return 1 << t if ok else 0
+}
+
+_texture_size_align :: proc(d: ^Device, desc: Texture_Desc) -> (size, align: int, err: Error) {
+	row := Texture_Row{levels = desc.levels, samples = desc.samples, layers = desc.layers}
+	ici := image_info(d, &row, desc) or_return
+	req, own := image_requirements(d, &ici)
+	if own || req.memoryTypeBits & _texture_types(d) == 0 do return 0, 0, .Missing_Feature
+	return int(req.size), int(req.alignment), .None
+}
+
+_texture_place :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc, heap: ^Block_Row, offset: int) -> Error {
+	ici := image_info(d, row, desc) or_return
+	req, own := image_requirements(d, &ici)
+	if own || req.memoryTypeBits & (1 << heap.memory_type) == 0 do return .Missing_Feature
+	assert(offset >= 0 && offset % int(req.alignment) == 0 && offset + int(req.size) <= heap.size, "a placed texture is at its alignment, inside its heap")
+	check(vk.CreateImage(d.vk_device, &ici, nil, &row.image)) or_return
+	check(vk.BindImageMemory(d.vk_device, row.image, heap.memory, vk.DeviceSize(offset))) or_return
+	// Its layout changes with texture_init, in a recorder.
+	return image_views(d, row, desc)
 }
 
 // A view of one level of `of`'s image, every layer; the view's row holds no
@@ -1159,15 +1242,20 @@ _recorder_init :: proc(r: ^Recorder) -> Error {
 		level              = .PRIMARY,
 		commandBufferCount = 1,
 	}
+	r.inits = make([dynamic]u16, 0, 8, d.allocator)
+	r.init_barriers = make([dynamic]vk.ImageMemoryBarrier2, 0, 8, d.allocator)
 	return check(vk.AllocateCommandBuffers(d.vk_device, &ai, &r.cmd))
 }
 
 _recorder_destroy :: proc(r: ^Recorder) {
 	if r.queries != 0 do vk.DestroyQueryPool(r.device.vk_device, r.queries, nil)
 	if r.pool != 0 do vk.DestroyCommandPool(r.device.vk_device, r.pool, nil)
+	delete(r.inits)
+	delete(r.init_barriers)
 }
 
 _begin :: proc(r: ^Recorder) {
+	clear(&r.inits)
 	vk.ResetCommandPool(r.device.vk_device, r.pool, {})
 	bi := vk.CommandBufferBeginInfo {
 		sType = .COMMAND_BUFFER_BEGIN_INFO,
@@ -1179,6 +1267,7 @@ _begin :: proc(r: ^Recorder) {
 }
 
 _pass_begin :: proc(r: ^Recorder, pass: Pass) {
+	flush_inits(r)
 	d := r.device
 	attachments: [MAX_COLOR_TARGETS]vk.RenderingAttachmentInfo
 	n: u32
@@ -1286,6 +1375,7 @@ _draw_indexed :: proc(r: ^Recorder, row: ^Pipeline_Row, bind: bool, push: []u8, 
 // Binds the pipeline every time: a compute binding outlives passes on Vulkan
 // but not Metal's encoders, so there is nothing worth keeping.
 _dispatch :: proc(r: ^Recorder, row: ^Compute_Row, push: []u8, groups: [3]u32) {
+	flush_inits(r)
 	vk.CmdBindPipeline(r.cmd, .COMPUTE, row.pipeline)
 	if len(push) > 0 do vk.CmdPushConstants(r.cmd, r.device.layout, {.VERTEX, .FRAGMENT, .COMPUTE}, 0, u32(len(push)), raw_data(push))
 	vk.CmdDispatch(r.cmd, groups.x, groups.y, groups.z)
@@ -1337,10 +1427,17 @@ stage_masks :: proc(s: Stages) -> (stages: vk.PipelineStageFlags2, writes, reads
 // The earlier stages' writes are made available, and visible to the later
 // stages' reads and writes.
 _barrier :: proc(r: ^Recorder, before, after: Stages) {
-	// The host's writes before a submit are visible to all its commands.
-	if before <= {.Host} do return
 	src_stages, src_writes, _ := stage_masks(before)
 	dst_stages, dst_writes, dst_reads := stage_masks(after)
+	// texture_init's layout changes, ordered as this barrier orders: after
+	// the earlier stages' work on their bytes, before the later stages'. A
+	// barrier before the host alone orders no GPU use, so they wait for the
+	// next one (or the next pass, dispatch or copy).
+	inits: []vk.ImageMemoryBarrier2
+	if !(after <= {.Host}) {
+		init_src, init_writes, _ := stage_masks(before - {.Host})
+		inits = init_barriers(r, init_src, init_writes, dst_stages, dst_reads + dst_writes)
+	}
 	mb := vk.MemoryBarrier2 {
 		sType         = .MEMORY_BARRIER_2,
 		srcStageMask  = src_stages,
@@ -1348,12 +1445,62 @@ _barrier :: proc(r: ^Recorder, before, after: Stages) {
 		dstStageMask  = dst_stages,
 		dstAccessMask = dst_reads + dst_writes,
 	}
+	// The host's writes before a submit are visible to all its commands.
+	memory := !(before <= {.Host})
+	if !memory && len(inits) == 0 do return
 	di := vk.DependencyInfo {
-		sType              = .DEPENDENCY_INFO,
-		memoryBarrierCount = 1,
-		pMemoryBarriers    = &mb,
+		sType                   = .DEPENDENCY_INFO,
+		memoryBarrierCount      = 1 if memory else 0,
+		pMemoryBarriers         = &mb,
+		imageMemoryBarrierCount = u32(len(inits)),
+		pImageMemoryBarriers    = raw_data(inits),
 	}
 	vk.CmdPipelineBarrier2(r.cmd, &di)
+}
+
+// The layout changes of the textures texture_init named since the last
+// barrier, from UNDEFINED, discarding what their bytes held, to GENERAL,
+// ordered after `src` and before `dst`; the list is emptied.
+@(private = "file")
+init_barriers :: proc(r: ^Recorder, src: vk.PipelineStageFlags2, src_access: vk.AccessFlags2, dst: vk.PipelineStageFlags2, dst_access: vk.AccessFlags2) -> []vk.ImageMemoryBarrier2 {
+	d := r.device
+	clear(&r.init_barriers)
+	for slot in r.inits {
+		row := &d.textures[slot]
+		append(&r.init_barriers, vk.ImageMemoryBarrier2 {
+			sType = .IMAGE_MEMORY_BARRIER_2,
+			srcStageMask = src,
+			srcAccessMask = src_access,
+			dstStageMask = dst,
+			dstAccessMask = dst_access,
+			oldLayout = .UNDEFINED,
+			newLayout = .GENERAL,
+			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+			dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
+			image = row.image,
+			subresourceRange = {aspectMask = row.aspect, levelCount = vk.REMAINING_MIP_LEVELS, layerCount = vk.REMAINING_ARRAY_LAYERS},
+		})
+	}
+	clear(&r.inits)
+	return r.init_barriers[:]
+}
+
+// texture_init's textures with no barrier after them: their bytes are taken
+// as fresh, so nothing before orders them, and everything after waits.
+@(private = "file")
+flush_inits :: proc(r: ^Recorder) {
+	if len(r.inits) == 0 do return
+	inits := init_barriers(r, {}, {}, {.ALL_COMMANDS}, {.MEMORY_READ, .MEMORY_WRITE})
+	di := vk.DependencyInfo {
+		sType                   = .DEPENDENCY_INFO,
+		imageMemoryBarrierCount = u32(len(inits)),
+		pImageMemoryBarriers    = raw_data(inits),
+	}
+	vk.CmdPipelineBarrier2(r.cmd, &di)
+}
+
+_texture_init :: proc(r: ^Recorder, slot: int) {
+	append(&r.inits, u16(slot))
 }
 
 // Rows packed tightly: a row length of 0 is the region's width.
@@ -1368,11 +1515,13 @@ buffer_image_copy :: proc(tex: ^Texture_Row, offset: int, region: Texture_Region
 }
 
 _copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Block_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
+	flush_inits(r)
 	copy := buffer_image_copy(tex, offset, region)
 	vk.CmdCopyBufferToImage(r.cmd, slab.buffer, tex.image, .GENERAL, 1, &copy)
 }
 
 _copy_texture_to_texture :: proc(r: ^Recorder, from: ^Texture_Row, region: Texture_Region, into: ^Texture_Row, at: Texture_Region) {
+	flush_inits(r)
 	copy := vk.ImageCopy {
 		srcSubresource = {aspectMask = from.aspect, mipLevel = region.level, baseArrayLayer = region.layer, layerCount = 1},
 		srcOffset = {i32(region.x), i32(region.y), 0},
@@ -1384,6 +1533,7 @@ _copy_texture_to_texture :: proc(r: ^Recorder, from: ^Texture_Row, region: Textu
 }
 
 _copy_buffer_to_buffer :: proc(r: ^Recorder, from: ^Block_Row, from_at: int, into: ^Block_Row, into_at: int, size: int) {
+	flush_inits(r)
 	copy := vk.BufferCopy {
 		srcOffset = vk.DeviceSize(from_at),
 		dstOffset = vk.DeviceSize(into_at),
@@ -1393,11 +1543,13 @@ _copy_buffer_to_buffer :: proc(r: ^Recorder, from: ^Block_Row, from_at: int, int
 }
 
 _copy_texture_to_buffer :: proc(r: ^Recorder, tex: ^Texture_Row, slab: ^Block_Row, offset: int, region: Texture_Region) {
+	flush_inits(r)
 	copy := buffer_image_copy(tex, offset, region)
 	vk.CmdCopyImageToBuffer(r.cmd, tex.image, .GENERAL, slab.buffer, 1, &copy)
 }
 
 _submit :: proc(r: ^Recorder, point: u64) {
+	flush_inits(r)
 	d := r.device
 	waits: [MAX_ACQUIRED]vk.SemaphoreSubmitInfo
 	signals: [MAX_ACQUIRED + 1]vk.SemaphoreSubmitInfo

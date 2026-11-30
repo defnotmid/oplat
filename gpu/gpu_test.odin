@@ -907,6 +907,74 @@ test_block_growth :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
+// Textures placed in a caller's heap. texture_size_align gives a size and
+// a power-of-two alignment; two textures placed side by side, initialized
+// as fresh bytes, are cleared to two colours and read back. In the same
+// submit, a third placed over the first's bytes after the first's last use
+// (texture_init before the barrier that orders it after that copy) is
+// cleared and read back, and each readback holds its own colour. The heap's
+// textures go before it.
+@(test)
+test_texture_place :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	desc := Texture_Desc{width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}}
+	size, align, err := texture_size_align(&d, desc)
+	if !testing.expect_value(t, err, Error.None) do return
+	testing.expectf(t, size >= W * H * 4 && align > 0 && align & (align - 1) == 0, "size %d, alignment %d", size, align)
+	second := (size + align - 1) &~ (align - 1)
+	heap, herr := heap_create(&d, second + size)
+	if !testing.expect_value(t, herr, Error.None) do return
+	a, aerr := texture_place(&d, desc, heap, 0)
+	b, berr := texture_place(&d, desc, heap, second)
+	if !testing.expect(t, aerr == .None && berr == .None) do return
+	ONE :: W * H * 4
+	read, rerr := slab_create(&d, .Cpu_Read, 3 * ONE)
+	if !testing.expect_value(t, rerr, Error.None) do return
+	defer slab_destroy(&d, read)
+	r: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	clear_to :: proc(r: ^Recorder, tex: Texture, colour: [4]f32) {
+		pass := Pass{}
+		pass.colors[0] = {texture = tex, load = .Clear, clear = colour}
+		pass_begin(r, pass)
+		pass_end(r)
+	}
+
+	begin(&r)
+	texture_init(&r, a)
+	texture_init(&r, b)
+	barrier(&r, {}, {.Color_Output})
+	clear_to(&r, a, {1, 0, 0, 1})
+	clear_to(&r, b, {0, 0, 1, 1})
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, a, slab_gpu(&d, read))
+	copy_texture_to_buffer(&r, b, slab_gpu(&d, read) + ONE)
+	c, cerr := texture_place(&d, desc, heap, 0)
+	if !testing.expect_value(t, cerr, Error.None) do return
+	texture_init(&r, c)
+	barrier(&r, {.Copy}, {.Color_Output})
+	clear_to(&r, c, {0, 1, 0, 1})
+	barrier(&r, {.Color_Output}, {.Copy})
+	copy_texture_to_buffer(&r, c, slab_gpu(&d, read) + 2 * ONE)
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+
+	got := slab_cpu(&d, read)
+	for want, k in ([3][4]u8{{255, 0, 0, 255}, {0, 0, 255, 255}, {0, 255, 0, 255}}) {
+		wrong := 0
+		for i in 0 ..< W * H do if ([4]u8{got[k * ONE + 4 * i], got[k * ONE + 4 * i + 1], got[k * ONE + 4 * i + 2], got[k * ONE + 4 * i + 3]}) != want do wrong += 1
+		testing.expectf(t, wrong == 0, "readback %d: %d of %d pixels aren't %v", k, wrong, W * H, want)
+	}
+	texture_destroy(&d, c)
+	texture_destroy(&d, a)
+	texture_destroy(&d, b)
+	heap_destroy(&d, heap)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
 // Timed passes' ticks: the GPU's clock at each one's start and end, read
 // once the submit is done. A pass drawing a large triangle a hundred times
 // over takes longer than one only clearing (at the median of 20 rounds), an

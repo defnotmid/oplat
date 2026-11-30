@@ -45,6 +45,8 @@ Gpu_Ptr :: distinct u64
 // texture table it is a 1x1 texture of zeros (GPU_LAYOUT.md).
 Texture :: distinct u32
 Slab :: distinct u32
+// Memory for textures the caller places itself (heap_create).
+Heap :: distinct u32
 Graphics_Pipeline :: distinct u32
 Compute_Pipeline :: distinct u32
 Surface :: distinct u32
@@ -423,11 +425,13 @@ Texture_Row :: struct {
 	view_of:       Texture,
 	surface:       Surface_Image,
 	// Its memory: a range of a block of textures (block_take), as a slab's
-	// is of a block of slabs. span is 0 for a view, a surface's image and
-	// Metal's zeros, which have none of their own there.
+	// is of a block of slabs. span is 0 for a view, a surface's image,
+	// Metal's zeros and a placed texture, which have none of their own
+	// there; a placed one's block is its heap's.
 	block:         int,
 	range:         i32,
 	span:          int,
+	placed:        bool,
 	using backend: Texture_Backend,
 }
 
@@ -461,6 +465,9 @@ Block_Row :: struct {
 	// type its textures take; a slab's block holds slabs only.
 	images:        bool,
 	memory_type:   u32, // Vulkan's memory type index; 0 on Metal
+	// A caller's heap (heap_create), and the textures placed in it alive.
+	caller_heap:   bool,
+	placed:        int,
 	used:          int, // what its slabs or textures take
 	ranges:        Tlsf, // a shared block's (tlsf.odin)
 	using backend: Block_Backend,
@@ -611,7 +618,9 @@ device_destroy :: proc(d: ^Device) {
 	d^ = {}
 }
 
-texture_create :: proc(d: ^Device, desc: Texture_Desc) -> (Texture, Error) {
+// A texture description checked, with levels and samples of 0 made 1.
+@(private)
+texture_desc :: proc(desc: Texture_Desc) -> Texture_Desc {
 	assert(desc.width > 0 && desc.height > 0 && desc.format != .Invalid)
 	assert(desc.format not_in FORMATS_BC, "BC formats aren't implemented yet")
 	// Every device stores RGBA8_Unorm; BGRA8_Unorm storage is optional on Vulkan.
@@ -624,6 +633,12 @@ texture_create :: proc(d: ^Device, desc: Texture_Desc) -> (Texture, Error) {
 	assert(desc.samples == 1 || desc.samples == 4, "textures have 1 or 4 samples")
 	assert(desc.samples == 1 || (desc.usage <= {.Color_Target, .Depth_Target} && desc.usage != {} && desc.levels == 1), "a multisampled texture is a target only, with one level")
 	assert(desc.layers == 0 || (desc.format != .D32_Float && desc.samples == 1 && .Storage not_in desc.usage), "arrays are one-sample colour textures, not storage")
+	return desc
+}
+
+texture_create :: proc(d: ^Device, desc: Texture_Desc) -> (Texture, Error) {
+	desc := desc
+	desc = texture_desc(desc)
 	sync.guard(&d.mutex)
 	slot, h, ok := slots_take(&d.texture_slots)
 	if !ok do return 0, .Full
@@ -637,6 +652,74 @@ texture_create :: proc(d: ^Device, desc: Texture_Desc) -> (Texture, Error) {
 	}
 	if desc.usage & {.Sampled, .Storage} != {} do _table_set(d, slot, row)
 	return Texture(h), .None
+}
+
+// A heap: one driver allocation of at least `size` bytes, in the device's
+// texture memory type, for textures the caller places in it itself
+// (texture_place): which bytes hold what, and when bytes are used again, is
+// the caller's. The caller destroys its textures first, then waits for every
+// point that used it before heap_destroy.
+heap_create :: proc(d: ^Device, size: int) -> (Heap, Error) {
+	assert(size > 0)
+	sync.guard(&d.mutex)
+	types := _texture_types(d)
+	if types == 0 do return 0, .Missing_Feature
+	block, err := block_new(d, .Gpu_Only, (size + SLAB_ALIGN - 1) &~ (SLAB_ALIGN - 1), true, true, types)
+	if err != .None do return 0, err
+	d.blocks[block].caller_heap = true
+	return Heap(u32(block) | u32(d.block_slots.gen[block]) << 16), .None
+}
+
+heap_destroy :: proc(d: ^Device, h: Heap) {
+	sync.guard(&d.mutex)
+	block := slots_check(&d.block_slots, u32(h))
+	assert(d.blocks[block].caller_heap && d.blocks[block].placed == 0, "a heap's textures are destroyed before it")
+	block_free(d, block)
+}
+
+// The bytes a texture of `desc` takes in a heap, and the alignment of its
+// offset there. .Missing_Feature: the device can't make it, or wants it in
+// memory of its own, so it can't be placed.
+texture_size_align :: proc(d: ^Device, desc: Texture_Desc) -> (size, align: int, err: Error) {
+	return _texture_size_align(d, texture_desc(desc))
+}
+
+// A texture at `offset` in `heap`, a multiple of its alignment there
+// (texture_size_align), its bytes inside the heap. Its contents are undefined
+// until texture_init, which every placed texture needs before its first
+// use, and again before its first use after another texture used its bytes.
+texture_place :: proc(d: ^Device, desc: Texture_Desc, heap: Heap, offset: int) -> (Texture, Error) {
+	desc := desc
+	desc = texture_desc(desc)
+	sync.guard(&d.mutex)
+	block := slots_check(&d.block_slots, u32(heap))
+	assert(d.blocks[block].caller_heap, "texture_place takes a heap")
+	slot, h, ok := slots_take(&d.texture_slots)
+	if !ok do return 0, .Full
+	row := &d.textures[slot]
+	row^ = {width = desc.width, height = desc.height, format = desc.format, usage = desc.usage, levels = desc.levels, samples = desc.samples, layers = desc.layers, block = block, placed = true}
+	if err := _texture_place(d, row, desc, &d.blocks[block], offset); err != .None {
+		_texture_destroy(d, row)
+		slots_give(&d.texture_slots, slot)
+		return 0, err
+	}
+	d.blocks[block].placed += 1
+	if desc.usage & {.Sampled, .Storage} != {} do _table_set(d, slot, row)
+	return Texture(h), .None
+}
+
+// Discards a placed texture's contents and readies it for use, before its
+// first use and before its first after another texture used its bytes. It
+// goes before the barrier that orders that use after the earlier work on
+// those bytes: on Vulkan that barrier changes its layout with its own stages
+// (with none before it, the next pass, dispatch or copy does, after
+// nothing); on Metal there is nothing to do.
+texture_init :: proc(r: ^Recorder, t: Texture) {
+	assert(!r.in_pass)
+	d := r.device
+	slot := slots_check(&d.texture_slots, u32(t))
+	assert(d.textures[slot].placed, "texture_init is for placed textures")
+	_texture_init(r, slot)
 }
 
 // A view of one mip level of a sampled texture, every layer, in a table slot
@@ -672,6 +755,7 @@ texture_destroy :: proc(d: ^Device, t: Texture) {
 	if row.usage & {.Sampled, .Storage} != {} do _table_set(d, slot, &d.textures[0])
 	_texture_destroy(d, row)
 	if row.span > 0 do block_give(d, row.block, row.range, row.span)
+	if row.placed do d.blocks[row.block].placed -= 1
 	row^ = {}
 	slots_give(&d.texture_slots, slot)
 }

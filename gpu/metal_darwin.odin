@@ -347,16 +347,17 @@ _device_destroy :: proc(d: ^Device) {
 	if d.mtl != nil do d.mtl->release()
 }
 
-_texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Error {
+// A texture of `desc` in a heap: private and untracked. The caller releases it.
+@(private = "file")
+texture_descriptor :: proc(desc: Texture_Desc) -> ^MTL.TextureDescriptor {
 	td := MTL.TextureDescriptor.alloc()->init()
-	defer td->release()
-	td->setTextureType(._2DMultisample if row.samples > 1 else ._2DArray if row.layers > 0 else ._2D)
-	td->setSampleCount(NS.UInteger(row.samples))
-	td->setArrayLength(NS.UInteger(max(row.layers, 1)))
+	td->setTextureType(._2DMultisample if desc.samples > 1 else ._2DArray if desc.layers > 0 else ._2D)
+	td->setSampleCount(NS.UInteger(desc.samples))
+	td->setArrayLength(NS.UInteger(max(desc.layers, 1)))
 	td->setPixelFormat(MTL_FORMAT[desc.format])
 	td->setWidth(NS.UInteger(desc.width))
 	td->setHeight(NS.UInteger(desc.height))
-	td->setMipmapLevelCount(NS.UInteger(row.levels))
+	td->setMipmapLevelCount(NS.UInteger(desc.levels))
 	usage := MTL.TextureUsage{}
 	if .Color_Target in desc.usage || .Depth_Target in desc.usage do usage += {.RenderTarget}
 	if .Sampled in desc.usage do usage += {.ShaderRead}
@@ -365,6 +366,12 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 	td->setUsage(usage)
 	td->setStorageMode(.Private)
 	td->setHazardTrackingMode(.Untracked)
+	return td
+}
+
+_texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Error {
+	td := texture_descriptor(desc)
+	defer td->release()
 	// Its memory is a range of a block of textures (a placement heap, which
 	// is resident), at the texture's alignment.
 	sa := d.mtl->heapTextureSizeAndAlignWithDescriptor(td)
@@ -375,6 +382,32 @@ _texture_create :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc) -> Er
 	row.texture = d.blocks[block].heap->newTextureWithDescriptor(td, NS.UInteger(offset))
 	return .None if row.texture != nil else .Out_Of_Memory
 }
+
+// Every texture goes in any heap: one memory type.
+_texture_types :: proc(d: ^Device) -> u32 {
+	return 1
+}
+
+_texture_size_align :: proc(d: ^Device, desc: Texture_Desc) -> (size, align: int, err: Error) {
+	td := texture_descriptor(desc)
+	defer td->release()
+	sa := d.mtl->heapTextureSizeAndAlignWithDescriptor(td)
+	return int(sa.size), int(sa.align), .None
+}
+
+// In a heap's placement heap, resident with it, at the caller's offset.
+_texture_place :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc, heap: ^Block_Row, offset: int) -> Error {
+	td := texture_descriptor(desc)
+	defer td->release()
+	sa := d.mtl->heapTextureSizeAndAlignWithDescriptor(td)
+	assert(offset >= 0 && offset % int(sa.align) == 0 && offset + int(sa.size) <= heap.size, "a placed texture is at its alignment, inside its heap")
+	row.texture = heap.heap->newTextureWithDescriptor(td, NS.UInteger(offset))
+	return .None if row.texture != nil else .Out_Of_Memory
+}
+
+// Metal has no layouts: a placed texture's contents are undefined until
+// written, and the caller's barriers order it after the bytes' earlier use.
+_texture_init :: proc(r: ^Recorder, slot: int) {}
 
 // A view of one level of `of`, every layer. It shares `of`'s memory, in a
 // resident heap, but Metal's shader validation counts a view of a heap's
@@ -390,9 +423,10 @@ _texture_view :: proc(d: ^Device, row: ^Texture_Row, of: ^Texture_Row, level: u3
 
 _texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
 	if row.texture == nil do return
-	// A texture placed in a heap is resident with it; a view, or a texture
-	// with no block range (the zeros), is resident by itself.
-	if row.view_of != 0 || row.span == 0 {
+	// A texture in a block or a heap is resident with it; a view, or a
+	// texture with no block range and no heap (the zeros), is resident by
+	// itself.
+	if row.view_of != 0 || (row.span == 0 && !row.placed) {
 		d.residency->removeAllocation((^MTL.Allocation)(row.texture))
 		d.residency->commit()
 	}
