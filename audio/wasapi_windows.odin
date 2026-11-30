@@ -182,6 +182,7 @@ WASAPI_State :: struct {
 	channels:            u32,
 	buffer_ms:           u32,
 	last_latency_frames: int,
+	last_padding:        int,
 	underruns:           int,
 	gain_target:         f32,
 	gain_cur:            f32,
@@ -219,6 +220,18 @@ wasapi_underruns :: proc(s: Stream) -> int {
 }
 
 @(private)
+wasapi_last_padding :: proc(s: Stream) -> int {
+	slot := resolve_slot(s)
+	if slot == nil || slot.backend.state == nil {
+		return 0
+	}
+	state := slot.backend.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	return state.last_padding
+}
+
+@(private)
 hns_to_frames :: proc "contextless" (hns: i64, sample_rate: u32) -> int {
 	if hns <= 0 || sample_rate == 0 {
 		return 0
@@ -227,7 +240,7 @@ hns_to_frames :: proc "contextless" (hns: i64, sample_rate: u32) -> int {
 }
 
 // wasapi_fill_buffer reads up to want_frames from state.ring into dst with
-// the 5 ms gain ramp. Caller holds state.mu.
+// the 5 ms gain ramp, zero-padding any tail. Caller holds state.mu.
 @(private)
 wasapi_fill_buffer :: proc(state: ^WASAPI_State, dst: [^]f32, want_frames: int) -> int {
 	return ring_take_scaled(
@@ -457,14 +470,18 @@ wasapi_thread_proc :: proc(data: rawptr) {
 			avail := int(buf_frames) - int(padding)
 
 			sync.mutex_lock(&state.mu)
+			state.last_padding = int(padding)
 			state.in_flight_frames = max(state.in_flight_frames - consumed, 0)
 			ring_avail := state.ring_frames
+			if ring_avail == 0 && state.in_flight_frames == 0 {
+				had_fill = false
+			}
 			if had_fill && padding == 0 && ring_avail > 0 {
 				state.underruns += 1
 			}
 			sync.mutex_unlock(&state.mu)
 
-			want := min(avail, ring_avail) if ring_avail > 0 else (avail if padding == 0 else 0)
+			want := min(avail, ring_avail)
 			if want > 0 {
 				data_ptr: [^]u8
 				if render->GetBuffer(u32(want), &data_ptr) < 0 || data_ptr == nil {
