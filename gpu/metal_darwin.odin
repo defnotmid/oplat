@@ -13,7 +13,9 @@
 //   pointers never are, so a barrier is the caller's:
 //   each encoder updates a fence of its own when done, and every encoder
 //   after a barrier waits for the fences of the encoders between the barrier
-//   before and it. Each submit ends with an empty encoder that waits for all
+//   before and it: a pass at its fragment stage, and at its vertex stage only
+//   for what the last barrier naming Vertex waited for, so on a tile GPU a
+//   pass's vertex work overlaps the fragment work before it. Each submit ends with an empty encoder that waits for all
 //   of its command buffer's fences and for the submit before's tail, then
 //   updates a tail fence of its own; across command buffers a barrier waits
 //   for the last tail submitted before it was recorded, on the GPU, not for
@@ -108,6 +110,13 @@ Recorder_Backend :: struct {
 	wait_to:   int,
 	tail:      ^MTL.Fence,
 	tail_wait: ^MTL.Fence,
+	// What a pass's vertex stage waits for: the fences (and tail) the last
+	// barrier naming Vertex waited for, which follow everything before them.
+	// Its fragment stage waits for fences[wait_from:wait_to], so a pass's
+	// vertex work can overlap the passes before it.
+	v_from:    int,
+	v_to:      int,
+	v_tail:    ^MTL.Fence,
 	// Every tail fence this command buffer waits for, kept from reuse until
 	// its point is done: a recorder that waited for one tail and then a
 	// newer one still waits for both.
@@ -592,6 +601,7 @@ _begin :: proc(r: ^Recorder) {
 	r.cmd->retain()
 	r.used, r.epoch, r.wait_from, r.wait_to = 0, 0, 0, 0
 	r.tail, r.tail_wait = nil, nil
+	r.v_from, r.v_to, r.v_tail = 0, 0, nil
 	clear(&r.tails)
 }
 
@@ -707,10 +717,13 @@ _pass_begin :: proc(r: ^Recorder, pass: Pass) {
 	}
 	r.render = r.cmd->renderCommandEncoderWithDescriptor(rpd)
 	r.render->retain()
-	// Both stages: a pass with no draws still loads, clears and stores its
-	// targets, which a vertex-stage wait wouldn't hold back.
-	for f in r.fences[r.wait_from:r.wait_to] do r.render->waitForFence(f, {.StageVertex, .StageFragment})
-	if r.tail_wait != nil do r.render->waitForFence(r.tail_wait, {.StageVertex, .StageFragment})
+	// The fragment stage, where a pass loads, draws and stores its targets,
+	// waits for the last barrier's fences; the vertex stage only for the last
+	// barrier naming Vertex's.
+	for f in r.fences[r.wait_from:r.wait_to] do r.render->waitForFence(f, {.StageFragment})
+	if r.tail_wait != nil do r.render->waitForFence(r.tail_wait, {.StageFragment})
+	for f in r.fences[r.v_from:r.v_to] do r.render->waitForFence(f, {.StageVertex})
+	if r.v_tail != nil do r.render->waitForFence(r.v_tail, {.StageVertex})
 	MTL.RenderCommandEncoder_setVertexBuffer_offset_atIndex(r.render, d.tables, 0, 1)
 	MTL.RenderCommandEncoder_setFragmentBuffer(r.render, d.tables, 0, 1)
 	MTL.RenderCommandEncoder_setVertexBuffer_offset_atIndex(r.render, d.sampler_ids, 0, 2)
@@ -791,6 +804,7 @@ _barrier :: proc(r: ^Recorder, before, after: Stages) {
 		r.tail, r.tail_wait = d.tail, d.tail
 		append(&r.tails, d.tail)
 	}
+	if .Vertex in after do r.v_from, r.v_to, r.v_tail = r.wait_from, r.wait_to, r.tail_wait
 }
 
 _copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Block_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
