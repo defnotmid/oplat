@@ -4,6 +4,7 @@ import "core:fmt"
 import "core:log"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
@@ -29,6 +30,107 @@ test_pipewire_volume_ramp :: proc(t: ^testing.T) {
 	g = copy_scaled_frames(&dst[0], &src[0], 240, 2, 0.0, 0.5, step)
 	testing.expect(t, abs(g - 0.5) < 1e-5, "ramp up to 0.5 must reach target")
 	testing.expect(t, abs(dst[len(dst) - 1] - 0.5) < 1e-5, "last frame must hold at target gain")
+}
+
+@(private)
+fill_ring_to_full :: proc(t: ^testing.T, s: Stream, chunk_frames: int) {
+	buf := make([]f32, chunk_frames * 2, context.temp_allocator)
+	for i := 0; i < 64; i += 1 {
+		n, err := push(s, buf)
+		testing.expect_value(t, err, Error.None)
+		if n == 0 {
+			return
+		}
+	}
+	testing.expect(t, false, "ring did not fill within 64 pushes")
+}
+
+@(private)
+check_queued_ge_ring :: proc(t: ^testing.T, s: Stream, label: string) {
+	slot := resolve_slot(s)
+	testing.expect(t, slot != nil, label)
+	if slot == nil || slot.backend.state == nil {
+		return
+	}
+	st := slot.backend.state
+	sync.mutex_lock(&st.mu)
+	ring_q := st.ring_frames
+	sync.mutex_unlock(&st.mu)
+	q := queued_frames(s)
+	testing.expectf(t, q >= ring_q, "%s: queued_frames (%d) < ring_frames (%d)", label, q, ring_q)
+}
+
+@(test)
+test_pipewire_queued_frames_invariant :: proc(t: ^testing.T) {
+	s, err := open({sample_rate = 48000, channels = 2, buffer_ms = 50})
+	if err == .Library_Missing || err == .Open_Failed {
+		log.infof("skipping PipeWire queued_frames test: %v", err)
+		return
+	}
+	testing.expect_value(t, err, Error.None)
+	defer {
+		close(s)
+		shutdown()
+	}
+
+	slot := resolve_slot(s)
+	testing.expect(t, slot != nil && slot.backend.state != nil, "stream state must exist")
+	if slot == nil || slot.backend.state == nil {
+		return
+	}
+	st := slot.backend.state
+	cap_frames := st.cap_frames
+	testing.expect_value(t, cap_frames, 2400)
+
+	// 1. Before STREAMING (immediately on open): fill the ring and check queued_frames >= cap_frames.
+	fill_ring_to_full(t, s, 512)
+	check_queued_ge_ring(t, s, "before_streaming")
+	testing.expectf(t, queued_frames(s) >= cap_frames, "before_streaming: queued_frames=%d want >= %d", queued_frames(s), cap_frames)
+
+	// Drain initial fill, then wait until STREAMING and let silent quanta pass before refilling.
+	clear(s)
+	testing.expect_value(t, queued_frames(s), 0)
+	for i := 0; i < 100; i += 1 {
+		sync.mutex_lock(&st.mu)
+		streaming := st.pw_state == PW_STREAM_STATE_STREAMING
+		sync.mutex_unlock(&st.mu)
+		if streaming {
+			break
+		}
+		time.sleep(2 * time.Millisecond)
+	}
+	time.sleep(25 * time.Millisecond)
+	check_queued_ge_ring(t, s, "streaming_idle")
+
+	// 2. While streaming across multiple refills: queued_frames >= cap_frames when full.
+	for round := 0; round < 3; round += 1 {
+		fill_ring_to_full(t, s, 512)
+		check_queued_ge_ring(t, s, "streaming_full")
+		testing.expectf(t, queued_frames(s) >= cap_frames, "streaming round %d: queued_frames=%d want >= %d", round, queued_frames(s), cap_frames)
+		time.sleep(15 * time.Millisecond)
+		check_queued_ge_ring(t, s, "streaming_draining")
+	}
+
+	// 3. While paused: fill ring and check queued_frames >= cap_frames.
+	testing.expect(t, set_paused(s, true), "set_paused(true) must succeed")
+	time.sleep(15 * time.Millisecond)
+	fill_ring_to_full(t, s, 512)
+	check_queued_ge_ring(t, s, "paused_full")
+	testing.expectf(t, queued_frames(s) >= cap_frames, "paused_full: queued_frames=%d want >= %d", queued_frames(s), cap_frames)
+
+	// 4. After clear: queued_frames resets to 0.
+	clear(s)
+	testing.expect_value(t, queued_frames(s), 0)
+
+	// 5. After pushing one quantum and draining: queued_frames reaches 0.
+	testing.expect(t, set_paused(s, false), "set_paused(false) must succeed")
+	burst: [512 * 2]f32
+	n, perr := push(s, burst[:])
+	testing.expect_value(t, perr, Error.None)
+	testing.expect_value(t, n, 512)
+	testing.expectf(t, queued_frames(s) >= 512, "after burst queued_frames=%d want >= 512", queued_frames(s))
+	drain(s)
+	testing.expect_value(t, queued_frames(s), 0)
 }
 
 @(private)

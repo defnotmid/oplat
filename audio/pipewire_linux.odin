@@ -161,7 +161,7 @@ Pw_Stream_Events :: struct {
 	io_changed:    rawptr,
 	param_changed: proc "c" (data: rawptr, id: u32, param: rawptr),
 	add_buffer:    rawptr,
-	remove_buffer: rawptr,
+	remove_buffer: proc "c" (data: rawptr, buffer: ^Pw_Buffer),
 	process:       proc "c" (data: rawptr),
 	drained:       proc "c" (data: rawptr),
 	command:       rawptr,
@@ -210,6 +210,8 @@ PipeWire_State :: struct {
 	read_pos:            int,
 	write_pos:           int,
 	ring_frames:         int,
+	in_flight_frames:    int,
+	clear_gen:           u32,
 	period_frames:       int,
 	sample_rate:         u32,
 	channels:            u32,
@@ -364,6 +366,59 @@ copy_scaled_frames :: proc "contextless" (dst, src: [^]f32, frames, ch: int, g_s
 	return g
 }
 
+#assert(size_of(rawptr) == 8)
+
+@(private)
+next_clear_gen :: proc "contextless" (gen: u32) -> u32 {
+	return 1 if gen == max(u32) else gen + 1
+}
+
+@(private)
+pack_pw_userdata :: proc "contextless" (gen: u32, frames: int) -> rawptr {
+	return rawptr(uintptr((u64(gen) << 32) | u64(u32(frames))))
+}
+
+// Reclaims frames attributed to a recycled or removed pw_buffer under state.mu.
+@(private)
+reclaim_pw_buffer :: proc(state: ^PipeWire_State, buf: ^Pw_Buffer) {
+	if buf == nil || buf.user_data == nil {
+		return
+	}
+	raw := u64(uintptr(buf.user_data))
+	buf.user_data = nil
+	gen := u32(raw >> 32)
+	frames := int(u32(raw & 0xFFFF_FFFF))
+	if gen == state.clear_gen {
+		state.in_flight_frames = max(state.in_flight_frames - frames, 0)
+	}
+}
+
+// Reclaims frames attributed to a recycled or removed pw_buffer; acquires state.mu only if needed.
+@(private)
+reclaim_pw_buffer_if_tagged :: proc(state: ^PipeWire_State, buf: ^Pw_Buffer) {
+	if buf == nil || buf.user_data == nil {
+		return
+	}
+	sync.mutex_lock(&state.mu)
+	reclaim_pw_buffer(state, buf)
+	sync.mutex_unlock(&state.mu)
+}
+
+@(private)
+pw_on_remove_buffer :: proc "c" (data: rawptr, buffer: ^Pw_Buffer) {
+	if data == nil || buffer == nil {
+		return
+	}
+	context = runtime.default_context()
+	state := (^PipeWire_State)(data)
+	sync.mutex_lock(&state.mu)
+	reclaim_pw_buffer(state, buffer)
+	if state.ring_frames == 0 && state.in_flight_frames == 0 {
+		sync.cond_broadcast(&state.drain_cond)
+	}
+	sync.mutex_unlock(&state.mu)
+}
+
 @(private)
 pw_on_drained :: proc "c" (data: rawptr) {
 	if data == nil {
@@ -372,6 +427,8 @@ pw_on_drained :: proc "c" (data: rawptr) {
 	context = runtime.default_context()
 	state := (^PipeWire_State)(data)
 	sync.mutex_lock(&state.mu)
+	state.in_flight_frames = 0
+	state.clear_gen = next_clear_gen(state.clear_gen)
 	state.draining = false
 	sync.cond_broadcast(&state.drain_cond)
 	sync.mutex_unlock(&state.mu)
@@ -389,12 +446,14 @@ pw_on_process :: proc "c" (data: rawptr) {
 		return
 	}
 	if buf.buffer == nil || buf.buffer.n_datas == 0 || buf.buffer.datas == nil {
+		reclaim_pw_buffer_if_tagged(state, buf)
 		buf.size = 0
 		_ = g_pw.pw_stream_queue_buf(state.stream, buf)
 		return
 	}
 	d := buf.buffer.datas
 	if d.data == nil || d.chunk == nil {
+		reclaim_pw_buffer_if_tagged(state, buf)
 		buf.size = 0
 		_ = g_pw.pw_stream_queue_buf(state.stream, buf)
 		return
@@ -404,6 +463,7 @@ pw_on_process :: proc "c" (data: rawptr) {
 	stride := ch * size_of(f32)
 	max_frames := int(d.maxsize) / stride
 	if max_frames <= 0 {
+		reclaim_pw_buffer_if_tagged(state, buf)
 		d.chunk.offset = 0
 		d.chunk.size = 0
 		d.chunk.stride = i32(stride)
@@ -420,6 +480,7 @@ pw_on_process :: proc "c" (data: rawptr) {
 
 	dst := ([^]f32)(d.data)
 	sync.mutex_lock(&state.mu)
+	reclaim_pw_buffer(state, buf)
 	target_gain := state.gain_target
 	cur_gain := state.gain_cur
 	taken := min(state.ring_frames, want_frames)
@@ -442,6 +503,8 @@ pw_on_process :: proc "c" (data: rawptr) {
 		}
 		state.read_pos = (state.read_pos + taken) % state.cap_frames
 		state.ring_frames -= taken
+		state.in_flight_frames += taken
+		buf.user_data = pack_pw_userdata(state.clear_gen, taken)
 	} else if cur_gain != target_gain {
 		ramp_step := f32(1.0) / f32(max(int(state.sample_rate) * VOLUME_RAMP_MS / 1000, 1))
 		diff := target_gain - cur_gain
@@ -461,7 +524,7 @@ pw_on_process :: proc "c" (data: rawptr) {
 	if taken > 0 {
 		sync.cond_broadcast(&state.space_cond)
 	}
-	if state.ring_frames == 0 {
+	if state.ring_frames == 0 && state.in_flight_frames == 0 {
 		sync.cond_broadcast(&state.drain_cond)
 	}
 	sync.mutex_unlock(&state.mu)
@@ -470,7 +533,7 @@ pw_on_process :: proc "c" (data: rawptr) {
 	d.chunk.stride = i32(stride)
 	d.chunk.size = u32(want_frames * stride)
 	d.chunk.flags = 0
-	buf.size = u64(taken)
+	buf.size = u64(want_frames)
 	_ = g_pw.pw_stream_queue_buf(state.stream, buf)
 }
 
@@ -517,6 +580,7 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 	state.period_frames = period_frames
 	state.sample_rate = desc.sample_rate
 	state.channels = desc.channels
+	state.clear_gen = 1
 	state.gain_target = 1.0
 	state.gain_cur = 1.0
 
@@ -536,6 +600,7 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 		version       = PW_VERSION_STREAM_EVENTS,
 		state_changed = pw_on_state_changed,
 		param_changed = pw_on_param_changed,
+		remove_buffer = pw_on_remove_buffer,
 		process       = pw_on_process,
 		drained       = pw_on_drained,
 	}
@@ -682,18 +747,8 @@ backend_queued_frames :: proc(b: ^Backend_Stream) -> int {
 	}
 	state := b.state
 	sync.mutex_lock(&state.mu)
-	ring_q := state.ring_frames
-	active := !state.closing && !state.failed && !state.paused && state.pw_state == PW_STREAM_STATE_STREAMING
-	sync.mutex_unlock(&state.mu)
-
-	total := ring_q
-	if active {
-		pw_t: Pw_Time
-		if g_pw.pw_stream_get_time_n(state.stream, &pw_t, size_of(Pw_Time)) == 0 {
-			total += int(pw_t.queued)
-		}
-	}
-	return max(total, 0)
+	defer sync.mutex_unlock(&state.mu)
+	return max(state.ring_frames + state.in_flight_frames, 0)
 }
 
 @(private)
@@ -752,6 +807,8 @@ backend_clear :: proc(b: ^Backend_Stream) {
 	state.read_pos = 0
 	state.write_pos = 0
 	state.ring_frames = 0
+	state.in_flight_frames = 0
+	state.clear_gen = next_clear_gen(state.clear_gen)
 	state.draining = false
 	sync.cond_broadcast(&state.space_cond)
 	sync.cond_broadcast(&state.drain_cond)
