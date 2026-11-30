@@ -293,6 +293,41 @@ copy_scaled_frames :: proc "contextless" (dst, src: [^]f32, frames, ch: int, g_s
 	return g
 }
 
+// ring_take_scaled reads up to want_frames from ring into dst with the 5 ms
+// gain ramp, zero-padding any tail and advancing gain_cur across it.
+@(private)
+ring_take_scaled :: proc(
+	dst: [^]f32,
+	ring: []f32,
+	cap_frames: int,
+	read_pos: ^int,
+	ring_frames: ^int,
+	ch: int,
+	want_frames: int,
+	sample_rate: u32,
+	gain_cur: ^f32,
+	gain_target: f32,
+) -> int {
+	step := volume_ramp_step(sample_rate)
+	taken := min(ring_frames^, want_frames)
+	if taken > 0 {
+		first := min(taken, cap_frames - read_pos^)
+		cur := copy_scaled_frames(dst, &ring[read_pos^ * ch], first, ch, gain_cur^, gain_target, step)
+		if taken > first {
+			cur = copy_scaled_frames(&dst[first * ch], &ring[0], taken - first, ch, cur, gain_target, step)
+		}
+		gain_cur^ = cur
+		read_pos^ = (read_pos^ + taken) % cap_frames
+		ring_frames^ -= taken
+	}
+	rem := want_frames - taken
+	if rem > 0 {
+		mem.zero(&dst[taken * ch], rem * ch * size_of(f32))
+		gain_cur^ = advance_gain(gain_cur^, gain_target, step, rem)
+	}
+	return taken
+}
+
 // shutdown closes all open streams and unloads the underlying audio library.
 shutdown :: proc() {
 	for i := 1; i < MAX_STREAMS; i += 1 {

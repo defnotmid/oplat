@@ -342,25 +342,18 @@ pw_on_param_changed :: proc "c" (data: rawptr, id: u32, param: rawptr) {
 // the 5 ms gain ramp, zero-padding any tail. Caller holds state.mu.
 @(private)
 pipewire_fill_buffer :: proc(state: ^PipeWire_State, dst: [^]f32, want_frames: int) -> int {
-	ch := int(state.channels)
-	step := volume_ramp_step(state.sample_rate)
-	taken := min(state.ring_frames, want_frames)
-	if taken > 0 {
-		first := min(taken, state.cap_frames - state.read_pos)
-		cur := copy_scaled_frames(dst, &state.ring[state.read_pos * ch], first, ch, state.gain_cur, state.gain_target, step)
-		if taken > first {
-			cur = copy_scaled_frames(&dst[first * ch], &state.ring[0], taken - first, ch, cur, state.gain_target, step)
-		}
-		state.gain_cur = cur
-		state.read_pos = (state.read_pos + taken) % state.cap_frames
-		state.ring_frames -= taken
-	}
-	rem := want_frames - taken
-	if rem > 0 {
-		mem.zero(&dst[taken * ch], rem * ch * size_of(f32))
-		state.gain_cur = advance_gain(state.gain_cur, state.gain_target, step, rem)
-	}
-	return taken
+	return ring_take_scaled(
+		dst,
+		state.ring,
+		state.cap_frames,
+		&state.read_pos,
+		&state.ring_frames,
+		int(state.channels),
+		want_frames,
+		state.sample_rate,
+		&state.gain_cur,
+		state.gain_target,
+	)
 }
 
 #assert(size_of(rawptr) == 8)

@@ -4,7 +4,12 @@ package audio
 // (mmdeviceapi.h, audioclient.h, mmreg.h): shared mode, event-driven,
 // f32 interleaved with AUTOCONVERTPCM | SRC_DEFAULT_QUALITY.
 
+import "base:runtime"
+import "core:mem"
+import "core:sync"
 import win "core:sys/windows"
+import "core:thread"
+import "core:time"
 
 @(private)
 E_RENDER :: u32(0)
@@ -18,6 +23,8 @@ AUDCLNT_STREAMFLAGS_EVENTCALLBACK :: win.DWORD(0x00040000)
 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY :: win.DWORD(0x08000000)
 @(private)
 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM :: win.DWORD(0x80000000)
+@(private)
+AUDCLNT_BUFFERFLAGS_SILENT :: win.DWORD(0x2)
 @(private)
 RPC_E_CHANGED_MODE :: win.HRESULT(-2147417850) // 0x80010106
 @(private)
@@ -124,16 +131,63 @@ IAudioRenderClient_VTable :: struct {
 }
 
 @(private)
+WASAPI_State :: struct {
+	ring:                []f32,
+	cap_frames:          int,
+	read_pos:            int,
+	write_pos:           int,
+	ring_frames:         int,
+	in_flight_frames:    int,
+	sample_rate:         u32,
+	channels:            u32,
+	last_latency_frames: int,
+	gain_target:         f32,
+	gain_cur:            f32,
+	mu:                  sync.Mutex,
+	space_cond:          sync.Cond,
+	drain_cond:          sync.Cond,
+	init_cond:           sync.Cond,
+	op_cond:             sync.Cond,
+	init_done:           bool,
+	init_err:            Error,
+	paused:              bool,
+	closing:             bool,
+	failed:              bool,
+	clear_req:           bool,
+	pause_dirty:         bool,
+	wake_event:          win.HANDLE,
+	worker:              ^thread.Thread,
+}
+
+@(private)
 Backend_Stream :: struct {
-	client:         ^IAudioClient,
-	render:         ^IAudioRenderClient,
-	event:          win.HANDLE,
-	buffer_frames:  u32,
-	sample_rate:    u32,
-	gain_target:    f32,
-	gain_cur:       f32,
-	paused:         bool,
-	co_initialized: bool,
+	state: ^WASAPI_State,
+}
+
+@(private)
+hns_to_frames :: proc "contextless" (hns: i64, sample_rate: u32) -> int {
+	if hns <= 0 || sample_rate == 0 {
+		return 0
+	}
+	return int((i128(hns) * i128(sample_rate) + 5_000_000) / 10_000_000)
+}
+
+// wasapi_fill_buffer reads up to want_frames from state.ring into dst with
+// the 5 ms gain ramp, zero-padding any tail. Caller holds state.mu.
+@(private)
+wasapi_fill_buffer :: proc(state: ^WASAPI_State, dst: [^]f32, want_frames: int) -> int {
+	return ring_take_scaled(
+		dst,
+		state.ring,
+		state.cap_frames,
+		&state.read_pos,
+		&state.ring_frames,
+		int(state.channels),
+		want_frames,
+		state.sample_rate,
+		&state.gain_cur,
+		state.gain_target,
+	)
 }
 
 @(private)
@@ -165,259 +219,510 @@ make_wave_format :: proc(sample_rate, ch: u32) -> WAVEFORMATEXTENSIBLE {
 }
 
 @(private)
-backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
+wasapi_finish_init :: proc(state: ^WASAPI_State, err: Error) {
+	sync.mutex_lock(&state.mu)
+	state.init_err = err
+	state.init_done = true
+	if err != .None {
+		state.failed = true
+	}
+	sync.cond_broadcast(&state.init_cond)
+	sync.mutex_unlock(&state.mu)
+}
+
+@(private)
+wasapi_thread_proc :: proc(data: rawptr) {
+	if data == nil {
+		return
+	}
+	context = runtime.default_context()
+	state := (^WASAPI_State)(data)
+
 	hr := win.CoInitializeEx(nil, .MULTITHREADED)
 	co_init := false
 	if hr >= 0 {
 		co_init = true
 	} else if hr != RPC_E_CHANGED_MODE {
-		return {}, .Open_Failed
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
-
-	succeeded := false
-	defer if !succeeded && co_init {
+	defer if co_init {
 		win.CoUninitialize()
 	}
 
 	enumerator: ^IMMDeviceEnumerator
 	hr = win.CoCreateInstance(&CLSID_MMDeviceEnumerator, nil, win.CLSCTX_ALL, &IID_IMMDeviceEnumerator, (^rawptr)(&enumerator))
 	if hr < 0 || enumerator == nil {
-		return {}, .Open_Failed
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
 	defer enumerator->Release()
 
 	device: ^IMMDevice
 	hr = enumerator->GetDefaultAudioEndpoint(E_RENDER, E_CONSOLE, &device)
 	if hr < 0 || device == nil {
-		return {}, .Open_Failed
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
 	defer device->Release()
 
 	client: ^IAudioClient
 	hr = device->Activate(&IID_IAudioClient, win.CLSCTX_ALL, nil, (^rawptr)(&client))
 	if hr < 0 || client == nil {
-		return {}, .Open_Failed
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
-	defer if !succeeded {
-		client->Release()
-	}
+	defer client->Release()
 
-	wfx := make_wave_format(desc.sample_rate, desc.channels)
+	default_period, min_period: i64
+	if client->GetDevicePeriod(&default_period, &min_period) < 0 || default_period <= 0 {
+		default_period = 100_000 // 10 ms fallback
+	}
+	hns_buf := max(default_period * 2, i64(20 * 10_000))
+
+	wfx := make_wave_format(state.sample_rate, state.channels)
 	flags := AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
-	duration_100ns := i64(desc.buffer_ms) * 10_000
-	hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, duration_100ns, 0, &wfx.Format, nil)
+	hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, hns_buf, 0, &wfx.Format, nil)
 	if hr < 0 {
-		return {}, .Open_Failed
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
 
 	buf_frames: u32
 	hr = client->GetBufferSize(&buf_frames)
 	if hr < 0 || buf_frames == 0 {
-		return {}, .Open_Failed
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
 
-	ev := win.CreateEventW(nil, false, false, nil)
-	if ev == nil {
-		return {}, .Open_Failed
+	audio_event := win.CreateEventW(nil, false, false, nil)
+	if audio_event == nil {
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
-	defer if !succeeded {
-		win.CloseHandle(ev)
-	}
+	defer win.CloseHandle(audio_event)
 
-	hr = client->SetEventHandle(ev)
+	hr = client->SetEventHandle(audio_event)
 	if hr < 0 {
-		return {}, .Open_Failed
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
 
 	render: ^IAudioRenderClient
 	hr = client->GetService(&IID_IAudioRenderClient, (^rawptr)(&render))
 	if hr < 0 || render == nil {
-		return {}, .Open_Failed
+		wasapi_finish_init(state, .Open_Failed)
+		return
 	}
-	defer if !succeeded {
-		render->Release()
+	defer render->Release()
+
+	hns_lat: i64
+	if client->GetStreamLatency(&hns_lat) >= 0 && hns_lat > 0 {
+		sync.mutex_lock(&state.mu)
+		state.last_latency_frames = hns_to_frames(hns_lat, state.sample_rate)
+		sync.mutex_unlock(&state.mu)
 	}
 
 	hr = client->Start()
 	if hr < 0 {
+		wasapi_finish_init(state, .Open_Failed)
+		return
+	}
+	defer _ = client->Stop()
+
+	wasapi_finish_init(state, .None)
+
+	handles := [2]win.HANDLE{audio_event, state.wake_event}
+	prev_padding := 0
+	for {
+		sync.mutex_lock(&state.mu)
+		closing := state.closing
+		do_clear := state.clear_req
+		do_pause := state.pause_dirty
+		paused := state.paused
+		sync.mutex_unlock(&state.mu)
+
+		if closing {
+			break
+		}
+		if do_clear {
+			_ = client->Stop()
+			_ = client->Reset()
+			if !paused {
+				_ = client->Start()
+			}
+			prev_padding = 0
+			sync.mutex_lock(&state.mu)
+			state.in_flight_frames = 0
+			state.clear_req = false
+			sync.cond_broadcast(&state.op_cond)
+			sync.cond_broadcast(&state.drain_cond)
+			sync.mutex_unlock(&state.mu)
+		}
+		if do_pause {
+			_ = client->Stop() if paused else client->Start()
+			sync.mutex_lock(&state.mu)
+			state.pause_dirty = false
+			sync.cond_broadcast(&state.op_cond)
+			sync.cond_broadcast(&state.drain_cond)
+			sync.mutex_unlock(&state.mu)
+		}
+
+		if !paused && !state.failed {
+			padding: u32
+			if client->GetCurrentPadding(&padding) < 0 {
+				sync.mutex_lock(&state.mu)
+				state.failed = true
+				sync.cond_broadcast(&state.space_cond)
+				sync.cond_broadcast(&state.drain_cond)
+				sync.cond_broadcast(&state.op_cond)
+				sync.mutex_unlock(&state.mu)
+				break
+			}
+			if client->GetStreamLatency(&hns_lat) >= 0 && hns_lat > 0 {
+				sync.mutex_lock(&state.mu)
+				state.last_latency_frames = hns_to_frames(hns_lat, state.sample_rate)
+				sync.mutex_unlock(&state.mu)
+			}
+
+			consumed := max(prev_padding - int(padding), 0)
+			avail := int(buf_frames) - int(padding)
+
+			sync.mutex_lock(&state.mu)
+			state.in_flight_frames = max(state.in_flight_frames - consumed, 0)
+			sync.mutex_unlock(&state.mu)
+
+			if avail > 0 {
+				data_ptr: [^]u8
+				if render->GetBuffer(u32(avail), &data_ptr) < 0 || data_ptr == nil {
+					sync.mutex_lock(&state.mu)
+					state.failed = true
+					sync.cond_broadcast(&state.space_cond)
+					sync.cond_broadcast(&state.drain_cond)
+					sync.cond_broadcast(&state.op_cond)
+					sync.mutex_unlock(&state.mu)
+					break
+				}
+				sync.mutex_lock(&state.mu)
+				taken := wasapi_fill_buffer(state, ([^]f32)(data_ptr), avail)
+				if taken > 0 {
+					state.in_flight_frames += taken
+					sync.cond_broadcast(&state.space_cond)
+				}
+				if state.ring_frames == 0 && state.in_flight_frames == 0 {
+					sync.cond_broadcast(&state.drain_cond)
+				}
+				sync.mutex_unlock(&state.mu)
+
+				buf_flags := AUDCLNT_BUFFERFLAGS_SILENT if taken == 0 else win.DWORD(0)
+				if render->ReleaseBuffer(u32(avail), buf_flags) < 0 {
+					sync.mutex_lock(&state.mu)
+					state.failed = true
+					sync.cond_broadcast(&state.space_cond)
+					sync.cond_broadcast(&state.drain_cond)
+					sync.cond_broadcast(&state.op_cond)
+					sync.mutex_unlock(&state.mu)
+					break
+				}
+				prev_padding = int(padding) + avail
+			} else {
+				prev_padding = int(padding)
+				sync.mutex_lock(&state.mu)
+				if state.ring_frames == 0 && state.in_flight_frames == 0 {
+					sync.cond_broadcast(&state.drain_cond)
+				}
+				sync.mutex_unlock(&state.mu)
+			}
+		}
+
+		_ = win.WaitForMultipleObjects(2, &handles[0], false, 50)
+	}
+}
+
+@(private)
+backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
+	req_frames := int((u64(desc.sample_rate) * u64(desc.buffer_ms)) / 1000)
+	cap_frames := max(req_frames, 256)
+
+	state := new(WASAPI_State)
+	if state == nil {
+		return {}, .Open_Failed
+	}
+	state.ring = make([]f32, cap_frames * int(desc.channels))
+	if state.ring == nil {
+		free(state)
+		return {}, .Open_Failed
+	}
+	state.cap_frames = cap_frames
+	state.sample_rate = desc.sample_rate
+	state.channels = desc.channels
+	state.gain_target = 1.0
+	state.gain_cur = 1.0
+	state.wake_event = win.CreateEventW(nil, false, false, nil)
+	if state.wake_event == nil {
+		delete(state.ring)
+		free(state)
 		return {}, .Open_Failed
 	}
 
-	succeeded = true
-	return Backend_Stream{
-		client         = client,
-		render         = render,
-		event          = ev,
-		buffer_frames  = buf_frames,
-		sample_rate    = desc.sample_rate,
-		gain_target    = 1.0,
-		gain_cur       = 1.0,
-		paused         = false,
-		co_initialized = co_init,
-	}, .None
+	state.worker = thread.create_and_start_with_data(state, wasapi_thread_proc)
+	if state.worker == nil {
+		win.CloseHandle(state.wake_event)
+		delete(state.ring)
+		free(state)
+		return {}, .Open_Failed
+	}
+
+	sync.mutex_lock(&state.mu)
+	for !state.init_done {
+		sync.cond_wait(&state.init_cond, &state.mu)
+	}
+	init_err := state.init_err
+	sync.mutex_unlock(&state.mu)
+
+	if init_err != .None {
+		b := Backend_Stream{state = state}
+		backend_close(&b)
+		return {}, init_err
+	}
+	return Backend_Stream{state = state}, .None
 }
 
 @(private)
 backend_close :: proc(b: ^Backend_Stream) {
-	if b.client != nil {
-		_ = b.client->Stop()
+	if b.state == nil {
+		return
 	}
-	if b.render != nil {
-		b.render->Release()
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	state.closing = true
+	sync.cond_broadcast(&state.space_cond)
+	sync.cond_broadcast(&state.drain_cond)
+	sync.cond_broadcast(&state.op_cond)
+	sync.mutex_unlock(&state.mu)
+	if state.wake_event != nil {
+		_ = win.SetEvent(state.wake_event)
 	}
-	if b.client != nil {
-		b.client->Release()
+	if state.worker != nil {
+		thread.join(state.worker)
+		thread.destroy(state.worker)
+		state.worker = nil
 	}
-	if b.event != nil {
-		win.CloseHandle(b.event)
+	if state.wake_event != nil {
+		win.CloseHandle(state.wake_event)
+		state.wake_event = nil
 	}
-	if b.co_initialized {
-		win.CoUninitialize()
-	}
-	b^ = {}
-}
-
-// wasapi_fill_buffer copies frames from src into WASAPI's buffer with the 5 ms gain ramp.
-@(private)
-wasapi_fill_buffer :: proc "contextless" (b: ^Backend_Stream, ch: u32, dst, src: [^]f32, frames: int) {
-	b.gain_cur = copy_scaled_frames(dst, src, frames, int(ch), b.gain_cur, b.gain_target, volume_ramp_step(b.sample_rate))
+	delete(state.ring)
+	free(state)
+	b.state = nil
 }
 
 @(private)
 backend_push :: proc(b: ^Backend_Stream, ch: u32, samples: []f32) -> (int, Error) {
-	if b.client == nil || b.render == nil {
+	if b.state == nil {
 		return 0, .Invalid_Stream
 	}
-	frames := len(samples) / int(ch)
-	if frames <= 0 {
+	in_frames := len(samples) / int(ch)
+	if in_frames <= 0 {
 		return 0, .None
 	}
 
-	padding: u32
-	hr := b.client->GetCurrentPadding(&padding)
-	if hr < 0 {
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	if state.closing || state.failed {
 		return 0, .Write_Failed
 	}
-	avail := int(b.buffer_frames) - int(padding)
-	if avail <= 0 {
+
+	free_frames := state.cap_frames - state.ring_frames
+	to_write := min(in_frames, free_frames)
+	if to_write <= 0 {
 		return 0, .None
 	}
 
-	to_write := min(frames, avail)
-	data: [^]u8
-	hr = b.render->GetBuffer(u32(to_write), &data)
-	if hr < 0 || data == nil {
-		return 0, .Write_Failed
+	c := int(ch)
+	first := min(to_write, state.cap_frames - state.write_pos)
+	mem.copy(&state.ring[state.write_pos * c], raw_data(samples), first * c * size_of(f32))
+	if to_write > first {
+		mem.copy(&state.ring[0], &samples[first * c], (to_write - first) * c * size_of(f32))
 	}
-
-	wasapi_fill_buffer(b, ch, ([^]f32)(data), ([^]f32)(raw_data(samples)), to_write)
-	hr = b.render->ReleaseBuffer(u32(to_write), 0)
-	if hr < 0 {
-		return 0, .Write_Failed
-	}
+	state.write_pos = (state.write_pos + to_write) % state.cap_frames
+	state.ring_frames += to_write
 	return to_write, .None
 }
 
 @(private)
 backend_wait :: proc(b: ^Backend_Stream, timeout_ms: i32) -> bool {
-	if b.event == nil {
+	if b.state == nil {
 		return false
 	}
-	ms := win.INFINITE if timeout_ms < 0 else win.DWORD(timeout_ms)
-	return win.WaitForSingleObject(b.event, ms) == win.WAIT_OBJECT_0
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+
+	if state.closing || state.failed {
+		return false
+	}
+	if state.cap_frames - state.ring_frames > 0 {
+		return true
+	}
+	if timeout_ms == 0 {
+		return false
+	}
+	if timeout_ms < 0 {
+		for !state.closing && !state.failed && state.cap_frames - state.ring_frames <= 0 {
+			sync.cond_wait(&state.space_cond, &state.mu)
+		}
+		return !state.closing && !state.failed && (state.cap_frames - state.ring_frames > 0)
+	}
+
+	start := time.tick_now()
+	limit := time.Duration(timeout_ms) * time.Millisecond
+	for !state.closing && !state.failed && state.cap_frames - state.ring_frames <= 0 {
+		elapsed := time.tick_since(start)
+		if elapsed >= limit {
+			break
+		}
+		_ = sync.cond_wait_with_timeout(&state.space_cond, &state.mu, limit - elapsed)
+	}
+	return !state.closing && !state.failed && (state.cap_frames - state.ring_frames > 0)
 }
 
 @(private)
 backend_queued_frames :: proc(b: ^Backend_Stream) -> int {
-	if b.client == nil {
+	if b.state == nil {
 		return 0
 	}
-	padding: u32
-	if b.client->GetCurrentPadding(&padding) < 0 {
-		return 0
-	}
-	return int(padding)
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	return max(state.ring_frames + state.in_flight_frames, 0)
 }
 
 @(private)
 backend_latency_frames :: proc(b: ^Backend_Stream) -> int {
-	if b.client == nil || b.sample_rate == 0 {
+	if b.state == nil {
 		return 0
 	}
-	hns_latency: i64
-	if b.client->GetStreamLatency(&hns_latency) < 0 || hns_latency <= 0 {
-		return 0
-	}
-	return int((i128(hns_latency) * i128(b.sample_rate) + 5_000_000) / 10_000_000)
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	return state.last_latency_frames
 }
 
 @(private)
 backend_set_volume :: proc(b: ^Backend_Stream, gain: f32) -> bool {
-	if b.sample_rate == 0 {
+	if b.state == nil {
 		return false
 	}
-	b.gain_target = gain
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	state.gain_target = gain
+	sync.mutex_unlock(&state.mu)
 	return true
 }
 
 @(private)
 backend_volume :: proc(b: ^Backend_Stream) -> f32 {
-	if b.sample_rate == 0 {
+	if b.state == nil {
 		return 0
 	}
-	return b.gain_target
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	return state.gain_target
 }
 
 @(private)
 backend_clear :: proc(b: ^Backend_Stream) {
-	if b.client == nil {
+	if b.state == nil {
 		return
 	}
-	_ = b.client->Stop()
-	_ = b.client->Reset()
-	if !b.paused {
-		_ = b.client->Start()
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	state.read_pos = 0
+	state.write_pos = 0
+	state.ring_frames = 0
+	state.in_flight_frames = 0
+	state.clear_req = true
+	sync.cond_broadcast(&state.space_cond)
+	sync.cond_broadcast(&state.drain_cond)
+	sync.mutex_unlock(&state.mu)
+
+	if state.wake_event != nil {
+		_ = win.SetEvent(state.wake_event)
+	}
+
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	start := time.tick_now()
+	for !state.closing && !state.failed && state.clear_req {
+		elapsed := time.tick_since(start)
+		if elapsed >= 200 * time.Millisecond {
+			break
+		}
+		_ = sync.cond_wait_with_timeout(&state.op_cond, &state.mu, 200 * time.Millisecond - elapsed)
 	}
 }
 
 @(private)
 backend_drain :: proc(b: ^Backend_Stream) {
-	if b.client == nil || b.paused {
+	if b.state == nil {
 		return
 	}
-	prev_pad := u32(0)
-	stalled := 0
-	for i := 0; i < 200; i += 1 {
-		pad: u32
-		if b.client->GetCurrentPadding(&pad) < 0 || pad == 0 {
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	if state.closing || state.failed || state.paused {
+		return
+	}
+	queued := state.ring_frames + state.in_flight_frames
+	if queued <= 0 {
+		return
+	}
+	queued_ms := i64(queued) * 1000 / max(i64(state.sample_rate), 1)
+	max_wait := time.Duration(max(queued_ms * 2 + 500, 2000)) * time.Millisecond
+	start := time.tick_now()
+	for !state.closing && !state.failed && !state.paused && (state.ring_frames > 0 || state.in_flight_frames > 0) {
+		elapsed := time.tick_since(start)
+		if elapsed >= max_wait {
 			break
 		}
-		if i > 0 && pad >= prev_pad {
-			stalled += 1
-			if stalled >= 5 {
-				break
-			}
-		} else {
-			stalled = 0
-		}
-		prev_pad = pad
-		if b.event != nil {
-			_ = win.WaitForSingleObject(b.event, 50)
-		}
+		_ = sync.cond_wait_with_timeout(&state.drain_cond, &state.mu, min(50 * time.Millisecond, max_wait - elapsed))
 	}
 }
 
 @(private)
 backend_set_paused :: proc(b: ^Backend_Stream, paused: bool) -> bool {
-	if b.client == nil {
+	if b.state == nil {
 		return false
 	}
-	hr := b.client->Stop() if paused else b.client->Start()
-	if hr < 0 {
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	if state.closing || state.failed {
+		sync.mutex_unlock(&state.mu)
 		return false
 	}
-	b.paused = paused
-	return true
+	state.paused = paused
+	state.pause_dirty = true
+	sync.cond_broadcast(&state.drain_cond)
+	sync.mutex_unlock(&state.mu)
+
+	if state.wake_event != nil {
+		_ = win.SetEvent(state.wake_event)
+	}
+
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	start := time.tick_now()
+	for !state.closing && !state.failed && state.pause_dirty {
+		elapsed := time.tick_since(start)
+		if elapsed >= 200 * time.Millisecond {
+			break
+		}
+		_ = sync.cond_wait_with_timeout(&state.op_cond, &state.mu, 200 * time.Millisecond - elapsed)
+	}
+	return !state.failed
 }
 
 @(private)

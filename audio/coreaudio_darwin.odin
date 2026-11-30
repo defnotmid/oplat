@@ -45,8 +45,7 @@ CoreAudio_State :: struct {
 	mu:               sync.Mutex,
 	space_cond:       sync.Cond,
 	drain_cond:       sync.Cond,
-	gain_target:      f32,
-	gain_cur:         f32,
+	volume:           f32,
 	paused:           bool,
 	closing:          bool,
 	suppress_enqueue: bool,
@@ -72,34 +71,25 @@ make_coreaudio_asbd :: proc(sample_rate, channels: u32) -> AT.StreamBasicDescrip
 	}
 }
 
-// coreaudio_fill_pcm reads up to want_frames from state.ring into dst with
-// the 5 ms gain ramp, zero-padding any tail. Caller holds state.mu.
 @(private)
-coreaudio_fill_pcm :: proc(state: ^CoreAudio_State, dst: [^]f32, want_frames: int) -> int {
+coreaudio_fill_buffer :: proc(state: ^CoreAudio_State, buf: AT.QueueBufferRef) -> int {
 	ch := int(state.channels)
-	step := volume_ramp_step(state.sample_rate)
-	taken := min(state.ring_frames, want_frames)
+	dst := ([^]f32)(buf.mAudioData)
+	taken := min(state.ring_frames, state.period_frames)
 	if taken > 0 {
 		first := min(taken, state.cap_frames - state.read_pos)
-		cur := copy_scaled_frames(dst, &state.ring[state.read_pos * ch], first, ch, state.gain_cur, state.gain_target, step)
+		mem.copy(dst, &state.ring[state.read_pos * ch], first * ch * size_of(f32))
 		if taken > first {
-			cur = copy_scaled_frames(&dst[first * ch], &state.ring[0], taken - first, ch, cur, state.gain_target, step)
+			mem.copy(&dst[first * ch], &state.ring[0], (taken - first) * ch * size_of(f32))
 		}
-		state.gain_cur = cur
 		state.read_pos = (state.read_pos + taken) % state.cap_frames
 		state.ring_frames -= taken
 	}
-	rem := want_frames - taken
+	rem := state.period_frames - taken
 	if rem > 0 {
 		mem.zero(&dst[taken * ch], rem * ch * size_of(f32))
-		state.gain_cur = advance_gain(state.gain_cur, state.gain_target, step, rem)
 	}
 	return taken
-}
-
-@(private)
-coreaudio_fill_buffer :: proc(state: ^CoreAudio_State, buf: AT.QueueBufferRef) -> int {
-	return coreaudio_fill_pcm(state, ([^]f32)(buf.mAudioData), state.period_frames)
 }
 
 @(private)
@@ -158,8 +148,7 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 	state.period_frames = period_frames
 	state.channels = desc.channels
 	state.sample_rate = desc.sample_rate
-	state.gain_target = 1.0
-	state.gain_cur = 1.0
+	state.volume = 1.0
 
 	asbd := make_coreaudio_asbd(desc.sample_rate, desc.channels)
 	if AT.QueueNewOutput(&asbd, coreaudio_output_cb, state, nil, nil, 0, &state.queue) != 0 || state.queue == nil {
@@ -398,12 +387,16 @@ backend_latency_frames :: proc(b: ^Backend_Stream) -> int {
 
 @(private)
 backend_set_volume :: proc(b: ^Backend_Stream, gain: f32) -> bool {
-	if b.state == nil {
+	if b.state == nil || b.state.queue == nil {
 		return false
 	}
 	state := b.state
+	_ = AT.QueueSetParameter(state.queue, AT.kQueueParam_VolumeRampTime, 0.005)
+	if AT.QueueSetParameter(state.queue, AT.kQueueParam_Volume, AT.QueueParameterValue(gain)) != 0 {
+		return false
+	}
 	sync.mutex_lock(&state.mu)
-	state.gain_target = gain
+	state.volume = gain
 	sync.mutex_unlock(&state.mu)
 	return true
 }
@@ -416,7 +409,7 @@ backend_volume :: proc(b: ^Backend_Stream) -> f32 {
 	state := b.state
 	sync.mutex_lock(&state.mu)
 	defer sync.mutex_unlock(&state.mu)
-	return state.gain_target
+	return state.volume
 }
 
 @(private)
