@@ -32,17 +32,19 @@ several libraries share, such as table slots.
 
 - Memory comes in slabs of three kinds: GPU only, CPU writes, and CPU reads
   (cached). A slab has a GPU pointer, and a CPU pointer when the CPU can see
-  it; callers carve their slabs up themselves. A slab is a range of a 32 MB
-  block of its kind, found by two-level segregated fit (TLSF) in a table
-  beside the block, or a block of its own when it's over half that, so
-  making one is a table row, not a driver allocation, and thousands can
-  live. Where Vulkan or Metal wants a buffer object (index buffers, copies),
+  it; callers carve their slabs up themselves. A slab is a range of a block
+  of its kind, found by two-level segregated fit (TLSF) in a table beside
+  the block, or a block of its own when it's over 16 MB, so making one is a
+  table row, not a driver allocation, and thousands can live. A kind's
+  first block is 2 MB and each new one twice the largest alive, up to 32
+  MB, so a program holds about what it uses. Where Vulkan or Metal wants a buffer object (index buffers, copies),
   `gpu/` takes a pointer and finds its slab by address.
 - Textures are indices into one shared table, from a free list:
   `texture_create` takes a slot and `texture_destroy` gives it back. A
-  texture's memory is a range of a 32 MB block of textures, found by the
-  same TLSF as a slab's, at the image's alignment (a block of its own when
-  it's over half that), so making one asks the driver for no memory, and
+  texture's memory is a range of a block of textures, sized as a slab's
+  blocks are and found by the same TLSF, at the image's alignment (a block
+  of its own when it's over 16 MB), so making one asks the driver for no
+  memory, and
   on Vulkan its first layout change rides the next submit. A block of
   textures has no buffer over it, so no texture aliases a slab. Samplers
   are fixed: every combination of filter and address mode, named by

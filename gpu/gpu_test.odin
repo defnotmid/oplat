@@ -800,6 +800,61 @@ test_texture_memory :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
+// Blocks grow with need. A new device's shared blocks are all
+// MIN_BLOCK_SIZE. A 6 MB texture, more than twice the largest block, takes
+// one of 8 MB, the power of two that holds it; 1 MB textures made until
+// three more blocks open take blocks twice the size before, up to
+// BLOCK_SIZE. With them all freed, the largest emptied block is the one
+// kept, so a 12 MB texture takes no new block.
+@(test)
+test_block_growth :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	for live, i in d.block_slots.live do if live && !d.blocks[i].own {
+		testing.expectf(t, d.blocks[i].size == MIN_BLOCK_SIZE, "a new device holds a shared block of %d bytes", d.blocks[i].size)
+	}
+	seen: [MAX_BLOCKS]bool
+	for live, i in d.block_slots.live do seen[i] = live
+	opened: [dynamic]int // the sizes of the blocks the textures opened, in turn
+	defer delete(opened)
+	made: [dynamic]Texture
+	defer delete(made)
+	add :: proc(t: ^testing.T, d: ^Device, desc: Texture_Desc, made: ^[dynamic]Texture, seen: ^[MAX_BLOCKS]bool, opened: ^[dynamic]int) -> bool {
+		tex, err := texture_create(d, desc)
+		if !testing.expect_value(t, err, Error.None) do return false
+		append(made, tex)
+		b := d.textures[slots_check(&d.texture_slots, u32(tex))].block
+		if !seen[b] {
+			seen[b] = true
+			append(opened, d.blocks[b].size)
+		}
+		return true
+	}
+	if !add(t, &d, {width = 1536, height = 1024, format = .RGBA8_Unorm, usage = {.Sampled}}, &made, &seen, &opened) do return
+	for len(opened) < 4 && len(made) < 200 {
+		if !add(t, &d, {width = 512, height = 512, format = .RGBA8_Unorm, usage = {.Sampled}}, &made, &seen, &opened) do return
+	}
+	testing.expectf(t, slice.equal(opened[:], []int{8 << 20, 16 << 20, BLOCK_SIZE, BLOCK_SIZE}), "the textures opened blocks of %v bytes", opened[:])
+
+	for tex in made do texture_destroy(&d, tex)
+	kept := 0
+	for live, i in d.block_slots.live do if live && d.blocks[i].images && !d.blocks[i].own && d.blocks[i].used == 0 {
+		kept += 1
+		testing.expectf(t, d.blocks[i].size == BLOCK_SIZE, "the empty block kept is %d bytes", d.blocks[i].size)
+	}
+	testing.expect_value(t, kept, 1)
+	blocks := 0
+	for live in d.block_slots.live do if live do blocks += 1
+	big, berr := texture_create(&d, {width = 2048, height = 1536, format = .RGBA8_Unorm, usage = {.Sampled}})
+	if !testing.expect_value(t, berr, Error.None) do return
+	after := 0
+	for live in d.block_slots.live do if live do after += 1
+	testing.expectf(t, after == blocks, "a 12 MB texture made a block: %d blocks, from %d", after, blocks)
+	texture_destroy(&d, big)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
 // Timed passes' ticks: the GPU's clock at each one's start and end, read
 // once the submit is done. A pass drawing a large triangle a hundred times
 // over takes longer than one only clearing (at the median of 20 rounds), an

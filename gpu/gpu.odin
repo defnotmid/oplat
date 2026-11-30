@@ -15,12 +15,16 @@ PUSH_SIZE :: 128
 MAX_COLOR_TARGETS :: 4
 // Slabs are ranges of blocks, each block one driver allocation (a VkBuffer
 // and its memory, or an MTLBuffer) of one Memory_Kind, made as slabs need
-// them: BLOCK_SIZE shared by the slabs that fit, or a slab's own when it is
-// over half that. A slab is a table row, so many are cheap; the driver sees
-// a few allocations.
+// them: shared by the slabs that fit, or a slab's own when it is over half
+// BLOCK_SIZE. A shared block is MIN_BLOCK_SIZE at first, each new one twice
+// the largest of its kind alive, up to BLOCK_SIZE. A slab is a table row, so
+// many are cheap; the driver sees a few allocations.
 MAX_SLABS :: 4096
 MAX_BLOCKS :: 256
 BLOCK_SIZE :: 32 << 20
+// The large page discrete GPUs map memory in where they can, so no block
+// is smaller.
+MIN_BLOCK_SIZE :: 2 << 20
 // Where a slab starts in its block, and the multiple its size is rounded
 // up to there.
 SLAB_ALIGN :: 256
@@ -717,7 +721,9 @@ slab_destroy :: proc(d: ^Device, s: Slab) {
 // for a slab, or for a texture with `images` (a Gpu_Only range, in one of
 // the memory types `types` names): a block of its own when it is over half
 // BLOCK_SIZE, else a range of the first shared block that holds such
-// ranges and has room (so later blocks drain and can go), or of a new one.
+// ranges and has room (so later blocks drain and can go), or of a new one:
+// twice the largest of its sort alive and at least `span`, from
+// MIN_BLOCK_SIZE up to BLOCK_SIZE.
 @(private)
 block_take :: proc(d: ^Device, kind: Memory_Kind, span: int, align := SLAB_ALIGN, images := false, types := ~u32(0)) -> (block, offset: int, range: i32, err: Error) {
 	assert(span % SLAB_ALIGN == 0 && align >= SLAB_ALIGN && align & (align - 1) == 0)
@@ -728,16 +734,25 @@ block_take :: proc(d: ^Device, kind: Memory_Kind, span: int, align := SLAB_ALIGN
 		return block, 0, -1, .None
 	}
 	units, a := i32(span / SLAB_ALIGN), i32(align / SLAB_ALIGN)
+	want := span
 	for live, i in d.block_slots.live do if live && block_holds(&d.blocks[i], kind, images, types) {
 		if r, at, ok := tlsf_take(&d.blocks[i].ranges, units, a); ok {
 			d.blocks[i].used += span
 			return i, int(at) * SLAB_ALIGN, r, .None
 		}
+		want = max(want, 2 * d.blocks[i].size)
 	}
-	block = block_new(d, kind, BLOCK_SIZE, false, images, types) or_return
+	// A program that needs little holds little, and one that needs more
+	// reaches BLOCK_SIZE in a few blocks.
+	size := MIN_BLOCK_SIZE
+	for size < want && size < BLOCK_SIZE do size *= 2
+	block = block_new(d, kind, size, false, images, types) or_return
 	b := &d.blocks[block]
-	tlsf_init(&b.ranges, BLOCK_UNITS, d.allocator)
-	r, at, _ := tlsf_take(&b.ranges, units, a)
+	tlsf_init(&b.ranges, i32(size / SLAB_ALIGN), d.allocator)
+	// Its first range is at 0, aligned for anything, so a block just the
+	// size of `span` holds it.
+	r, at, ok := tlsf_take(&b.ranges, units)
+	assert(ok && at == 0)
 	b.used = span
 	return block, int(at) * SLAB_ALIGN, r, .None
 }
@@ -754,10 +769,11 @@ block_give :: proc(d: ^Device, block: int, range: i32, span: int) {
 	b.used -= span
 	// One empty shared block of each sort stays, so slabs or textures whose
 	// need rises and falls by a block don't make and free one each time:
-	// one that empties goes only when another empty one of its sort is kept.
+	// when one empties while another empty one of its sort is kept, the
+	// smaller of the two goes.
 	if b.used == 0 {
 		for live, i in d.block_slots.live do if live && i != block && d.blocks[i].used == 0 && block_holds(&d.blocks[i], b.kind, b.images, 1 << b.memory_type) {
-			block_free(d, block)
+			block_free(d, i if d.blocks[i].size < b.size else block)
 			break
 		}
 	}
