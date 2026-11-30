@@ -1337,6 +1337,8 @@ stage_masks :: proc(s: Stages) -> (stages: vk.PipelineStageFlags2, writes, reads
 // The earlier stages' writes are made available, and visible to the later
 // stages' reads and writes.
 _barrier :: proc(r: ^Recorder, before, after: Stages) {
+	// The host's writes before a submit are visible to all its commands.
+	if before <= {.Host} do return
 	src_stages, src_writes, _ := stage_masks(before)
 	dst_stages, dst_writes, dst_reads := stage_masks(after)
 	mb := vk.MemoryBarrier2 {
@@ -1405,8 +1407,12 @@ _submit :: proc(r: ^Recorder, point: u64) {
 	for i in 0 ..< n {
 		row := &d.surfaces[slots_check(&d.surface_slots, u32(r.acquired[i]))]
 		image := r.images[i]
-		image_barrier(r.cmd, row.images[image], .GENERAL, .PRESENT_SRC_KHR)
-		waits[i] = {sType = .SEMAPHORE_SUBMIT_INFO, semaphore = row.image_acquire[image], stageMask = {.ALL_COMMANDS}}
+		// Presenting needs the image's writes done (and a headless one's
+		// copies out); nothing after it in the queue waits for it.
+		stages := surface_stages(row)
+		image_barrier(r.cmd, row.images[image], .GENERAL, .PRESENT_SRC_KHR, stages, {.COLOR_ATTACHMENT_WRITE}, {}, {})
+		// Only the work that touches the image waits for it to be acquired.
+		waits[i] = {sType = .SEMAPHORE_SUBMIT_INFO, semaphore = row.image_acquire[image], stageMask = stages}
 		row.acquire_point[image] = point
 		signals[i + 1] = {sType = .SEMAPHORE_SUBMIT_INFO, semaphore = row.image_present[image], stageMask = {.ALL_COMMANDS}}
 		swapchains[i], presents[i] = row.swapchain, row.image_present[image]
@@ -1490,15 +1496,15 @@ _completed :: proc(d: ^Device) -> u64 {
 	return value
 }
 
-// One image's layout change, ordered after and before all commands.
+// A surface image's layout change, ordered after `src` and before `dst`.
 @(private = "file")
-image_barrier :: proc(cmd: vk.CommandBuffer, image: vk.Image, old, new: vk.ImageLayout) {
+image_barrier :: proc(cmd: vk.CommandBuffer, image: vk.Image, old, new: vk.ImageLayout, src: vk.PipelineStageFlags2, src_access: vk.AccessFlags2, dst: vk.PipelineStageFlags2, dst_access: vk.AccessFlags2) {
 	ib := vk.ImageMemoryBarrier2 {
 		sType = .IMAGE_MEMORY_BARRIER_2,
-		srcStageMask = {.ALL_COMMANDS},
-		srcAccessMask = {.MEMORY_WRITE},
-		dstStageMask = {.ALL_COMMANDS},
-		dstAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
+		srcStageMask = src,
+		srcAccessMask = src_access,
+		dstStageMask = dst,
+		dstAccessMask = dst_access,
 		oldLayout = old,
 		newLayout = new,
 		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
@@ -1717,6 +1723,17 @@ _acquire :: proc(r: ^Recorder, row: ^Surface_Row, tex: ^Texture_Row, width, heig
 	row.spare_point, row.acquire_point[image] = row.acquire_point[image], 0
 	tex.image, tex.view, tex.vk_format, tex.aspect = row.images[image], row.views[image], row.vk_format, {.COLOR}
 	tex.width, tex.height, tex.format = row.width, row.height, row.format
-	image_barrier(r.cmd, row.images[image], .UNDEFINED, .GENERAL)
+	// After the acquire semaphore's wait, at the same stages; before them.
+	stages := surface_stages(row)
+	access := vk.AccessFlags2{.COLOR_ATTACHMENT_READ, .COLOR_ATTACHMENT_WRITE}
+	if row.headless do access += {.TRANSFER_READ}
+	image_barrier(r.cmd, row.images[image], .UNDEFINED, .GENERAL, stages, {}, stages, access)
 	return image, true
+}
+
+// The stages that touch a surface's image: a pass's colour output, and a
+// headless surface's copies out.
+@(private = "file")
+surface_stages :: proc(row: ^Surface_Row) -> vk.PipelineStageFlags2 {
+	return {.COLOR_ATTACHMENT_OUTPUT, .COPY} if row.headless else {.COLOR_ATTACHMENT_OUTPUT}
 }
