@@ -86,7 +86,7 @@ caller's build.
 | | Vulkan (descriptor set 0) | Metal |
 |---|---|---|
 | Textures | binding 0: one array, aliased by type | `[[buffer(1)]]`: a header of typed pointers, all to one array of `MTLResourceID`s |
-| Storage images | binding 1: aliases with declared formats (rgba8, rgba16f, rgba32f, r32f, r32ui, r32i), 2D (2D arrays when a sibling needs them), at the texture's index | the same header, through `access::write` and `access::read_write` views |
+| Storage images | binding 1: aliases with the declared format rgba8, written or read-written (another format when a sibling needs it), 2D (2D arrays when a sibling needs them), at the texture's index | the same header, through `access::write` and `access::read_write` views |
 | Samplers | binding 2 | `[[buffer(2)]]`: an array of sampler `MTLResourceID`s |
 | Debug: (generation, view kind) per slot (reserved; not emitted yet) | binding 3 | `[[buffer(3)]]` |
 
