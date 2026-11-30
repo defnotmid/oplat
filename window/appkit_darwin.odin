@@ -1393,6 +1393,22 @@ backend_traffic_lights_inset :: proc(slot: ^Window_Slot) -> f32 {
 }
 
 @(private)
+fill_window_to_screen :: proc(ns_win: ^AK.Window, animate := true) {
+	if ns_win == nil {
+		return
+	}
+	scr := ns_win->screen()
+	if scr == nil {
+		scr = AK.Screen.mainScreen()
+	}
+	if scr != nil {
+		ns_win->setFrame_display_animate(scr->visibleFrame(), true, animate)
+	} else {
+		ns_win->zoom(nil)
+	}
+}
+
+@(private)
 perform_titlebar_double_click :: proc(slot: ^Window_Slot) {
 	ns_win := slot.backend.ns_window
 	if ns_win == nil {
@@ -1415,12 +1431,7 @@ perform_titlebar_double_click :: proc(slot: ^Window_Slot) {
 		ns_win->miniaturize(nil)
 	case "Fill":
 		if .Resizable in slot.flags {
-			fill_sel := ObjC.sel_registerName("_zoomFill:")
-			if ns_win->respondsToSelector(fill_sel) {
-				ns_win->performSelector_withObject(fill_sel, nil)
-			} else {
-				ns_win->zoom(nil)
-			}
+			fill_window_to_screen(ns_win)
 		}
 	case:
 		if .Resizable in slot.flags {

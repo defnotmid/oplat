@@ -676,6 +676,21 @@ test_appkit_hidden_smoke :: proc(t: ^testing.T) {
 			if bferr == .None {
 				testing.expect_value(t, end_frame(bw, bframe), Error.None)
 			}
+
+			// Verify public Fill uses the screen's visibleFrame instead of private _zoomFill:.
+			bslot := resolve_slot(bw)
+			if bslot != nil && bslot.backend.ns_window != nil {
+				fill_window_to_screen(bslot.backend.ns_window, animate = false)
+				scr := bslot.backend.ns_window->screen()
+				if scr != nil {
+					vf := scr->visibleFrame()
+					fr := bslot.backend.ns_window->frame()
+					testing.expect_value(t, fr.origin.x, vf.origin.x)
+					testing.expect_value(t, fr.origin.y, vf.origin.y)
+					testing.expect_value(t, fr.size.width, vf.size.width)
+					testing.expect_value(t, fr.size.height, vf.size.height)
+				}
+			}
 			close(bw)
 		}
 	}
