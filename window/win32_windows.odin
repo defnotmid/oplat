@@ -33,6 +33,8 @@ WM_NCUAHDRAWFRAME :: 0x00AF
 LCS_sRGB :: win.DWORD(0x73524742)
 @(private)
 MAX_DISPLAY_REFRESH_HZ :: f32(60.0)
+@(private)
+MAPVK_VK_TO_CHAR :: win.UINT(2)
 
 @(private)
 Backend_Window :: struct {
@@ -124,6 +126,18 @@ query_modifiers :: proc() -> Modifiers {
 		m += {.Caps_Lock}
 	}
 	return m
+}
+
+@(private)
+win32_layout_key :: proc(vk: win.WPARAM, fallback: Key) -> Key {
+	if is_numpad_key(fallback) {
+		return fallback
+	}
+	ch := win.MapVirtualKeyW(win.UINT(vk), MAPVK_VK_TO_CHAR)
+	if ch == 0 || (ch & 0x8000_0000) != 0 {
+		return fallback
+	}
+	return layout_char_to_key(rune(ch & 0xFFFF), fallback)
 }
 
 @(private)
@@ -836,11 +850,12 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 			slot_key_up(slot, key)
 		}
 		push_event(Event{
-			kind   = .Key_Down if is_down else .Key_Up,
-			window = handle,
-			key    = key,
-			mods   = query_modifiers(),
-			repeat = repeat,
+			kind       = .Key_Down if is_down else .Key_Up,
+			window     = handle,
+			key        = key,
+			layout_key = win32_layout_key(wparam, key),
+			mods       = query_modifiers(),
+			repeat     = repeat,
 		})
 		if is_sys {
 			return 0

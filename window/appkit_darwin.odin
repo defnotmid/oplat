@@ -28,6 +28,7 @@ import AK "vendor:darwin/AppKit"
 import CA "vendor:darwin/QuartzCore"
 
 foreign import iosurface_lib "system:IOSurface.framework"
+foreign import carbon_lib "system:Carbon.framework"
 
 @(default_calling_convention = "c")
 foreign iosurface_lib {
@@ -44,6 +45,27 @@ foreign iosurface_lib {
 	IOSurfaceGetBytesPerRow :: proc(buffer: CG.IOSurfaceRef) -> c.size_t ---
 	IOSurfaceIsInUse        :: proc(buffer: CG.IOSurfaceRef) -> CF.Boolean ---
 	IOSurfaceSetValue       :: proc(buffer: CG.IOSurfaceRef, key: CF.StringRef, value: CF.TypeRef) ---
+}
+
+@(default_calling_convention = "c")
+foreign carbon_lib {
+	kTISPropertyUnicodeKeyLayoutData: CF.StringRef
+
+	TISCopyCurrentKeyboardLayoutInputSource :: proc() -> rawptr ---
+	TISGetInputSourceProperty               :: proc(source: rawptr, propertyKey: CF.StringRef) -> rawptr ---
+	LMGetKbdType                            :: proc() -> u8 ---
+	UCKeyTranslate                          :: proc(
+		keyLayoutPtr:        ^u8,
+		virtualKeyCode:      u16,
+		keyAction:           u16,
+		modifierKeyState:    u32,
+		keyboardType:        u32,
+		keyTranslateOptions: u32,
+		deadKeyState:        ^u32,
+		maxStringLength:     c.size_t,
+		actualStringLength:  ^c.size_t,
+		unicodeString:       ^u16,
+	) -> i32 ---
 }
 
 @(private)
@@ -278,6 +300,49 @@ macos_keycode_to_key :: proc(code: u16) -> Key {
 		return .Unknown
 	}
 	return .Unknown
+}
+
+@(private)
+macos_layout_key :: proc(keycode: u16, fallback: Key) -> Key {
+	if is_numpad_key(fallback) || !NS.Thread.isMainThreadStatic() {
+		return fallback
+	}
+	src := TISCopyCurrentKeyboardLayoutInputSource()
+	if src == nil {
+		return fallback
+	}
+	defer CF.Release(CF.TypeRef(src))
+
+	data := CF.DataRef(TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData))
+	if data == nil {
+		return fallback
+	}
+	uchr := (^u8)(CF.DataGetBytePtr(data))
+	if uchr == nil {
+		return fallback
+	}
+
+	dead_state: u32
+	chars: [4]u16
+	actual_len: c.size_t
+	kUCKeyActionDisplay :: u16(3)
+	kUCKeyTranslateNoDeadKeysMask :: u32(1)
+	status := UCKeyTranslate(
+		uchr,
+		keycode,
+		kUCKeyActionDisplay,
+		0,
+		u32(LMGetKbdType()),
+		kUCKeyTranslateNoDeadKeysMask,
+		&dead_state,
+		len(chars),
+		&actual_len,
+		&chars[0],
+	)
+	if status == 0 && actual_len == 1 {
+		return layout_char_to_key(rune(chars[0]), fallback)
+	}
+	return fallback
 }
 
 @(private)
@@ -1462,14 +1527,16 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 
 	#partial switch ev_type {
 	case .KeyDown:
-		key := macos_keycode_to_key(u16(ev->keyCode()))
+		keycode := u16(ev->keyCode())
+		key := macos_keycode_to_key(keycode)
 		slot_key_down(slot, key)
 		push_event(Event{
-			kind   = .Key_Down,
-			window = handle,
-			key    = key,
-			mods   = mods,
-			repeat = ev->isARepeat(),
+			kind       = .Key_Down,
+			window     = handle,
+			key        = key,
+			layout_key = macos_layout_key(keycode, key),
+			mods       = mods,
+			repeat     = ev->isARepeat(),
 		})
 		if !(.Ctrl in mods) && !(.Super in mods) {
 			had_marked := b.has_marked_text
@@ -1491,13 +1558,15 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 		}
 
 	case .KeyUp:
-		key := macos_keycode_to_key(u16(ev->keyCode()))
+		keycode := u16(ev->keyCode())
+		key := macos_keycode_to_key(keycode)
 		slot_key_up(slot, key)
 		push_event(Event{
-			kind   = .Key_Up,
-			window = handle,
-			key    = key,
-			mods   = mods,
+			kind       = .Key_Up,
+			window     = handle,
+			key        = key,
+			layout_key = macos_layout_key(keycode, key),
+			mods       = mods,
 		})
 
 	case .FlagsChanged:
@@ -1519,10 +1588,11 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 					}
 				}
 				push_event(Event{
-					kind   = .Key_Down if is_down else .Key_Up,
-					window = handle,
-					key    = key,
-					mods   = mods,
+					kind       = .Key_Down if is_down else .Key_Up,
+					window     = handle,
+					key        = key,
+					layout_key = key,
+					mods       = mods,
 				})
 			}
 		}

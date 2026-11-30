@@ -316,11 +316,12 @@ service_key_repeat :: proc() {
 			break
 		}
 		push_event(Event{
-			kind   = .Key_Down,
-			window = g_wl_state.repeat_win,
-			key    = g_wl_state.repeat_key,
-			mods   = g_wl_state.mods,
-			repeat = true,
+			kind       = .Key_Down,
+			window     = g_wl_state.repeat_win,
+			key        = g_wl_state.repeat_key,
+			layout_key = wayland_layout_key(g_wl_state.repeat_code, g_wl_state.repeat_key),
+			mods       = g_wl_state.mods,
+			repeat     = true,
 		})
 		emit_key_text(g_wl_state.repeat_win, g_wl_state.repeat_code)
 		g_wl_state.repeat_next = time.tick_add(g_wl_state.repeat_next, interval)
@@ -779,6 +780,28 @@ wayland_effective_key_modifier :: proc(code: u32, key: Key) -> (Modifier, bool) 
 }
 
 @(private)
+wayland_layout_key_from_xkb :: proc(keymap, state: rawptr, code: u32, fallback: Key) -> Key {
+	if keymap == nil || state == nil || is_numpad_key(fallback) {
+		return fallback
+	}
+	if g_xkb.state_key_get_layout == nil || g_xkb.keymap_key_get_syms_by_level == nil {
+		return fallback
+	}
+	layout := g_xkb.state_key_get_layout(state, code + 8)
+	syms: ^u32
+	n := g_xkb.keymap_key_get_syms_by_level(keymap, code + 8, layout, 0, &syms)
+	if n == 1 && syms != nil && syms^ >= 0x20 && syms^ <= 0x7E {
+		return layout_char_to_key(rune(syms^), fallback)
+	}
+	return fallback
+}
+
+@(private)
+wayland_layout_key :: proc(code: u32, fallback: Key) -> Key {
+	return wayland_layout_key_from_xkb(g_wl_state.xkb_keymap, g_wl_state.xkb_state, code, fallback)
+}
+
+@(private)
 wayland_apply_key_mod :: proc(mods: ^Modifiers, counts: ^[Modifier]u8, mod: Modifier, pressed, repeat, was_held: bool) {
 	if mod == .Caps_Lock {
 		if pressed && !repeat {
@@ -918,6 +941,7 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 		code := args[2].u
 		st := args[3].u
 		key := evdev_to_key(code)
+		layout_key := wayland_layout_key(code, key)
 		was_held := slot != nil && key != .Unknown && (key in slot.held_keys)
 		mod, has_mod := wayland_effective_key_modifier(code, key)
 
@@ -929,10 +953,11 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 			}
 			slot_key_down(slot, key)
 			push_event(Event{
-				kind   = .Key_Down,
-				window = g_wl_state.keyboard_win,
-				key    = key,
-				mods   = g_wl_state.mods,
+				kind       = .Key_Down,
+				window     = g_wl_state.keyboard_win,
+				key        = key,
+				layout_key = layout_key,
+				mods       = g_wl_state.mods,
 			})
 			emit_key_text(g_wl_state.keyboard_win, code)
 
@@ -958,11 +983,12 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 				g_wl_state.repeat_active = false
 			}
 			push_event(Event{
-				kind   = .Key_Down,
-				window = g_wl_state.keyboard_win,
-				key    = key,
-				mods   = g_wl_state.mods,
-				repeat = true,
+				kind       = .Key_Down,
+				window     = g_wl_state.keyboard_win,
+				key        = key,
+				layout_key = layout_key,
+				mods       = g_wl_state.mods,
+				repeat     = true,
 			})
 			emit_key_text(g_wl_state.keyboard_win, code)
 		case WL_KEYBOARD_KEY_STATE_RELEASED:
@@ -974,10 +1000,11 @@ keyboard_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_
 				g_wl_state.repeat_active = false
 			}
 			push_event(Event{
-				kind   = .Key_Up,
-				window = g_wl_state.keyboard_win,
-				key    = key,
-				mods   = g_wl_state.mods,
+				kind       = .Key_Up,
+				window     = g_wl_state.keyboard_win,
+				key        = key,
+				layout_key = layout_key,
+				mods       = g_wl_state.mods,
 			})
 		}
 	case 4: // modifiers(serial, depressed, latched, locked, group)

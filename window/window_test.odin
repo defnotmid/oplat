@@ -779,3 +779,80 @@ test_tray_pixel_conversion :: proc(t: ^testing.T) {
 	rgba_to_argb32_be_bytes(argb[:], src[:], 2, 1)
 	testing.expect_value(t, argb, [8]u8{0x44, 0x11, 0x22, 0x33, 0xDD, 0xAA, 0xBB, 0xCC})
 }
+
+@(test)
+test_layout_char_to_key :: proc(t: ^testing.T) {
+	testing.expect_value(t, layout_char_to_key('a', .Q), Key.A)
+	testing.expect_value(t, layout_char_to_key('Z', .W), Key.Z)
+	testing.expect_value(t, layout_char_to_key('0', .Num_0), Key.Num_0)
+	testing.expect_value(t, layout_char_to_key('-', .Num_6), Key.Minus)
+	testing.expect_value(t, layout_char_to_key('=', .Equal), Key.Equal)
+	testing.expect_value(t, layout_char_to_key('/', .Slash), Key.Slash)
+	// Non-Key symbols (AZERTY top-row '&', accented chars, Cyrillic) fall back to physical key.
+	testing.expect_value(t, layout_char_to_key('&', .Num_1), Key.Num_1)
+	testing.expect_value(t, layout_char_to_key('й', .Q), Key.Q)
+	testing.expect_value(t, layout_char_to_key('5', .Numpad_5), Key.Numpad_5)
+}
+
+@(test)
+test_wayland_layout_key_maps :: proc(t: ^testing.T) {
+	when ODIN_OS == .Linux {
+		if !ensure_wayland_libs() || g_xkb.keymap_new_from_names == nil || g_xkb.state_key_get_layout == nil || g_xkb.keymap_key_get_syms_by_level == nil {
+			return
+		}
+		ctx := g_xkb.context_new(XKB_CONTEXT_NO_FLAGS)
+		if ctx == nil {
+			return
+		}
+		defer g_xkb.context_unref(ctx)
+
+		// Load a two-layout keymap (AZERTY "fr" at group 0, Cyrillic "ru" at group 1)
+		// to test AZERTY remapping, punctuation, non-Latin fallback, Shift/Ctrl invariance,
+		// and live layout switching.
+		names := Xkb_Rule_Names{
+			layout = "fr,ru",
+		}
+		km := g_xkb.keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS)
+		if km == nil {
+			return
+		}
+		defer g_xkb.keymap_unref(km)
+
+		st := g_xkb.state_new(km)
+		testing.expect(t, st != nil, "xkb_state_new must succeed")
+		if st == nil do return
+		defer g_xkb.state_unref(st)
+
+		// Group 0: AZERTY ("fr") unshifted
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 17, .W), Key.Z)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 44, .Z), Key.W)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 16, .Q), Key.A)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 30, .A), Key.Q)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 39, .Semicolon), Key.M)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 50, .M), Key.Comma)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 7, .Num_6), Key.Minus)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 13, .Equal), Key.Equal)
+		// AZERTY top-row digit key 1 puts '&' unshifted -> falls back to physical .Num_1.
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 2, .Num_1), Key.Num_1)
+
+		// Depressing Shift + Ctrl does not alter the base-level lookup.
+		_ = g_xkb.state_update_mask(st, 0x5, 0, 0, 0, 0, 0)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 17, .W), Key.Z)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 2, .Num_1), Key.Num_1)
+
+		// Switch live to Group 1: Cyrillic ("ru") falls back to physical keys.
+		_ = g_xkb.state_update_mask(st, 0, 0, 0, 0, 0, 1)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 16, .Q), Key.Q)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 17, .W), Key.W)
+		testing.expect_value(t, wayland_layout_key_from_xkb(km, st, 44, .Z), Key.Z)
+	}
+}
+
+@(test)
+test_macos_layout_key :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin {
+		testing.expect_value(t, macos_layout_key(0, .A), Key.A) // kVK_ANSI_A
+		testing.expect_value(t, macos_layout_key(6, .Z), Key.Z) // kVK_ANSI_Z
+		testing.expect_value(t, macos_layout_key(87, .Numpad_5), Key.Numpad_5)
+	}
+}

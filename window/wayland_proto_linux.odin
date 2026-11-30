@@ -165,29 +165,41 @@ Wl_Api :: struct {
 }
 
 @(private)
+Xkb_Rule_Names :: struct {
+	rules:   cstring,
+	model:   cstring,
+	layout:  cstring,
+	variant: cstring,
+	options: cstring,
+}
+
+@(private)
 Xkb_Api :: struct {
-	lib:                          dynlib.Library,
-	loaded:                       bool,
-	has_compose:                  bool,
-	context_new:                  proc "c" (flags: c.int) -> rawptr,
-	context_unref:                proc "c" (ctx: rawptr),
-	keymap_new_from_string:       proc "c" (ctx: rawptr, str: cstring, format: c.int, flags: c.int) -> rawptr,
-	keymap_unref:                 proc "c" (keymap: rawptr),
-	state_new:                    proc "c" (keymap: rawptr) -> rawptr,
-	state_unref:                  proc "c" (state: rawptr),
-	state_update_mask:            proc "c" (state: rawptr, depressed_mods, latched_mods, locked_mods, depressed_layout, latched_layout, locked_layout: u32) -> c.int,
-	state_key_get_utf8:           proc "c" (state: rawptr, key: u32, buf: [^]u8, size: c.size_t) -> c.int,
-	state_key_get_one_sym:        proc "c" (state: rawptr, key: u32) -> u32,
-	state_mod_name_is_active:     proc "c" (state: rawptr, name: cstring, component: c.int) -> c.int,
-	keymap_key_repeats:           proc "c" (keymap: rawptr, key: u32) -> c.int,
+	lib:                           dynlib.Library,
+	loaded:                        bool,
+	has_compose:                   bool,
+	context_new:                   proc "c" (flags: c.int) -> rawptr,
+	context_unref:                 proc "c" (ctx: rawptr),
+	keymap_new_from_string:        proc "c" (ctx: rawptr, str: cstring, format: c.int, flags: c.int) -> rawptr,
+	keymap_new_from_names:         proc "c" (ctx: rawptr, names: ^Xkb_Rule_Names, flags: c.int) -> rawptr,
+	keymap_unref:                  proc "c" (keymap: rawptr),
+	keymap_key_get_syms_by_level:  proc "c" (keymap: rawptr, key: u32, layout: u32, level: u32, syms_out: ^^u32) -> c.int,
+	state_new:                     proc "c" (keymap: rawptr) -> rawptr,
+	state_unref:                   proc "c" (state: rawptr),
+	state_update_mask:             proc "c" (state: rawptr, depressed_mods, latched_mods, locked_mods, depressed_layout, latched_layout, locked_layout: u32) -> c.int,
+	state_key_get_utf8:            proc "c" (state: rawptr, key: u32, buf: [^]u8, size: c.size_t) -> c.int,
+	state_key_get_one_sym:         proc "c" (state: rawptr, key: u32) -> u32,
+	state_key_get_layout:          proc "c" (state: rawptr, key: u32) -> u32,
+	state_mod_name_is_active:      proc "c" (state: rawptr, name: cstring, component: c.int) -> c.int,
+	keymap_key_repeats:            proc "c" (keymap: rawptr, key: u32) -> c.int,
 	compose_table_new_from_locale: proc "c" (ctx: rawptr, locale: cstring, flags: c.int) -> rawptr,
-	compose_table_unref:          proc "c" (table: rawptr),
-	compose_state_new:            proc "c" (table: rawptr, flags: c.int) -> rawptr,
-	compose_state_unref:          proc "c" (state: rawptr),
-	compose_state_feed:           proc "c" (state: rawptr, keysym: u32) -> c.int,
-	compose_state_get_status:     proc "c" (state: rawptr) -> c.int,
-	compose_state_get_utf8:       proc "c" (state: rawptr, buf: [^]u8, size: c.size_t) -> c.int,
-	compose_state_reset:          proc "c" (state: rawptr),
+	compose_table_unref:           proc "c" (table: rawptr),
+	compose_state_new:             proc "c" (table: rawptr, flags: c.int) -> rawptr,
+	compose_state_unref:           proc "c" (state: rawptr),
+	compose_state_feed:            proc "c" (state: rawptr, keysym: u32) -> c.int,
+	compose_state_get_status:      proc "c" (state: rawptr) -> c.int,
+	compose_state_get_utf8:        proc "c" (state: rawptr, buf: [^]u8, size: c.size_t) -> c.int,
+	compose_state_reset:           proc "c" (state: rawptr),
 }
 
 @(private)
@@ -575,6 +587,9 @@ ensure_wayland_libs :: proc() -> bool {
 			g_xkb = {}
 			return false
 		}
+		_ = load_sym(lib, &g_xkb.keymap_new_from_names, "xkb_keymap_new_from_names")
+		_ = load_sym(lib, &g_xkb.state_key_get_layout, "xkb_state_key_get_layout")
+		_ = load_sym(lib, &g_xkb.keymap_key_get_syms_by_level, "xkb_keymap_key_get_syms_by_level")
 		_ = load_sym(lib, &g_xkb.state_key_get_one_sym, "xkb_state_key_get_one_sym")
 		comp_ok := g_xkb.state_key_get_one_sym != nil
 		comp_ok &= load_sym(lib, &g_xkb.compose_table_new_from_locale, "xkb_compose_table_new_from_locale")

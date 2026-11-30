@@ -202,6 +202,9 @@ Event :: struct {
 	// discrete wheel notch and fractional for precise devices (trackpads, high-res wheels).
 	dx, dy:       f32,
 	key:          Key,
+	// Active layout's unshifted base-level Key when that character maps to a
+	// Key; otherwise matches physical `key`.
+	layout_key:   Key,
 	// Active keyboard modifiers (also populated on .Focus when focused == true).
 	mods:         Modifiers,
 	button:       Mouse_Button,
@@ -1336,4 +1339,38 @@ shutdown :: proc() {
 	g_events = {}
 	drop_store_free(&g_drops)
 	backend_shutdown()
+}
+
+@(private)
+is_numpad_key :: proc(k: Key) -> bool {
+	return k >= .Numpad_0 && k <= .Numpad_Equal
+}
+
+// layout_char_to_key maps an unshifted base-level layout character to its Key,
+// falling back to `fallback` (the physical key) when no Key corresponds.
+@(private)
+layout_char_to_key :: proc(ch: rune, fallback: Key) -> Key {
+	if is_numpad_key(fallback) {
+		return fallback
+	}
+	switch ch {
+	case 'a' ..= 'z':
+		return Key(int(Key.A) + int(ch - 'a'))
+	case 'A' ..= 'Z':
+		return Key(int(Key.A) + int(ch - 'A'))
+	case '0' ..= '9':
+		return Key(int(Key.Num_0) + int(ch - '0'))
+	case '-':  return .Minus
+	case '=':  return .Equal
+	case '[':  return .Left_Bracket
+	case ']':  return .Right_Bracket
+	case '\\': return .Backslash
+	case ';':  return .Semicolon
+	case '\'': return .Apostrophe
+	case '`':  return .Grave
+	case ',':  return .Comma
+	case '.':  return .Period
+	case '/':  return .Slash
+	}
+	return fallback
 }
