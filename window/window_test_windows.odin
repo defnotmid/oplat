@@ -12,14 +12,39 @@ foreign import user32 "system:User32.lib"
 @(default_calling_convention = "system")
 foreign user32 {
 	GetKeyboardLayout :: proc(idThread: win.DWORD) -> HKL ---
+	GetKeyboardLayoutList :: proc(nBuff: win.c_int, lpList: [^]HKL) -> win.c_int ---
 	LoadKeyboardLayoutW :: proc(pwszKLID: win.LPCWSTR, Flags: win.UINT) -> HKL ---
 	ActivateKeyboardLayout :: proc(hkl: HKL, Flags: win.UINT) -> HKL ---
 	UnloadKeyboardLayout :: proc(hkl: HKL) -> win.BOOL ---
 }
 
+@(private)
+has_hkl :: proc(list: []HKL, target: HKL) -> bool {
+	for h in list {
+		if h == target {
+			return true
+		}
+	}
+	return false
+}
+
 @(test)
 test_win32_layout_key_maps :: proc(t: ^testing.T) {
 	orig := GetKeyboardLayout(0)
+	// LoadKeyboardLayoutW returns the existing session HKL without refcounting,
+	// so snapshot installed HKLs first and unload only layouts this test added.
+	n_existing := GetKeyboardLayoutList(0, nil)
+	existing_buf: []HKL
+	if n_existing > 0 {
+		existing_buf = make([]HKL, int(n_existing))
+	}
+	defer delete(existing_buf)
+	existing: []HKL
+	if n_existing > 0 {
+		n_got := GetKeyboardLayoutList(n_existing, raw_data(existing_buf))
+		existing = existing_buf[:clamp(int(n_got), 0, len(existing_buf))]
+	}
+
 	hkl_fr := LoadKeyboardLayoutW(win.L("0000040C"), KLF_NOTELLSHELL)
 	if hkl_fr == nil {
 		hkl_us := LoadKeyboardLayoutW(win.L("00000409"), KLF_NOTELLSHELL)
@@ -27,7 +52,7 @@ test_win32_layout_key_maps :: proc(t: ^testing.T) {
 			log.info("skipping win32 layout_key test: LoadKeyboardLayoutW unavailable in non-interactive session")
 			return
 		}
-		if hkl_us != orig {
+		if !has_hkl(existing, hkl_us) {
 			_ = UnloadKeyboardLayout(hkl_us)
 		}
 	}
@@ -35,10 +60,10 @@ test_win32_layout_key_maps :: proc(t: ^testing.T) {
 	hkl_ru := LoadKeyboardLayoutW(win.L("00000419"), KLF_NOTELLSHELL)
 	testing.expect(t, hkl_ru != nil, "LoadKeyboardLayoutW ru (00000419) must succeed")
 
-	defer if hkl_fr != nil && hkl_fr != orig {
+	defer if hkl_fr != nil && !has_hkl(existing, hkl_fr) {
 		_ = UnloadKeyboardLayout(hkl_fr)
 	}
-	defer if hkl_ru != nil && hkl_ru != orig && hkl_ru != hkl_fr {
+	defer if hkl_ru != nil && !has_hkl(existing, hkl_ru) && hkl_ru != hkl_fr {
 		_ = UnloadKeyboardLayout(hkl_ru)
 	}
 	defer if orig != nil {
