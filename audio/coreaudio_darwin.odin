@@ -12,6 +12,20 @@ import CF "core:sys/darwin/CoreFoundation"
 import "core:time"
 import AT "vendor:darwin/AudioToolbox"
 
+foreign import coreaudio_lib "system:CoreAudio.framework"
+
+@(default_calling_convention = "c")
+foreign coreaudio_lib {
+	AudioObjectGetPropertyData :: proc(
+		inObjectID: AT.ObjectID,
+		inAddress: ^AT.ObjectPropertyAddress,
+		inQualifierDataSize: CF.UInt32,
+		inQualifierData: rawptr,
+		ioDataSize: ^CF.UInt32,
+		outData: rawptr,
+	) -> CF.OSStatus ---
+}
+
 @(private)
 AUDIO_QUEUE_BUFFERS :: 3
 
@@ -31,6 +45,7 @@ CoreAudio_State :: struct {
 	mu:               sync.Mutex,
 	space_cond:       sync.Cond,
 	drain_cond:       sync.Cond,
+	volume:           f32,
 	paused:           bool,
 	closing:          bool,
 	suppress_enqueue: bool,
@@ -133,6 +148,7 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 	state.period_frames = period_frames
 	state.channels = desc.channels
 	state.sample_rate = desc.sample_rate
+	state.volume = 1.0
 
 	asbd := make_coreaudio_asbd(desc.sample_rate, desc.channels)
 	if AT.QueueNewOutput(&asbd, coreaudio_output_cb, state, nil, nil, 0, &state.queue) != 0 || state.queue == nil {
@@ -274,6 +290,126 @@ backend_queued_frames :: proc(b: ^Backend_Stream) -> int {
 	sync.mutex_lock(&state.mu)
 	defer sync.mutex_unlock(&state.mu)
 	return state.ring_frames + state.in_flight_frames
+}
+
+@(private)
+get_audio_u32 :: proc(obj: AT.ObjectID, selector: AT.ObjectPropertySelector, scope: AT.ObjectPropertyScope) -> (u32, bool) {
+	addr := AT.ObjectPropertyAddress{
+		mSelector = selector,
+		mScope    = scope,
+		mElement  = AT.kObjectPropertyElementMain,
+	}
+	val: CF.UInt32
+	sz := CF.UInt32(size_of(val))
+	if AudioObjectGetPropertyData(obj, &addr, 0, nil, &sz, &val) != 0 {
+		return 0, false
+	}
+	return u32(val), true
+}
+
+@(private)
+get_audio_f64 :: proc(obj: AT.ObjectID, selector: AT.ObjectPropertySelector, scope: AT.ObjectPropertyScope) -> (f64, bool) {
+	addr := AT.ObjectPropertyAddress{
+		mSelector = selector,
+		mScope    = scope,
+		mElement  = AT.kObjectPropertyElementMain,
+	}
+	val: f64
+	sz := CF.UInt32(size_of(val))
+	if AudioObjectGetPropertyData(obj, &addr, 0, nil, &sz, &val) != 0 {
+		return 0, false
+	}
+	return val, true
+}
+
+@(private)
+current_output_device :: proc(queue: AT.QueueRef) -> AT.DeviceID {
+	uid: CF.StringRef
+	uid_sz := CF.UInt32(size_of(uid))
+	if AT.QueueGetProperty(queue, AT.kQueueProperty_CurrentDevice, &uid, &uid_sz) == 0 && uid != nil {
+		defer CF.Release(CF.TypeRef(uid))
+		dev_id: AT.DeviceID
+		tr := AT.ValueTranslation{
+			mInputData      = &uid,
+			mInputDataSize  = CF.UInt32(size_of(uid)),
+			mOutputData     = &dev_id,
+			mOutputDataSize = CF.UInt32(size_of(dev_id)),
+		}
+		addr := AT.ObjectPropertyAddress{
+			mSelector = AT.kHardwarePropertyTranslateUIDToDevice,
+			mScope    = AT.kObjectPropertyScopeGlobal,
+			mElement  = AT.kObjectPropertyElementMain,
+		}
+		tr_sz := CF.UInt32(size_of(tr))
+		if AudioObjectGetPropertyData(AT.kObjectSystemObject, &addr, 0, nil, &tr_sz, &tr) == 0 && dev_id != 0 {
+			return dev_id
+		}
+	}
+	def_id, ok := get_audio_u32(AT.kObjectSystemObject, AT.kHardwarePropertyDefaultOutputDevice, AT.kObjectPropertyScopeGlobal)
+	return AT.DeviceID(def_id) if ok else 0
+}
+
+@(private)
+backend_latency_frames :: proc(b: ^Backend_Stream) -> int {
+	if b.state == nil || b.state.queue == nil {
+		return 0
+	}
+	state := b.state
+	dev_id := current_output_device(state.queue)
+	if dev_id == 0 {
+		return 0
+	}
+
+	dev_rate, rate_ok := get_audio_f64(dev_id, AT.kDevicePropertyNominalSampleRate, AT.kObjectPropertyScopeOutput)
+	if !rate_ok || dev_rate <= 0 {
+		dev_rate = f64(state.sample_rate)
+	}
+
+	dev_lat, _ := get_audio_u32(dev_id, AT.kDevicePropertyLatency, AT.kObjectPropertyScopeOutput)
+	safety, _ := get_audio_u32(dev_id, AT.kDevicePropertySafetyOffset, AT.kObjectPropertyScopeOutput)
+	buf_frames, _ := get_audio_u32(dev_id, AT.kDevicePropertyBufferFrameSize, AT.kObjectPropertyScopeOutput)
+
+	stream_lat: u32
+	streams_addr := AT.ObjectPropertyAddress{
+		mSelector = AT.kDevicePropertyStreams,
+		mScope    = AT.kObjectPropertyScopeOutput,
+		mElement  = AT.kObjectPropertyElementMain,
+	}
+	streams: [16]AT.ObjectID
+	streams_sz := CF.UInt32(size_of(streams))
+	if AudioObjectGetPropertyData(dev_id, &streams_addr, 0, nil, &streams_sz, &streams[0]) == 0 && streams_sz >= size_of(AT.ObjectID) {
+		stream_lat, _ = get_audio_u32(streams[0], AT.kStreamPropertyLatency, AT.kObjectPropertyScopeGlobal)
+	}
+
+	total_dev_frames := f64(dev_lat + safety + buf_frames + stream_lat)
+	return int(total_dev_frames * f64(state.sample_rate) / dev_rate + 0.5)
+}
+
+@(private)
+backend_set_volume :: proc(b: ^Backend_Stream, gain: f32) -> bool {
+	if b.state == nil || b.state.queue == nil {
+		return false
+	}
+	state := b.state
+	_ = AT.QueueSetParameter(state.queue, AT.kQueueParam_VolumeRampTime, 0.005)
+	if AT.QueueSetParameter(state.queue, AT.kQueueParam_Volume, AT.QueueParameterValue(gain)) != 0 {
+		return false
+	}
+	sync.mutex_lock(&state.mu)
+	state.volume = gain
+	sync.mutex_unlock(&state.mu)
+	return true
+}
+
+@(private)
+backend_volume :: proc(b: ^Backend_Stream) -> f32 {
+	if b.state == nil {
+		return 0
+	}
+	state := b.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	return state.volume
 }
 
 @(private)

@@ -1,6 +1,7 @@
 package audio
 
 import "core:log"
+import "core:math"
 import "core:testing"
 
 @(test)
@@ -46,7 +47,11 @@ test_invalid_params_and_handles :: proc(t: ^testing.T) {
 	testing.expect_value(t, perr, Error.Invalid_Stream)
 	testing.expect(t, !wait(0, 0), "wait on invalid stream must return false")
 	testing.expect_value(t, queued_frames(0), 0)
+	testing.expect_value(t, latency_frames(0), 0)
 	testing.expect(t, !set_paused(0, true), "set_paused on invalid stream must return false")
+	testing.expect(t, !set_volume(0, 0.5), "set_volume on invalid stream must return false")
+	testing.expect(t, !set_volume(0, math.nan_f32()), "set_volume must reject NaN")
+	testing.expect_value(t, volume(0), f32(0))
 	testing.expect_value(t, sample_rate(0), u32(0))
 	testing.expect_value(t, channels(0), u32(0))
 	clear(0)
@@ -59,37 +64,55 @@ test_audio_smoke :: proc(t: ^testing.T) {
 	s, err := open({sample_rate = 48000, channels = 2, buffer_ms = 50})
 	if err == .Library_Missing || err == .Open_Failed {
 		log.infof("skipping live audio smoke test: %v", err)
-		return
+	} else {
+		testing.expect_value(t, err, Error.None)
+		testing.expect(t, s != 0, "opened stream handle must be non-zero")
+		testing.expect_value(t, sample_rate(s), u32(48000))
+		testing.expect_value(t, channels(s), u32(2))
+		testing.expect_value(t, volume(s), f32(1.0))
+		testing.expect(t, latency_frames(s) >= 0, "latency_frames must be non-negative")
+
+		testing.expect(t, set_volume(s, 0.5), "set_volume(0.5) must succeed")
+		testing.expect_value(t, volume(s), f32(0.5))
+		testing.expect(t, set_volume(s, 0.0), "set_volume(0.0) must succeed")
+		testing.expect_value(t, volume(s), f32(0.0))
+		testing.expect(t, set_volume(s, 2.0), "set_volume(2.0) must clamp to 1.0")
+		testing.expect_value(t, volume(s), f32(1.0))
+		testing.expect(t, set_volume(s, -1.0), "set_volume(-1.0) must clamp to 0.0")
+		testing.expect_value(t, volume(s), f32(0.0))
+		testing.expect(t, !set_volume(s, math.nan_f32()), "set_volume(NaN) must fail")
+		testing.expect_value(t, volume(s), f32(0.0))
+		testing.expect(t, set_volume(s, 1.0), "set_volume(1.0) must restore gain")
+
+		silence: [512]f32
+		n, perr := push(s, silence[:])
+		testing.expect_value(t, perr, Error.None)
+		testing.expect(t, n >= 0 && n <= 256, "frames written should be within slice bounds")
+		testing.expect(t, queued_frames(s) >= 0, "queued_frames must be non-negative")
+		testing.expect(t, wait(s, 100), "wait should report room on buffered stream")
+
+		_ = set_paused(s, true)
+		_ = set_paused(s, false)
+		clear(s)
+		drain(s)
+		close(s)
+
+		_, err_after := push(s, silence[:])
+		testing.expect_value(t, err_after, Error.Invalid_Stream)
+		shutdown()
+
+		// Verify open -> close -> shutdown can be repeated in one process.
+		s2, err2 := open({sample_rate = 48000, channels = 2, buffer_ms = 50})
+		testing.expect_value(t, err2, Error.None)
+		if err2 == .None {
+			close(s2)
+		}
+		shutdown()
 	}
-	testing.expect_value(t, err, Error.None)
-	testing.expect(t, s != 0, "opened stream handle must be non-zero")
-	testing.expect_value(t, sample_rate(s), u32(48000))
-	testing.expect_value(t, channels(s), u32(2))
 
-	silence: [512]f32
-	n, perr := push(s, silence[:])
-	testing.expect_value(t, perr, Error.None)
-	testing.expect(t, n >= 0 && n <= 256, "frames written should be within slice bounds")
-	testing.expect(t, queued_frames(s) >= 0, "queued_frames must be non-negative")
-	testing.expect(t, wait(s, 100), "wait should report room on buffered stream")
-
-	_ = set_paused(s, true)
-	_ = set_paused(s, false)
-	clear(s)
-	drain(s)
-	close(s)
-
-	_, err_after := push(s, silence[:])
-	testing.expect_value(t, err_after, Error.Invalid_Stream)
-	shutdown()
-
-	// Verify open -> close -> shutdown can be repeated in one process.
-	s2, err2 := open({sample_rate = 48000, channels = 2, buffer_ms = 50})
-	testing.expect_value(t, err2, Error.None)
-	if err2 == .None {
-		close(s2)
+	when ODIN_OS == .Linux {
+		check_no_audio_pipewire(t)
 	}
-	shutdown()
 }
 
 @(test)

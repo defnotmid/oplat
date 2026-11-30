@@ -142,13 +142,52 @@ wait :: proc(s: Stream, timeout_ms: i32) -> bool {
 	return backend_wait(&slot.backend, timeout_ms)
 }
 
-// queued_frames returns the approximate number of frames still queued for playback.
+// queued_frames returns the approximate number of caller-pushed frames still
+// queued for playback across audio/'s buffer and the OS stream buffer,
+// excluding hardware/graph output latency; it reaches 0 once pushed audio
+// finishes playing.
 queued_frames :: proc(s: Stream) -> int {
 	slot := resolve_slot(s)
 	if slot == nil {
 		return 0
 	}
 	return backend_queued_frames(&slot.backend)
+}
+
+// latency_frames returns the approximate output device and OS graph latency
+// in frames at sample_rate(s), separate from queued_frames(s) (total delay
+// from a newly pushed frame to the speaker is queued_frames(s) + latency_frames(s)).
+// Latency changes when the output device changes (for example Bluetooth or
+// switching default outputs), so query it each time rather than caching once.
+latency_frames :: proc(s: Stream) -> int {
+	slot := resolve_slot(s)
+	if slot == nil {
+		return 0
+	}
+	return backend_latency_frames(&slot.backend)
+}
+
+// set_volume sets the linear per-stream gain in [0.0, 1.0] (clamped; default 1.0),
+// leaving the OS/desktop volume mixer untouched. Returns false for an invalid
+// stream or NaN.
+set_volume :: proc(s: Stream, gain: f32) -> bool {
+	if gain != gain {
+		return false
+	}
+	slot := resolve_slot(s)
+	if slot == nil {
+		return false
+	}
+	return backend_set_volume(&slot.backend, clamp(gain, 0.0, 1.0))
+}
+
+// volume returns the stream's current linear per-stream gain in [0.0, 1.0].
+volume :: proc(s: Stream) -> f32 {
+	slot := resolve_slot(s)
+	if slot == nil {
+		return 0
+	}
+	return backend_volume(&slot.backend)
 }
 
 // clear immediately discards any queued audio and prepares the stream for new writes.
