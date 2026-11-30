@@ -13,8 +13,12 @@
 //   pointers never are, so a barrier is the caller's:
 //   each encoder updates a fence of its own when done, and every encoder
 //   after a barrier waits for the fences of the encoders between the barrier
-//   before and it. Across command buffers a barrier also waits on the
-//   timeline event for the last point submitted before it was recorded.
+//   before and it. Each submit ends with an empty encoder that waits for all
+//   of its command buffer's fences and for the submit before's tail, then
+//   updates a tail fence of its own; across command buffers a barrier waits
+//   for the last tail submitted before it was recorded, on the GPU, not for
+//   whole command buffers. A tail fence is reused only once every command
+//   buffer that updates or waits for it is done.
 // - The tables (GPU_LAYOUT.md): [[buffer(1)]] is the Tables header, every
 //   field the address of one MTLResourceID per texture slot, sampled or
 //   stored, and [[buffer(2)]] the MAX_SAMPLERS samplers' IDs; each pass binds
@@ -46,7 +50,18 @@ Device_Backend :: struct {
 	// The timestamp counters, where passes can sample them; nil: none.
 	timestamps:   ^MTL.CounterSet,
 	name_storage: [256]u8,
+	// The last submit's tail fence (_submit), which follows every submit
+	// before it; nil before the first. Tail fences are reused once `busy`,
+	// the last point that updates or waits for one, is done.
+	tail:         ^MTL.Fence,
+	tails:        [dynamic]Tail_Fence,
 }
+
+Tail_Fence :: struct {
+	fence: ^MTL.Fence,
+	busy:  u64,
+}
+
 
 // GPU_LAYOUT.md's Tables struct: ten typed views, one address.
 TABLE_VIEWS :: 10
@@ -79,15 +94,19 @@ Recorder_Backend :: struct {
 	// a pass, a barrier, the other kind or the submit.
 	blit:      ^MTL.BlitCommandEncoder,
 	compute:   ^MTL.ComputeCommandEncoder,
-	// Fences, made as needed and reused from each begin: fences[:used] were
-	// updated by this command buffer's encoders, fences[epoch:used] since the
-	// last barrier, and each new encoder waits for fences[wait_from:wait_to].
+	// Fences, made as needed and reused from each begin (once the last
+	// submit is done): fences[:used] were updated by this command buffer's
+	// encoders, fences[epoch:used] since the last barrier, and each new
+	// encoder waits for fences[wait_from:wait_to] and for tail_wait, the
+	// device's tail fence when the last barrier found one newer than `tail`,
+	// the last this command buffer waits for.
 	fences:    [dynamic]^MTL.Fence,
 	used:      int,
 	epoch:     int,
 	wait_from: int,
 	wait_to:   int,
-	waited:    u64, // the timeline point this command buffer already waits for
+	tail:      ^MTL.Fence,
+	tail_wait: ^MTL.Fence,
 	// Three timestamps per timed pass, made with the first one: its vertex
 	// stage's start and end, and its fragment stage's end.
 	counters:  ^MTL.CounterSampleBuffer,
@@ -306,6 +325,8 @@ _device_destroy :: proc(d: ^Device) {
 	for smp in d.samplers do if smp != nil do smp->release()
 	for b in ([3]^MTL.Buffer{d.ids, d.tables, d.sampler_ids}) do if b != nil do b->release()
 	if d.timestamps != nil do d.timestamps->release()
+	for t in d.tails do t.fence->release()
+	delete(d.tails)
 	if d.event != nil do d.event->release()
 	if d.queue != nil do d.queue->release()
 	if d.residency != nil do d.residency->release()
@@ -562,7 +583,8 @@ _begin :: proc(r: ^Recorder) {
 	drop(r)
 	r.cmd = r.device.queue->commandBuffer()
 	r.cmd->retain()
-	r.used, r.epoch, r.wait_from, r.wait_to, r.waited = 0, 0, 0, 0, 0
+	r.used, r.epoch, r.wait_from, r.wait_to = 0, 0, 0, 0
+	r.tail, r.tail_wait = nil, nil
 }
 
 // The fence the encoder ending now updates.
@@ -583,6 +605,7 @@ blit_encoder :: proc(r: ^Recorder) -> ^MTL.BlitCommandEncoder {
 		r.blit = r.cmd->blitCommandEncoder()
 		r.blit->retain()
 		for f in r.fences[r.wait_from:r.wait_to] do r.blit->waitForFence(f)
+		if r.tail_wait != nil do r.blit->waitForFence(r.tail_wait)
 	}
 	return r.blit
 }
@@ -598,6 +621,7 @@ compute_encoder :: proc(r: ^Recorder) -> ^MTL.ComputeCommandEncoder {
 		r.compute = r.cmd->computeCommandEncoderWithDispatchType(.Concurrent)
 		r.compute->retain()
 		for f in r.fences[r.wait_from:r.wait_to] do r.compute->waitForFence(f)
+		if r.tail_wait != nil do r.compute->waitForFence(r.tail_wait)
 		MTL.ComputeCommandEncoder_setBuffer_offset_atIndex(r.compute, r.device.tables, 0, 1)
 		MTL.ComputeCommandEncoder_setBuffer_offset_atIndex(r.compute, r.device.sampler_ids, 0, 2)
 	}
@@ -678,6 +702,7 @@ _pass_begin :: proc(r: ^Recorder, pass: Pass) {
 	// Both stages: a pass with no draws still loads, clears and stores its
 	// targets, which a vertex-stage wait wouldn't hold back.
 	for f in r.fences[r.wait_from:r.wait_to] do r.render->waitForFence(f, {.StageVertex, .StageFragment})
+	if r.tail_wait != nil do r.render->waitForFence(r.tail_wait, {.StageVertex, .StageFragment})
 	MTL.RenderCommandEncoder_setVertexBuffer_offset_atIndex(r.render, d.tables, 0, 1)
 	MTL.RenderCommandEncoder_setFragmentBuffer(r.render, d.tables, 0, 1)
 	MTL.RenderCommandEncoder_setVertexBuffer_offset_atIndex(r.render, d.sampler_ids, 0, 2)
@@ -745,18 +770,16 @@ _dispatch :: proc(r: ^Recorder, row: ^Compute_Row, push: []u8, groups: [3]u32) {
 _barrier :: proc(r: ^Recorder, before, after: Stages) {
 	if before <= {.Host} || after <= {.Host} do return
 	end_encoder(r)
+	// The encoders since the last barrier, which followed what came before
+	// them; two barriers with no encoder between them wait for the same.
+	if r.used > r.epoch {
+		r.wait_from, r.wait_to, r.epoch = r.epoch, r.used, r.used
+		r.tail_wait = nil
+	}
+	// Earlier command buffers: the last tail, unless this one waits for it.
 	d := r.device
-	last: u64
-	{
-		sync.guard(&d.mutex)
-		last = d.timeline
-	}
-	if last > r.waited {
-		r.cmd->encodeWaitForEvent((^MTL.Event)(d.event), last)
-		r.waited = last
-	}
-	// Two barriers with no encoder between them wait for the same fences.
-	if r.used > r.epoch do r.wait_from, r.wait_to, r.epoch = r.epoch, r.used, r.used
+	sync.guard(&d.mutex)
+	if d.tail != nil && d.tail != r.tail do r.tail, r.tail_wait = d.tail, d.tail
 }
 
 _copy_buffer_to_texture :: proc(r: ^Recorder, slab: ^Block_Row, offset: int, tex: ^Texture_Row, region: Texture_Region) {
@@ -789,6 +812,33 @@ _copy_texture_to_buffer :: proc(r: ^Recorder, tex: ^Texture_Row, slab: ^Block_Ro
 _submit :: proc(r: ^Recorder, point: u64) {
 	d := r.device
 	end_encoder(r)
+	if r.used > 0 {
+		// The tail: after this command buffer's encoders and the tail
+		// before, so it follows every submit up to this one. Each encoder
+		// after a barrier waited for every one in the epoch before, so the
+		// last two epochs' fences (fences[wait_from:used]) stand for them
+		// all; with no barrier, that is every fence.
+		pool := NS.scoped_autoreleasepool()
+		_ = pool
+		done := _completed(d)
+		i := len(d.tails)
+		for t, k in d.tails do if t.busy <= done && t.fence != d.tail && t.fence != r.tail {
+			i = k
+			break
+		}
+		if i == len(d.tails) {
+			if d.tails == nil do d.tails = make([dynamic]Tail_Fence, 0, 8, d.allocator)
+			append(&d.tails, Tail_Fence{fence = d.mtl->newFence()})
+		}
+		tail := r.cmd->blitCommandEncoder()
+		for f in r.fences[r.wait_from:r.used] do tail->waitForFence(f)
+		if d.tail != nil do tail->waitForFence(d.tail)
+		tail->updateFence(d.tails[i].fence)
+		tail->endEncoding()
+		for &t in d.tails do if t.fence == d.tail || t.fence == r.tail do t.busy = point
+		d.tails[i].busy = point
+		d.tail = d.tails[i].fence
+	}
 	for i in 0 ..< r.acquired_n {
 		row := &d.surfaces[slots_check(&d.surface_slots, u32(r.acquired[i]))]
 		MTL.CommandBuffer_presentDrawable_(r.cmd, row.drawable)

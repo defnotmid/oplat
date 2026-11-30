@@ -302,6 +302,58 @@ test_one_device :: proc(t: ^testing.T) {
 	device_destroy(&second)
 }
 
+// A barrier orders work in earlier submits too. 32 submits from four
+// recorders in turn, each waited for only before its recorder begins again,
+// so three may be in flight, each copy 4 MB from the buffer the submit
+// before wrote into the other, after a Copy -> Copy barrier; the last
+// buffer's bytes are the first's. A copy that read before the submit before
+// had written would leave others.
+@(test)
+test_submit_chain :: proc(t: ^testing.T) {
+	d: Device
+	if !open(t, &d) do return
+	defer device_destroy(&d)
+	SIZE :: 4 << 20
+	src, e0 := slab_create(&d, .Cpu_Write, SIZE)
+	a, e1 := slab_create(&d, .Gpu_Only, SIZE)
+	b, e2 := slab_create(&d, .Gpu_Only, SIZE)
+	back, e3 := slab_create(&d, .Cpu_Read, SIZE)
+	if !testing.expect(t, e0 == .None && e1 == .None && e2 == .None && e3 == .None) do return
+	defer for s in ([4]Slab{src, a, b, back}) do slab_destroy(&d, s)
+	for &v, i in slab_cpu(&d, src) do v = u8(i * 131 + i / 4093)
+	recs: [4]Recorder
+	for &r in recs do if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer for &r in recs do recorder_destroy(&r)
+	begin(&recs[0])
+	copy_buffer_to_buffer(&recs[0], slab_gpu(&d, src), slab_gpu(&d, a), SIZE)
+	submit(&recs[0])
+	from, into := a, b
+	for i in 1 ..= 32 {
+		r := &recs[i % len(recs)]
+		if !testing.expect(t, wait(&d, r.point, WAIT_NS), "wait timed out") do return
+		begin(r)
+		barrier(r, {.Copy}, {.Copy})
+		copy_buffer_to_buffer(r, slab_gpu(&d, from), slab_gpu(&d, into), SIZE)
+		submit(r)
+		from, into = into, from
+	}
+	r := &recs[33 % len(recs)]
+	if !testing.expect(t, wait(&d, r.point, WAIT_NS), "wait timed out") do return
+	begin(r)
+	barrier(r, {.Copy}, {.Copy})
+	copy_buffer_to_buffer(r, slab_gpu(&d, from), slab_gpu(&d, back), SIZE)
+	barrier(r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(r), WAIT_NS), "wait timed out") do return
+	for &q in recs do if !testing.expect(t, wait(&d, q.point, WAIT_NS), "wait timed out") do return
+	// The pattern again, not read back from src: a Cpu_Write slab is
+	// write-combined on a discrete GPU, slow for the CPU to read.
+	got := slab_cpu(&d, back)
+	wrong := 0
+	for i in 0 ..< SIZE do if got[i] != u8(i * 131 + i / 4093) do wrong += 1
+	testing.expectf(t, wrong == 0, "%d of %d bytes wrong after 32 chained submits", wrong, SIZE)
+	testing.expect_value(t, d.validation_errors, 0)
+}
+
 // A device_init that fails frees what it made, with no device to ask, and
 // leaves no Device live, so the next one in the process succeeds. Here the
 // Vulkan library it names isn't there; a machine with no Vulkan device takes
