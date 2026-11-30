@@ -1335,6 +1335,7 @@ backend_end_frame :: proc(slot: ^Window_Slot, frame: Frame) -> Error {
 
 @(private)
 backend_shutdown :: proc() {
+	backend_tray_shutdown()
 	if g_w32.initialized && g_w32.class_atom != 0 {
 		_ = win.UnregisterClassW("OplatWindow", g_w32.hinstance)
 	}

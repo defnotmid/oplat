@@ -1696,8 +1696,17 @@ backend_close :: proc(slot: ^Window_Slot) {
 
 @(private)
 pump_wayland :: proc(timeout_ms: i32) {
+	tray_linux_dispatch()
 	dpy := g_wl_state.display
 	if dpy == nil {
+		tray_pfds: [16]linux.Poll_Fd
+		n_tray := tray_linux_poll_fds(tray_pfds[:])
+		if n_tray > 0 && timeout_ms != 0 {
+			rc, perr := linux.poll(tray_pfds[:n_tray], timeout_ms)
+			if perr == .NONE && rc > 0 {
+				tray_linux_dispatch()
+			}
+		}
 		return
 	}
 	g_wl.display_dispatch_pending(dpy)
@@ -1708,16 +1717,21 @@ pump_wayland :: proc(timeout_ms: i32) {
 		return
 	}
 
-	pfd := [1]linux.Poll_Fd{{
+	pfds: [17]linux.Poll_Fd
+	pfds[0] = linux.Poll_Fd{
 		fd     = linux.Fd(g_wl.display_get_fd(dpy)),
 		events = {.IN},
-	}}
-	rc, perr := linux.poll(pfd[:], timeout_ms)
-	if perr == .NONE && rc > 0 && (.IN in pfd[0].revents) {
+	}
+	n_tray := tray_linux_poll_fds(pfds[1:])
+	rc, perr := linux.poll(pfds[:1 + n_tray], timeout_ms)
+	if perr == .NONE && rc > 0 && (.IN in pfds[0].revents) {
 		g_wl.display_read_events(dpy)
 		g_wl.display_dispatch_pending(dpy)
 	} else {
 		g_wl.display_cancel_read(dpy)
+	}
+	if perr == .NONE && rc > 0 && n_tray > 0 {
+		tray_linux_dispatch()
 	}
 }
 
@@ -2164,4 +2178,5 @@ backend_shutdown :: proc() {
 	}
 	g_wl_state = {}
 	unload_wayland_libs()
+	backend_tray_shutdown()
 }

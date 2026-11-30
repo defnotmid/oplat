@@ -7,9 +7,28 @@ import "core:mem"
 // Zero represents no window.
 Window :: distinct u32
 
+// Tray is an opaque, generational handle to a system tray item.
+// Zero represents no tray item.
+Tray :: distinct u32
+
 MAX_WINDOWS :: 16
+MAX_TRAYS :: 8
+MAX_TRAY_ITEMS :: 32
 EVENT_RING_CAP :: 512
 MAX_CHROME_CLIENT_RECTS :: 64
+
+Tray_Item :: struct {
+	id:    u32,
+	label: string,
+}
+
+Tray_Desc :: struct {
+	tooltip:     string,
+	icon_rgba:   []u8,
+	icon_width:  i32,
+	icon_height: i32,
+	items:       []Tray_Item,
+}
 
 Rect :: struct {
 	x, y, w, h: f32,
@@ -159,6 +178,9 @@ Event_Kind :: enum u8 {
 	Mouse_Up,
 	Scroll,
 	Drop,
+	// Tray carries a system tray activation or menu click; ev.tray identifies
+	// the item and ev.tray_item is 0 for an icon click or the clicked Tray_Item.id.
+	Tray,
 }
 
 // Event carries a single window or input event returned by poll or wait.
@@ -167,6 +189,8 @@ Event_Kind :: enum u8 {
 Event :: struct {
 	kind:         Event_Kind,
 	window:       Window,
+	tray:         Tray,
+	tray_item:    u32,
 	width:        i32,
 	height:       i32,
 	pixel_width:  i32,
@@ -277,6 +301,15 @@ Window_Slot :: struct {
 }
 
 @(private)
+Tray_Slot :: struct {
+	active:     bool,
+	gen:        u16,
+	item_ids:   [MAX_TRAY_ITEMS]u32,
+	item_count: int,
+	backend:    Backend_Tray,
+}
+
+@(private)
 Event_Ring :: struct {
 	items:        [EVENT_RING_CAP]Event,
 	head:         int,
@@ -301,6 +334,8 @@ Drop_Store :: struct {
 
 @(private)
 g_windows: [MAX_WINDOWS]Window_Slot
+@(private)
+g_trays: [MAX_TRAYS]Tray_Slot
 @(private)
 g_events: Event_Ring
 @(private)
@@ -343,6 +378,33 @@ handle_for_slot :: proc(slot: ^Window_Slot) -> Window {
 		return 0
 	}
 	return pack_handle(u16(idx), slot.gen)
+}
+
+@(private)
+pack_tray_handle :: proc(idx: u16, gen: u16) -> Tray {
+	return Tray((u32(gen) << 16) | u32(idx))
+}
+
+@(private)
+unpack_tray_handle :: proc(t: Tray) -> (idx: u16, gen: u16) {
+	raw := u32(t)
+	return u16(raw & 0xFFFF), u16(raw >> 16)
+}
+
+@(private)
+resolve_tray_slot :: proc(t: Tray) -> ^Tray_Slot {
+	if t == 0 {
+		return nil
+	}
+	idx, gen := unpack_tray_handle(t)
+	if idx == 0 || int(idx) >= MAX_TRAYS {
+		return nil
+	}
+	slot := &g_trays[idx]
+	if !slot.active || slot.gen != gen {
+		return nil
+	}
+	return slot
 }
 
 // Only coalescable or regenerable events may be dropped/evicted on ring overflow;
@@ -1150,11 +1212,125 @@ held_keys :: proc(w: Window, out: []Key) -> []Key {
 	return out[:n]
 }
 
-// shutdown closes all open windows and releases display/OS resources.
+@(private)
+rgba_to_bgra_bytes :: proc(dst, src: []u8, width, height: i32) {
+	count := int(width) * int(height) * 4
+	for i := 0; i < count; i += 4 {
+		dst[i + 0] = src[i + 2]
+		dst[i + 1] = src[i + 1]
+		dst[i + 2] = src[i + 0]
+		dst[i + 3] = src[i + 3]
+	}
+}
+
+@(private)
+rgba_to_argb32_be_bytes :: proc(dst, src: []u8, width, height: i32) {
+	count := int(width) * int(height) * 4
+	for i := 0; i < count; i += 4 {
+		dst[i + 0] = src[i + 3]
+		dst[i + 1] = src[i + 0]
+		dst[i + 2] = src[i + 1]
+		dst[i + 3] = src[i + 2]
+	}
+}
+
+// tray_open creates a system tray icon and optional popup menu. Returns .Unsupported
+// when no system tray host is available (never a silent no-op). Item activations
+// arrive via poll/wait as Event{kind = .Tray, tray = handle, tray_item = id} where
+// tray_item == 0 identifies a click on the icon itself.
+tray_open :: proc(desc: Tray_Desc) -> (Tray, Error) {
+	if desc.icon_width <= 0 || desc.icon_height <= 0 {
+		return 0, .Invalid_Param
+	}
+	need_bytes := int(desc.icon_width) * int(desc.icon_height) * 4
+	if len(desc.icon_rgba) < need_bytes {
+		return 0, .Invalid_Param
+	}
+	if len(desc.items) > MAX_TRAY_ITEMS {
+		return 0, .Invalid_Param
+	}
+	for item, i in desc.items {
+		if len(item.label) == 0 {
+			continue
+		}
+		if item.id == 0 {
+			return 0, .Invalid_Param
+		}
+		for prev in desc.items[:i] {
+			if len(prev.label) > 0 && prev.id == item.id {
+				return 0, .Invalid_Param
+			}
+		}
+	}
+
+	slot_idx: u16 = 0
+	for i := 1; i < MAX_TRAYS; i += 1 {
+		if !g_trays[i].active {
+			slot_idx = u16(i)
+			break
+		}
+	}
+	if slot_idx == 0 {
+		return 0, .Full
+	}
+
+	slot := &g_trays[slot_idx]
+	if slot.gen == 0 {
+		slot.gen = 1
+	}
+	slot.active = true
+	slot.item_count = len(desc.items)
+	for item, i in desc.items {
+		slot.item_ids[i] = item.id
+	}
+	slot.backend = {}
+
+	handle := pack_tray_handle(slot_idx, slot.gen)
+	err := backend_tray_open(slot, handle, desc)
+	if err != .None {
+		slot.active = false
+		slot.item_count = 0
+		slot.backend = {}
+		return 0, err
+	}
+	return handle, .None
+}
+
+// tray_close removes a system tray item and invalidates its handle.
+tray_close :: proc(t: Tray) {
+	slot := resolve_tray_slot(t)
+	if slot == nil {
+		return
+	}
+	backend_tray_close(slot)
+	slot.active = false
+	slot.item_count = 0
+	slot.backend = {}
+	slot.gen += 1
+	if slot.gen == 0 {
+		slot.gen = 1
+	}
+}
+
+// tray_set_tooltip updates the tooltip / status label of an active tray item.
+tray_set_tooltip :: proc(t: Tray, tooltip: string) {
+	slot := resolve_tray_slot(t)
+	if slot == nil {
+		return
+	}
+	backend_tray_set_tooltip(slot, tooltip)
+}
+
+// shutdown closes all open windows and trays and releases display/OS resources.
 shutdown :: proc() {
 	for i := 1; i < MAX_WINDOWS; i += 1 {
 		if g_windows[i].active {
 			close(pack_handle(u16(i), g_windows[i].gen))
+		}
+	}
+	for i := 1; i < MAX_TRAYS; i += 1 {
+		if g_trays[i].active {
+			tray_close(pack_tray_handle(u16(i), g_trays[i].gen))
 		}
 	}
 	g_events = {}

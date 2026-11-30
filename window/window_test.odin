@@ -680,3 +680,87 @@ test_appkit_hidden_smoke :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+@(test)
+test_tray_handle_and_validation :: proc(t: ^testing.T) {
+	testing.expect(t, resolve_tray_slot(0) == nil, "zero tray handle must be invalid")
+
+	h := pack_tray_handle(1, 5)
+	idx, gen := unpack_tray_handle(h)
+	testing.expect_value(t, idx, u16(1))
+	testing.expect_value(t, gen, u16(5))
+
+	saved := g_trays[1]
+	defer g_trays[1] = saved
+	g_trays[1] = Tray_Slot{
+		active = true,
+		gen    = 5,
+	}
+	testing.expect(t, resolve_tray_slot(h) == &g_trays[1], "matching tray generation should resolve")
+	testing.expect(t, resolve_tray_slot(pack_tray_handle(1, 6)) == nil, "mismatched tray generation must fail")
+	g_trays[1].active = false
+	testing.expect(t, resolve_tray_slot(h) == nil, "inactive tray slot must not resolve")
+
+	px: [4 * 4 * 4]u8
+	t0, err0 := tray_open({icon_rgba = px[:], icon_width = 0, icon_height = 4})
+	testing.expect_value(t, t0, Tray(0))
+	testing.expect_value(t, err0, Error.Invalid_Param)
+
+	t1, err1 := tray_open({icon_rgba = px[:10], icon_width = 4, icon_height = 4})
+	testing.expect_value(t, t1, Tray(0))
+	testing.expect_value(t, err1, Error.Invalid_Param)
+
+	zero_id := [1]Tray_Item{{id = 0, label = "Bad"}}
+	t2, err2 := tray_open({icon_rgba = px[:], icon_width = 4, icon_height = 4, items = zero_id[:]})
+	testing.expect_value(t, t2, Tray(0))
+	testing.expect_value(t, err2, Error.Invalid_Param)
+
+	dup_id := [2]Tray_Item{{id = 7, label = "A"}, {id = 7, label = "B"}}
+	t3, err3 := tray_open({icon_rgba = px[:], icon_width = 4, icon_height = 4, items = dup_id[:]})
+	testing.expect_value(t, t3, Tray(0))
+	testing.expect_value(t, err3, Error.Invalid_Param)
+
+	too_many: [MAX_TRAY_ITEMS + 1]Tray_Item
+	for i := 0; i < len(too_many); i += 1 {
+		too_many[i] = Tray_Item{id = u32(i + 1), label = "X"}
+	}
+	t4, err4 := tray_open({icon_rgba = px[:], icon_width = 4, icon_height = 4, items = too_many[:]})
+	testing.expect_value(t, t4, Tray(0))
+	testing.expect_value(t, err4, Error.Invalid_Param)
+
+	tray_set_tooltip(0, "noop")
+	tray_close(0)
+}
+
+@(test)
+test_tray_event_non_droppable :: proc(t: ^testing.T) {
+	ring: Event_Ring
+	ring_push(&ring, Event{kind = .Mouse_Move, x = 1, y = 2})
+	ring_push(&ring, Event{kind = .Tray, tray = Tray(0x00010002), tray_item = 42})
+	for i := 0; i < EVENT_RING_CAP; i += 1 {
+		ring_push(&ring, Event{kind = .Mouse_Move, x = f32(i + 10), y = 0})
+		ring_push(&ring, Event{kind = .Frame, window = Window(i + 1)})
+	}
+	out: [EVENT_RING_CAP]Event
+	ev := ring_drain(&ring, out[:])
+	found := false
+	for e in ev {
+		if e.kind == .Tray && e.tray == Tray(0x00010002) && e.tray_item == 42 {
+			found = true
+			break
+		}
+	}
+	testing.expect(t, found, "Tray event must never be evicted on overflow")
+}
+
+@(test)
+test_tray_pixel_conversion :: proc(t: ^testing.T) {
+	src := [8]u8{0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0xCC, 0xDD}
+	bgra: [8]u8
+	rgba_to_bgra_bytes(bgra[:], src[:], 2, 1)
+	testing.expect_value(t, bgra, [8]u8{0x33, 0x22, 0x11, 0x44, 0xCC, 0xBB, 0xAA, 0xDD})
+
+	argb: [8]u8
+	rgba_to_argb32_be_bytes(argb[:], src[:], 2, 1)
+	testing.expect_value(t, argb, [8]u8{0x44, 0x11, 0x22, 0x33, 0xDD, 0xAA, 0xBB, 0xCC})
+}
