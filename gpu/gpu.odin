@@ -92,8 +92,22 @@ Format :: enum u8 {
 	// 32-bit floats (Apple's GPUs have none of them).
 	R32_Float,
 	D32_Float, // depth
+	// Block compressed: each 4x4 block of texels is FORMAT_SIZE bytes, and
+	// the texture is only sampled. BC is the one family every Vulkan device
+	// gpu/ runs on and every Apple silicon Mac has. Not implemented yet:
+	// texture_create asserts.
+	BC1_Unorm, // RGB with 1-bit alpha
+	BC4_Unorm, // R
+	BC5_Unorm, // RG, such as normal maps
+	BC6H_UFloat, // RGB half float, unsigned: HDR
+	BC7_Unorm, // RGBA
 }
 
+// The BC formats.
+@(private)
+FORMATS_BC :: bit_set[Format]{.BC1_Unorm, .BC4_Unorm, .BC5_Unorm, .BC6H_UFloat, .BC7_Unorm}
+
+// Bytes per texel, or per 4x4 block of a BC format.
 FORMAT_SIZE := [Format]u32 {
 	.Invalid      = 0,
 	.RGBA8_Unorm  = 4,
@@ -105,6 +119,11 @@ FORMAT_SIZE := [Format]u32 {
 	.R16_Unorm    = 2,
 	.R32_Float    = 4,
 	.D32_Float    = 4,
+	.BC1_Unorm    = 8,
+	.BC4_Unorm    = 8,
+	.BC5_Unorm    = 16,
+	.BC6H_UFloat  = 16,
+	.BC7_Unorm    = 16,
 }
 
 Texture_Usage :: bit_set[enum u8 {
@@ -577,6 +596,7 @@ device_destroy :: proc(d: ^Device) {
 
 texture_create :: proc(d: ^Device, desc: Texture_Desc) -> (Texture, Error) {
 	assert(desc.width > 0 && desc.height > 0 && desc.format != .Invalid)
+	assert(desc.format not_in FORMATS_BC, "BC formats aren't implemented yet")
 	// Every device stores RGBA8_Unorm; BGRA8_Unorm storage is optional on Vulkan.
 	assert(.Storage not_in desc.usage || desc.format == .RGBA8_Unorm, "storage textures are RGBA8_Unorm")
 	desc := desc
@@ -776,7 +796,8 @@ slab_cpu :: proc(d: ^Device, s: Slab) -> []u8 {
 // submitting meanwhile. The slot is taken first, so only this caller sees
 // the row until the handle is returned.
 pipeline_create :: proc(d: ^Device, desc: Graphics_Pipeline_Desc) -> (Graphics_Pipeline, Error) {
-	for c in desc.colors do assert(!c.blend || c.format != .R32_Float, "R32_Float isn't blended")
+	for c in desc.colors do assert((!c.blend || c.format != .R32_Float) && c.format not_in FORMATS_BC, "R32_Float isn't blended, and a BC format is only sampled")
+	assert(desc.depth_format == .Invalid || desc.depth_format == .D32_Float, "the depth format is D32_Float")
 	slot, h, ok := 0, u32(0), false
 	{
 		sync.guard(&d.mutex)

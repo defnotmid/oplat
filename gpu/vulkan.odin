@@ -114,6 +114,11 @@ VK_FORMAT := [Format]vk.Format {
 	.R16_Unorm    = .R16_UNORM,
 	.R32_Float    = .R32_SFLOAT,
 	.D32_Float    = .D32_SFLOAT,
+	.BC1_Unorm    = .BC1_RGBA_UNORM_BLOCK,
+	.BC4_Unorm    = .BC4_UNORM_BLOCK,
+	.BC5_Unorm    = .BC5_UNORM_BLOCK,
+	.BC6H_UFloat  = .BC6H_UFLOAT_BLOCK,
+	.BC7_Unorm    = .BC7_UNORM_BLOCK,
 }
 
 VK_BLEND := [Blend_Factor]vk.BlendFactor {

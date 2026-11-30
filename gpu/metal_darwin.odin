@@ -100,6 +100,11 @@ MTL_FORMAT := [Format]MTL.PixelFormat {
 	.R16_Unorm    = .R16Unorm,
 	.R32_Float    = .R32Float,
 	.D32_Float    = .Depth32Float,
+	.BC1_Unorm    = .BC1_RGBA,
+	.BC4_Unorm    = .BC4_RUnorm,
+	.BC5_Unorm    = .BC5_RGUnorm,
+	.BC6H_UFloat  = .BC6H_RGBUfloat,
+	.BC7_Unorm    = .BC7_RGBAUnorm,
 }
 
 MTL_BLEND := [Blend_Factor]MTL.BlendFactor {
