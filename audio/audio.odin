@@ -174,7 +174,8 @@ latency_frames :: proc(s: Stream) -> int {
 
 // set_volume sets the linear per-stream gain in [0.0, 1.0] (clamped; default 1.0),
 // leaving the OS/desktop volume mixer untouched. Returns false for an invalid
-// stream or NaN.
+// stream or NaN. On Windows, a change lands within the device lead (4 engine
+// periods capped at buffer_ms, so 40 ms at a 10 ms period).
 set_volume :: proc(s: Stream, gain: f32) -> bool {
 	if gain != gain {
 		return false

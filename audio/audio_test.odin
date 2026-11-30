@@ -235,3 +235,43 @@ test_wasapi_volume_ramp :: proc(t: ^testing.T) {
 		verify_dc_ramp_bounds(t, out[:], CH, RATE, "wasapi")
 	}
 }
+
+@(test)
+test_wasapi_steady_tone_underruns :: proc(t: ^testing.T) {
+	when ODIN_OS == .Windows {
+		RATE :: 48000
+		FRAMES :: RATE * 2
+		s, err := open({sample_rate = RATE, channels = 2, buffer_ms = 50})
+		if err == .Library_Missing || err == .Open_Failed {
+			log.infof("skipping WASAPI steady-tone underrun test: %v", err)
+			return
+		}
+		testing.expect_value(t, err, Error.None)
+		defer shutdown()
+
+		buf: [256 * 2]f32
+		at := 0
+		for at < FRAMES {
+			n := min(256, FRAMES - at)
+			for i in 0 ..< n {
+				v := 0.25 * math.sin(2 * math.PI * 440 * f32(at + i) / RATE)
+				buf[2 * i], buf[2 * i + 1] = v, v
+			}
+			done := 0
+			for done < n {
+				took, perr := push(s, buf[2 * done:2 * n])
+				testing.expect_value(t, perr, Error.None)
+				if perr != .None {
+					return
+				}
+				done += took
+				if done < n {
+					wait(s, 100)
+				}
+			}
+			at += n
+		}
+		drain(s)
+		testing.expect_value(t, wasapi_underruns(s), 0)
+	}
+}

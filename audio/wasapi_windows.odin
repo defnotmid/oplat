@@ -5,6 +5,7 @@ package audio
 // f32 interleaved with AUTOCONVERTPCM | SRC_DEFAULT_QUALITY.
 
 import "base:runtime"
+import "core:dynlib"
 import "core:mem"
 import "core:sync"
 import win "core:sys/windows"
@@ -131,6 +132,45 @@ IAudioRenderClient_VTable :: struct {
 }
 
 @(private)
+Avrt_Api :: struct {
+	lib:                    dynlib.Library,
+	tried:                  bool,
+	loaded:                 bool,
+	set_characteristics:    proc "system" (TaskName: win.LPCWSTR, TaskIndex: ^win.DWORD) -> win.HANDLE,
+	revert_characteristics: proc "system" (AvrtHandle: win.HANDLE) -> win.BOOL,
+}
+
+@(private)
+g_avrt_mu: sync.Mutex
+@(private)
+g_avrt: Avrt_Api
+
+@(private)
+ensure_avrt :: proc() -> bool {
+	sync.mutex_lock(&g_avrt_mu)
+	defer sync.mutex_unlock(&g_avrt_mu)
+	if g_avrt.tried {
+		return g_avrt.loaded
+	}
+	g_avrt.tried = true
+	lib, ok := dynlib.load_library("avrt.dll")
+	if !ok {
+		return false
+	}
+	set_ptr, ok_set := dynlib.symbol_address(lib, "AvSetMmThreadCharacteristicsW")
+	rev_ptr, ok_rev := dynlib.symbol_address(lib, "AvRevertMmThreadCharacteristics")
+	if !ok_set || !ok_rev || set_ptr == nil || rev_ptr == nil {
+		dynlib.unload_library(lib)
+		return false
+	}
+	g_avrt.lib = lib
+	g_avrt.set_characteristics = cast(proc "system" (win.LPCWSTR, ^win.DWORD) -> win.HANDLE)set_ptr
+	g_avrt.revert_characteristics = cast(proc "system" (win.HANDLE) -> win.BOOL)rev_ptr
+	g_avrt.loaded = true
+	return true
+}
+
+@(private)
 WASAPI_State :: struct {
 	ring:                []f32,
 	cap_frames:          int,
@@ -140,7 +180,9 @@ WASAPI_State :: struct {
 	in_flight_frames:    int,
 	sample_rate:         u32,
 	channels:            u32,
+	buffer_ms:           u32,
 	last_latency_frames: int,
+	underruns:           int,
 	gain_target:         f32,
 	gain_cur:            f32,
 	mu:                  sync.Mutex,
@@ -165,6 +207,18 @@ Backend_Stream :: struct {
 }
 
 @(private)
+wasapi_underruns :: proc(s: Stream) -> int {
+	slot := resolve_slot(s)
+	if slot == nil || slot.backend.state == nil {
+		return 0
+	}
+	state := slot.backend.state
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	return state.underruns
+}
+
+@(private)
 hns_to_frames :: proc "contextless" (hns: i64, sample_rate: u32) -> int {
 	if hns <= 0 || sample_rate == 0 {
 		return 0
@@ -173,7 +227,7 @@ hns_to_frames :: proc "contextless" (hns: i64, sample_rate: u32) -> int {
 }
 
 // wasapi_fill_buffer reads up to want_frames from state.ring into dst with
-// the 5 ms gain ramp, zero-padding any tail. Caller holds state.mu.
+// the 5 ms gain ramp. Caller holds state.mu.
 @(private)
 wasapi_fill_buffer :: proc(state: ^WASAPI_State, dst: [^]f32, want_frames: int) -> int {
 	return ring_take_scaled(
@@ -238,6 +292,18 @@ wasapi_thread_proc :: proc(data: rawptr) {
 	context = runtime.default_context()
 	state := (^WASAPI_State)(data)
 
+	mmcss_handle: win.HANDLE
+	if ensure_avrt() {
+		task_index: win.DWORD
+		mmcss_handle = g_avrt.set_characteristics(win.L("Pro Audio"), &task_index)
+	}
+	if mmcss_handle == nil {
+		_ = win.SetThreadPriority(win.GetCurrentThread(), win.THREAD_PRIORITY_TIME_CRITICAL)
+	}
+	defer if mmcss_handle != nil {
+		_ = g_avrt.revert_characteristics(mmcss_handle)
+	}
+
 	hr := win.CoInitializeEx(nil, .MULTITHREADED)
 	co_init := false
 	if hr >= 0 {
@@ -278,7 +344,9 @@ wasapi_thread_proc :: proc(data: rawptr) {
 	if client->GetDevicePeriod(&default_period, &min_period) < 0 || default_period <= 0 {
 		default_period = 100_000 // 10 ms fallback
 	}
-	hns_buf := max(default_period * 2, i64(20 * 10_000))
+	// Keep 4 engine periods in the WASAPI endpoint buffer (capped at buffer_ms,
+	// minimum 2 periods) so bursty endpoints don't underrun between wakes.
+	hns_buf := max(default_period * 2, min(default_period * 4, i64(state.buffer_ms) * 10_000))
 
 	wfx := make_wave_format(state.sample_rate, state.channels)
 	flags := AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY
@@ -334,12 +402,14 @@ wasapi_thread_proc :: proc(data: rawptr) {
 
 	handles := [2]win.HANDLE{audio_event, state.wake_event}
 	prev_padding := 0
+	had_fill := false
 	for {
 		sync.mutex_lock(&state.mu)
 		closing := state.closing
 		do_clear := state.clear_req
 		do_pause := state.pause_dirty
 		paused := state.paused
+		failed := state.failed
 		sync.mutex_unlock(&state.mu)
 
 		if closing {
@@ -352,6 +422,7 @@ wasapi_thread_proc :: proc(data: rawptr) {
 				_ = client->Start()
 			}
 			prev_padding = 0
+			had_fill = false
 			sync.mutex_lock(&state.mu)
 			state.in_flight_frames = 0
 			state.clear_req = false
@@ -362,13 +433,16 @@ wasapi_thread_proc :: proc(data: rawptr) {
 		if do_pause {
 			_ = client->Stop() if paused else client->Start()
 			sync.mutex_lock(&state.mu)
+			if paused && state.in_flight_frames == 0 {
+				had_fill = false
+			}
 			state.pause_dirty = false
 			sync.cond_broadcast(&state.op_cond)
 			sync.cond_broadcast(&state.drain_cond)
 			sync.mutex_unlock(&state.mu)
 		}
 
-		if !paused && !state.failed {
+		if !paused && !failed {
 			padding: u32
 			if client->GetCurrentPadding(&padding) < 0 {
 				sync.mutex_lock(&state.mu)
@@ -379,22 +453,21 @@ wasapi_thread_proc :: proc(data: rawptr) {
 				sync.mutex_unlock(&state.mu)
 				break
 			}
-			if client->GetStreamLatency(&hns_lat) >= 0 && hns_lat > 0 {
-				sync.mutex_lock(&state.mu)
-				state.last_latency_frames = hns_to_frames(hns_lat, state.sample_rate)
-				sync.mutex_unlock(&state.mu)
-			}
-
 			consumed := max(prev_padding - int(padding), 0)
 			avail := int(buf_frames) - int(padding)
 
 			sync.mutex_lock(&state.mu)
 			state.in_flight_frames = max(state.in_flight_frames - consumed, 0)
+			ring_avail := state.ring_frames
+			if had_fill && padding == 0 && ring_avail > 0 {
+				state.underruns += 1
+			}
 			sync.mutex_unlock(&state.mu)
 
-			if avail > 0 {
+			want := min(avail, ring_avail) if ring_avail > 0 else (avail if padding == 0 else 0)
+			if want > 0 {
 				data_ptr: [^]u8
-				if render->GetBuffer(u32(avail), &data_ptr) < 0 || data_ptr == nil {
+				if render->GetBuffer(u32(want), &data_ptr) < 0 || data_ptr == nil {
 					sync.mutex_lock(&state.mu)
 					state.failed = true
 					sync.cond_broadcast(&state.space_cond)
@@ -404,8 +477,9 @@ wasapi_thread_proc :: proc(data: rawptr) {
 					break
 				}
 				sync.mutex_lock(&state.mu)
-				taken := wasapi_fill_buffer(state, ([^]f32)(data_ptr), avail)
+				taken := wasapi_fill_buffer(state, ([^]f32)(data_ptr), want)
 				if taken > 0 {
+					had_fill = true
 					state.in_flight_frames += taken
 					sync.cond_broadcast(&state.space_cond)
 				}
@@ -415,7 +489,7 @@ wasapi_thread_proc :: proc(data: rawptr) {
 				sync.mutex_unlock(&state.mu)
 
 				buf_flags := AUDCLNT_BUFFERFLAGS_SILENT if taken == 0 else win.DWORD(0)
-				if render->ReleaseBuffer(u32(avail), buf_flags) < 0 {
+				if render->ReleaseBuffer(u32(want), buf_flags) < 0 {
 					sync.mutex_lock(&state.mu)
 					state.failed = true
 					sync.cond_broadcast(&state.space_cond)
@@ -424,7 +498,7 @@ wasapi_thread_proc :: proc(data: rawptr) {
 					sync.mutex_unlock(&state.mu)
 					break
 				}
-				prev_padding = int(padding) + avail
+				prev_padding = int(padding) + want
 			} else {
 				prev_padding = int(padding)
 				sync.mutex_lock(&state.mu)
@@ -456,6 +530,7 @@ backend_open :: proc(desc: Desc) -> (Backend_Stream, Error) {
 	state.cap_frames = cap_frames
 	state.sample_rate = desc.sample_rate
 	state.channels = desc.channels
+	state.buffer_ms = desc.buffer_ms
 	state.gain_target = 1.0
 	state.gain_cur = 1.0
 	state.wake_event = win.CreateEventW(nil, false, false, nil)
@@ -529,14 +604,16 @@ backend_push :: proc(b: ^Backend_Stream, ch: u32, samples: []f32) -> (int, Error
 
 	state := b.state
 	sync.mutex_lock(&state.mu)
-	defer sync.mutex_unlock(&state.mu)
 	if state.closing || state.failed {
+		sync.mutex_unlock(&state.mu)
 		return 0, .Write_Failed
 	}
 
-	free_frames := state.cap_frames - state.ring_frames
+	prev_ring := state.ring_frames
+	free_frames := state.cap_frames - prev_ring
 	to_write := min(in_frames, free_frames)
 	if to_write <= 0 {
+		sync.mutex_unlock(&state.mu)
 		return 0, .None
 	}
 
@@ -548,6 +625,12 @@ backend_push :: proc(b: ^Backend_Stream, ch: u32, samples: []f32) -> (int, Error
 	}
 	state.write_pos = (state.write_pos + to_write) % state.cap_frames
 	state.ring_frames += to_write
+	wake := prev_ring == 0 && !state.paused
+	sync.mutex_unlock(&state.mu)
+
+	if wake && state.wake_event != nil {
+		_ = win.SetEvent(state.wake_event)
+	}
 	return to_write, .None
 }
 
@@ -726,4 +809,11 @@ backend_set_paused :: proc(b: ^Backend_Stream, paused: bool) -> bool {
 }
 
 @(private)
-backend_shutdown :: proc() {}
+backend_shutdown :: proc() {
+	sync.mutex_lock(&g_avrt_mu)
+	defer sync.mutex_unlock(&g_avrt_mu)
+	if g_avrt.loaded && g_avrt.lib != nil {
+		dynlib.unload_library(g_avrt.lib)
+	}
+	g_avrt = {}
+}
