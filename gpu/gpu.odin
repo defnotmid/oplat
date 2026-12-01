@@ -534,6 +534,8 @@ Recorder :: struct {
 	// recorder made again at the same address still reads as past any point
 	// it held before, and waiting on it waits no less than its work needs.
 	point:         Timeline,
+	// It has submitted, so begin checks its last submit is done.
+	has_submitted: bool,
 	bound:         Graphics_Pipeline,
 	in_pass:       bool,
 	pass_width:    u32,
@@ -731,8 +733,10 @@ texture_place :: proc(d: ^Device, desc: Texture_Desc, heap: Heap, offset: int) -
 // its earlier stages and before those of its later stages the texture can
 // be used in (with no barrier first, the use does, after nothing); a
 // barrier before the host alone leaves it for the next. On Metal there is
-// nothing to do. Run again, it discards the contents again. A texture
-// never initialized can be destroyed.
+// nothing to do. Run again, it discards the contents again. It is a use:
+// the texture is destroyed once the submit that recorded it is done, as
+// after any use, even with nothing after it. A texture never initialized
+// can be destroyed at once.
 texture_init :: proc(r: ^Recorder, t: Texture) {
 	assert(!r.in_pass)
 	d := r.device
@@ -1017,9 +1021,12 @@ recorder_destroy :: proc(r: ^Recorder) {
 }
 
 // Starts recording. What an earlier begin recorded and never submitted is
-// dropped.
+// dropped. The point its last submit returned must be done: on Vulkan,
+// recording again over commands the GPU is still running can lose the
+// device, and on Metal the mistake would pass unseen.
 begin :: proc(r: ^Recorder) {
 	assert(r.acquired_n == 0, "a recorder that acquired a surface image must submit it")
+	assert(!r.has_submitted || done(r.device, r.point), "a recorder begins again once its last submit is done")
 	r.bound, r.in_pass, r.timed_n, r.ticked = 0, false, 0, 0
 	_begin(r)
 }
@@ -1258,7 +1265,7 @@ submit :: proc(r: ^Recorder) -> Timeline {
 	for s in r.acquired[:r.acquired_n] do d.surfaces[slots_check(&d.surface_slots, u32(s))].pending = false
 	r.acquired_n = 0
 	r.ticked = r.timed_n
-	r.point = Timeline(d.timeline)
+	r.point, r.has_submitted = Timeline(d.timeline), true
 	return r.point
 }
 
