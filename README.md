@@ -58,9 +58,10 @@ several libraries share, such as table slots.
   apart from the long-lived ones `texture_create` holds. A placed
   texture's contents are undefined until `texture_init(r, t)`, needed
   before its first use and before its first use after another texture
-  used its bytes. It goes before the barrier that orders that use after
-  the earlier work on those bytes, and on Vulkan that barrier makes its
-  layout change, with its own stages (on Metal there is nothing to do).
+  used its bytes. It goes right before the barrier that orders that use
+  after the earlier work on those bytes (with none, right before the use),
+  and on Vulkan that barrier makes its layout change, with its own stages
+  (on Metal there is nothing to do).
   The caller destroys a heap's textures and waits for its last use before
   `heap_destroy`.
 - Each draw or dispatch gets a push block of up to 128 bytes, which the

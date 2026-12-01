@@ -763,8 +763,9 @@ memory_type :: proc(d: ^Device, bits: u32, want, prefer: vk.MemoryPropertyFlags)
 
 // Begins a setup command buffer for the submit that reaches `point`, holding
 // every pending texture's first layout transition (UNDEFINED to GENERAL) in
-// one barrier, and marks those textures ready at `point`. Its second scope
-// takes in everything after it on the queue. The buffer is one a finished
+// one barrier, and marks those textures ready at `point`. Each is before the
+// stages its usage allows, and the clear of device_init's zeros, of
+// everything after it on the queue. The buffer is one a finished
 // submit is done with, or a new one, so it never waits. Called with d.mutex
 // held; the caller records anything else, ends it and submits it.
 @(private = "file")
@@ -800,10 +801,11 @@ setup_begin :: proc(d: ^Device, point: u64) -> (cmd: vk.CommandBuffer, err: Erro
 	for slot in d.pending {
 		row := &d.textures[slot]
 		row.ready = point
+		dst, writes, reads := stage_masks(usage_stages(row.usage))
 		append(&d.setup_barriers, vk.ImageMemoryBarrier2 {
 			sType = .IMAGE_MEMORY_BARRIER_2,
-			dstStageMask = {.ALL_COMMANDS},
-			dstAccessMask = {.MEMORY_READ, .MEMORY_WRITE},
+			dstStageMask = dst + {.CLEAR},
+			dstAccessMask = writes + reads,
 			oldLayout = .UNDEFINED,
 			newLayout = .GENERAL,
 			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
@@ -915,16 +917,20 @@ _texture_types :: proc(d: ^Device) -> u32 {
 }
 
 // The memory types a heap can be in: a device-local one every texture oplat
-// admits takes, from each format with each usage it allows, one sample and
-// four.
+// admits takes, from each format with all the usages it allows, with each
+// alone (a device may sample a format it can't render), and as a target of
+// four samples.
 @(private = "file")
 texture_types :: proc(d: ^Device) -> u32 {
 	types := ~u32(0)
 	for f in Format do if f != .Invalid && f not_in FORMATS_BC {
-		usages := [2]Texture_Usage{{.Depth_Target, .Sampled}, {.Depth_Target}} if f == .D32_Float else [2]Texture_Usage{{.Color_Target, .Sampled} + ({.Storage} if f == .RGBA8_Unorm || f == .RGBA16_Float else {}), {.Color_Target}}
+		target := Texture_Usage{.Depth_Target} if f == .D32_Float else {.Color_Target}
+		storage := Texture_Usage{.Storage} if f == .RGBA8_Unorm || f == .RGBA16_Float else {}
+		usages := [5]Texture_Usage{target + storage + {.Sampled}, target, {.Sampled}, storage, target}
 		for usage, k in usages {
+			if usage == {} do continue
 			row: Texture_Row
-			desc := Texture_Desc{width = 64, height = 64, format = f, usage = usage, levels = 1, samples = 1 if k == 0 else 4}
+			desc := Texture_Desc{width = 64, height = 64, format = f, usage = usage, levels = 1, samples = 4 if k == len(usages) - 1 else 1}
 			row.samples = desc.samples
 			row.levels = 1
 			ici, err := image_info(d, &row, desc)
@@ -950,7 +956,7 @@ _texture_place :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc, heap: 
 	ici := image_info(d, row, desc) or_return
 	req, own := image_requirements(d, &ici)
 	if own || req.memoryTypeBits & (1 << heap.memory_type) == 0 do return .Missing_Feature
-	assert(offset >= 0 && offset % int(req.alignment) == 0 && offset + int(req.size) <= heap.size, "a placed texture is at its alignment, inside its heap")
+	assert(offset >= 0 && offset % int(req.alignment) == 0 && int(req.size) <= heap.size - offset, "a placed texture is at its alignment, inside its heap")
 	check(vk.CreateImage(d.vk_device, &ici, nil, &row.image)) or_return
 	check(vk.BindImageMemory(d.vk_device, row.image, heap.memory, vk.DeviceSize(offset))) or_return
 	// Its layout changes with texture_init, in a recorder.
@@ -972,9 +978,9 @@ _texture_view :: proc(d: ^Device, row: ^Texture_Row, of: ^Texture_Row, level: u3
 }
 
 _texture_destroy :: proc(d: ^Device, row: ^Texture_Row) {
-	if row.image != 0 && row.ready == 0 {
+	if row.image != 0 && row.ready == 0 && !row.placed {
 		// Made since the last submit: its transition hasn't been recorded,
-		// and now won't be.
+		// and now won't be. (A placed texture's is texture_init's.)
 		slot := u16(intrinsics.ptr_sub(row, &d.textures[0]))
 		for s, i in d.pending {
 			if s == slot {
@@ -1381,6 +1387,18 @@ _dispatch :: proc(r: ^Recorder, row: ^Compute_Row, push: []u8, groups: [3]u32) {
 	vk.CmdDispatch(r.cmd, groups.x, groups.y, groups.z)
 }
 
+// The stages a texture of `usage` can be used in: copies, and what its
+// usage allows (storage images are compute's alone, GPU_LAYOUT.md).
+@(private = "file")
+usage_stages :: proc(usage: Texture_Usage) -> Stages {
+	s := Stages{.Copy}
+	if .Color_Target in usage do s += {.Color_Output}
+	if .Depth_Target in usage do s += {.Depth_Output}
+	if .Sampled in usage do s += {.Vertex, .Fragment, .Compute}
+	if .Storage in usage do s += {.Compute}
+	return s
+}
+
 // A stage set's pipeline stages, and the writes and reads it makes there.
 @(private = "file")
 stage_masks :: proc(s: Stages) -> (stages: vk.PipelineStageFlags2, writes, reads: vk.AccessFlags2) {
@@ -1430,13 +1448,14 @@ _barrier :: proc(r: ^Recorder, before, after: Stages) {
 	src_stages, src_writes, _ := stage_masks(before)
 	dst_stages, dst_writes, dst_reads := stage_masks(after)
 	// texture_init's layout changes, ordered as this barrier orders: after
-	// the earlier stages' work on their bytes, before the later stages'. A
-	// barrier before the host alone orders no GPU use, so they wait for the
-	// next one (or the next pass, dispatch or copy).
+	// the earlier stages' work on their bytes, before the later stages the
+	// texture can be used in. A barrier before the host alone orders no GPU
+	// use, so they wait for the next one (or the next pass, dispatch, copy
+	// or submit).
 	inits: []vk.ImageMemoryBarrier2
 	if !(after <= {.Host}) {
 		init_src, init_writes, _ := stage_masks(before - {.Host})
-		inits = init_barriers(r, init_src, init_writes, dst_stages, dst_reads + dst_writes)
+		inits = init_barriers(r, init_src, init_writes, after)
 	}
 	mb := vk.MemoryBarrier2 {
 		sType         = .MEMORY_BARRIER_2,
@@ -1460,19 +1479,21 @@ _barrier :: proc(r: ^Recorder, before, after: Stages) {
 
 // The layout changes of the textures texture_init named since the last
 // barrier, from UNDEFINED, discarding what their bytes held, to GENERAL,
-// ordered after `src` and before `dst`; the list is emptied.
+// ordered after `src` and before those of the stages `after` each texture
+// can be used in; the list is emptied.
 @(private = "file")
-init_barriers :: proc(r: ^Recorder, src: vk.PipelineStageFlags2, src_access: vk.AccessFlags2, dst: vk.PipelineStageFlags2, dst_access: vk.AccessFlags2) -> []vk.ImageMemoryBarrier2 {
+init_barriers :: proc(r: ^Recorder, src: vk.PipelineStageFlags2, src_access: vk.AccessFlags2, after: Stages) -> []vk.ImageMemoryBarrier2 {
 	d := r.device
 	clear(&r.init_barriers)
 	for slot in r.inits {
 		row := &d.textures[slot]
+		dst, writes, reads := stage_masks(after & usage_stages(row.usage))
 		append(&r.init_barriers, vk.ImageMemoryBarrier2 {
 			sType = .IMAGE_MEMORY_BARRIER_2,
 			srcStageMask = src,
 			srcAccessMask = src_access,
 			dstStageMask = dst,
-			dstAccessMask = dst_access,
+			dstAccessMask = writes + reads,
 			oldLayout = .UNDEFINED,
 			newLayout = .GENERAL,
 			srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED,
@@ -1486,11 +1507,12 @@ init_barriers :: proc(r: ^Recorder, src: vk.PipelineStageFlags2, src_access: vk.
 }
 
 // texture_init's textures with no barrier after them: their bytes are taken
-// as fresh, so nothing before orders them, and everything after waits.
+// as fresh, so nothing before orders them, and every stage after that can
+// use them waits.
 @(private = "file")
 flush_inits :: proc(r: ^Recorder) {
 	if len(r.inits) == 0 do return
-	inits := init_barriers(r, {}, {}, {.ALL_COMMANDS}, {.MEMORY_READ, .MEMORY_WRITE})
+	inits := init_barriers(r, {}, {}, ~Stages{})
 	di := vk.DependencyInfo {
 		sType                   = .DEPENDENCY_INFO,
 		imageMemoryBarrierCount = u32(len(inits)),

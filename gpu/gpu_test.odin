@@ -120,6 +120,14 @@ NV12 :: Shader {
 }
 
 @(private = "file")
+MIP_STEP :: Shader {
+	spirv       = #load("testdata/mip_step.comp.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/mip_step.comp.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
 STORAGE_IMAGE :: Shader {
 	spirv       = #load("testdata/storage_image.comp.spv"),
 	spirv_entry = "main",
@@ -249,8 +257,8 @@ Record :: struct {
 	params: Gpu_Ptr,
 }
 
-// nv12.comp's push block (oksl's port of onimite's rgba_to_nv12.comp) and
-// storage_image.comp's, each with its workgroup size.
+// nv12.comp's push block (oksl's port of onimite's rgba_to_nv12.comp),
+// storage_image.comp's and mip_step.comp's, each with its workgroup size.
 Nv12Push :: struct {
 	source:      Texture,
 	destination: Gpu_Ptr,
@@ -265,6 +273,13 @@ StorageImageFill :: struct {
 	tint: [4]f32,
 }
 StorageImageFill_GROUP_SIZE :: [3]u32{8, 8, 1}
+
+MipStep :: struct {
+	src:  Texture,
+	dst:  Texture,
+	size: [2]u32,
+}
+MipStep_GROUP_SIZE :: [3]u32{8, 8, 1}
 
 W :: 64
 H :: 48
@@ -912,14 +927,15 @@ test_block_growth :: proc(t: ^testing.T) {
 // as fresh bytes, are cleared to two colours and read back. In the same
 // submit, a third placed over the first's bytes after the first's last use
 // (texture_init before the barrier that orders it after that copy) is
-// cleared and read back, and each readback holds its own colour. The heap's
-// textures go before it.
+// cleared and read back, and each readback holds its own colour. The third
+// is then sampled, through its table slot, in a draw that holds its colour.
+// The heap's textures go before it.
 @(test)
 test_texture_place :: proc(t: ^testing.T) {
 	d: Device
 	if !open(t, &d) do return
 	defer device_destroy(&d)
-	desc := Texture_Desc{width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}}
+	desc := Texture_Desc{width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}}
 	size, align, err := texture_size_align(&d, desc)
 	if !testing.expect_value(t, err, Error.None) do return
 	testing.expectf(t, size >= W * H * 4 && align > 0 && align & (align - 1) == 0, "size %d, alignment %d", size, align)
@@ -967,6 +983,23 @@ test_texture_place :: proc(t: ^testing.T) {
 		wrong := 0
 		for i in 0 ..< W * H do if ([4]u8{got[k * ONE + 4 * i], got[k * ONE + 4 * i + 1], got[k * ONE + 4 * i + 2], got[k * ONE + 4 * i + 3]}) != want do wrong += 1
 		testing.expectf(t, wrong == 0, "readback %d: %d of %d pixels aren't %v", k, wrong, W * H, want)
+	}
+	sprites, perr := pipeline_create(&d, {vertex = SPRITE_VERT, fragment = SPRITE_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
+	if !testing.expect_value(t, perr, Error.None) do return
+	defer pipeline_destroy(&d, sprites)
+	verts, verr := slab_create(&d, .Cpu_Write, 3 * size_of(Vertex))
+	if !testing.expect_value(t, verr, Error.None) do return
+	defer slab_destroy(&d, verts)
+	v := ([^]Vertex)(raw_data(slab_cpu(&d, verts)))[:3]
+	v[0] = {pos = {-1, -1, 0}, uv = {0, 1}}
+	v[1] = {pos = {3, -1, 0}, uv = {2, 1}}
+	v[2] = {pos = {-1, 3, 0}, uv = {0, -1}}
+	sprite := Sprite{verts = slab_gpu(&d, verts), tex = c, smp = sampler({filter = .Nearest})}
+	drawn, ok := render(t, &d, {0, 0, 0, 0}, sprites, push = ([^]u8)(&sprite)[:size_of(sprite)])
+	if ok {
+		wrong := 0
+		for p in drawn do if p != {0, 255, 0, 255} do wrong += 1
+		testing.expectf(t, wrong == 0, "%d of %d pixels sampled from the placed texture aren't its green; pixel 0 is %v", wrong, W * H, drawn[0])
 	}
 	texture_destroy(&d, c)
 	texture_destroy(&d, a)
@@ -1761,12 +1794,16 @@ test_storage_image :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
-// A storage texture of three levels: a write through its own slot lands in
-// level 0, whose Vulkan view spans all three, and writes through
-// texture_view's views of levels 1 and 2 land in those, each in a blue of
-// its own (red and green 0). Each level copied out holds its own blue only.
-// An RGBA16_Float storage texture of three levels and a view of one are
-// made too.
+// A storage texture of three levels, built as a mip chain in compute: a
+// write through its own slot lands in level 0, whose Vulkan view spans all
+// three, then each level after a {Compute} -> {Compute} barrier is stored
+// through texture_view's view of it from the level before, read through
+// that level's texture slot (the texture's own for level 0). Level 0 holds
+// the fill within a level of its exact value, and each level after holds
+// exactly the texels of the one before at twice its coordinates. A texture
+// that is storage alone takes a view of a level, which a write fills. An
+// RGBA16_Float storage texture of three levels and a view of one are made
+// too.
 @(test)
 test_storage_levels :: proc(t: ^testing.T) {
 	d: Device
@@ -1775,6 +1812,9 @@ test_storage_levels :: proc(t: ^testing.T) {
 	fill, cerr := compute_pipeline_create(&d, {shader = STORAGE_IMAGE, group_size = StorageImageFill_GROUP_SIZE})
 	if !testing.expect_value(t, cerr, Error.None) do return
 	defer compute_pipeline_destroy(&d, fill)
+	step, serr := compute_pipeline_create(&d, {shader = MIP_STEP, group_size = MipStep_GROUP_SIZE})
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer compute_pipeline_destroy(&d, step)
 	image, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage, .Sampled}, levels = 3})
 	if !testing.expect_value(t, terr, Error.None) do return
 	defer texture_destroy(&d, image)
@@ -1786,33 +1826,58 @@ test_storage_levels :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, err, Error.None) do return
 	}
 	defer for l in 1 ..< 3 do texture_destroy(&d, views[l])
+	only, oerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage}, levels = 2})
+	if !testing.expect_value(t, oerr, Error.None) do return
+	defer texture_destroy(&d, only)
+	only_1, ierr := texture_view(&d, only, 1)
+	if !testing.expect_value(t, ierr, Error.None) do return
+	defer texture_destroy(&d, only_1)
 	ONE :: W * H * 4
-	readback, rerr := slab_create(&d, .Cpu_Read, 3 * ONE)
+	readback, rerr := slab_create(&d, .Cpu_Read, 4 * ONE)
 	if !testing.expect_value(t, rerr, Error.None) do return
 	defer slab_destroy(&d, readback)
 	r: Recorder
 	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
 	defer recorder_destroy(&r)
 
-	blues := [3]f32{0.2, 0.6, 1}
+	gradient := StorageImageFill{dst = image, size = {W, H}, tint = {1, 1, 0.5, 1}}
 	begin(&r)
-	for l in 0 ..< 3 {
+	dispatch(&r, fill, &gradient, W / 8 + 1, H / 8 + 1)
+	for l in 1 ..< 3 {
 		w, h := u32(W) >> u32(l), u32(H) >> u32(l)
-		push := StorageImageFill{dst = views[l], size = {w, h}, tint = {0, 0, blues[l], 1}}
-		dispatch(&r, fill, &push, w / 8 + 1, h / 8 + 1)
+		barrier(&r, {.Compute}, {.Compute})
+		push := MipStep{src = views[l - 1], dst = views[l], size = {w, h}}
+		dispatch(&r, step, &push, w / 8 + 1, h / 8 + 1)
 	}
+	blue := StorageImageFill{dst = only_1, size = {W / 2, H / 2}, tint = {0, 0, 1, 1}}
+	dispatch(&r, fill, &blue, W / 16 + 1, H / 16 + 1)
 	barrier(&r, {.Compute}, {.Copy})
 	for l in 0 ..< 3 do copy_texture_to_buffer(&r, image, slab_gpu(&d, readback) + Gpu_Ptr(l * ONE), {level = u32(l)})
+	copy_texture_to_buffer(&r, only, slab_gpu(&d, readback) + 3 * ONE, {level = 1})
 	barrier(&r, {.Copy}, {.Host})
 	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
-	got := slab_cpu(&d, readback)
-	for l in 0 ..< 3 {
-		want := [4]u8{0, 0, u8(blues[l] * 255 + 0.5), 255}
-		texels := int(W >> u32(l)) * int(H >> u32(l))
-		wrong := 0
-		for i in 0 ..< texels do if ([4]u8{got[l * ONE + 4 * i], got[l * ONE + 4 * i + 1], got[l * ONE + 4 * i + 2], got[l * ONE + 4 * i + 3]}) != want do wrong += 1
-		testing.expectf(t, wrong == 0, "level %d: %d of %d texels aren't %v", l, wrong, texels, want)
+	got := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:4 * W * H]
+	texel := proc(got: [][4]u8, l, x, y: int) -> [4]u8 {
+		return got[l * W * H + y * (W >> u32(l)) + x]
 	}
+	wrong := 0
+	for y in 0 ..< H do for x in 0 ..< W {
+		want := [4]f32{(f32(x) + 0.5) / W, (f32(y) + 0.5) / H, 0.5, 1} * 255
+		p := texel(got, 0, x, y)
+		for c in 0 ..< 4 do if abs(f32(p[c]) - want[c]) >= 1 {
+			wrong += 1
+			break
+		}
+	}
+	testing.expectf(t, wrong == 0, "level 0: %d of %d texels aren't the fill", wrong, W * H)
+	for l in 1 ..< 3 {
+		wrong = 0
+		for y in 0 ..< H >> u32(l) do for x in 0 ..< W >> u32(l) do if texel(got, l, x, y) != texel(got, l - 1, 2 * x, 2 * y) do wrong += 1
+		testing.expectf(t, wrong == 0, "level %d: %d of %d texels aren't level %d's at twice their coordinates", l, wrong, (W >> u32(l)) * (H >> u32(l)), l - 1)
+	}
+	wrong = 0
+	for i in 0 ..< W * H / 4 do if got[3 * W * H + i] != {0, 0, 255, 255} do wrong += 1
+	testing.expectf(t, wrong == 0, "storage alone, level 1: %d of %d texels aren't blue", wrong, W * H / 4)
 	// RGBA16_Float storage, with views of its levels, is made on every
 	// device; writing it waits for a shader declaring rgba16f.
 	half, herr := texture_create(&d, {width = W, height = H, format = .RGBA16_Float, usage = {.Storage, .Sampled}, levels = 3})

@@ -86,3 +86,46 @@ test_metal_compute_barrier_in_encoder :: proc(t: ^testing.T) {
 	for p in texels do if p.r != 0 do reds += 1
 	testing.expectf(t, reds == 0, "%d of %d texels keep the first dispatch's red", reds, W * H)
 }
+
+// Where a memory barrier inside the encoder would order too little, a
+// Compute -> Compute barrier ends the compute encoder: with a blit between
+// two dispatches since the last barrier (the blit is outside the open
+// encoder), and with another recorder's submit since, whose tail the next
+// encoder waits for.
+@(test)
+test_metal_compute_barrier_ends_encoder :: proc(t: ^testing.T) {
+	d: Device
+	if !testing.expect_value(t, device_init(&d, {debug = true}), Error.None) do return
+	defer device_destroy(&d)
+	fill, cerr := compute_pipeline_create(&d, {shader = {msl = #load("testdata/storage_image.comp.metal", string), msl_entry = "oksl_main"}, group_size = StorageImageFill_GROUP_SIZE})
+	if !testing.expect_value(t, cerr, Error.None) do return
+	defer compute_pipeline_destroy(&d, fill)
+	image, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage}})
+	if !testing.expect_value(t, terr, Error.None) do return
+	defer texture_destroy(&d, image)
+	s, serr := slab_create(&d, .Gpu_Only, 4096)
+	if !testing.expect_value(t, serr, Error.None) do return
+	defer slab_destroy(&d, s)
+	r, other: Recorder
+	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
+	defer recorder_destroy(&r)
+	if !testing.expect_value(t, recorder_init(&d, &other), Error.None) do return
+	defer recorder_destroy(&other)
+	push := StorageImageFill{dst = image, size = {W, H}, tint = {1, 1, 1, 1}}
+
+	begin(&r)
+	dispatch(&r, fill, &push, W / 8 + 1, H / 8 + 1)
+	copy_buffer_to_buffer(&r, slab_gpu(&d, s), slab_gpu(&d, s) + 2048, 1024)
+	dispatch(&r, fill, &push, W / 8 + 1, H / 8 + 1)
+	barrier(&r, {.Compute}, {.Compute})
+	testing.expect(t, r.compute == nil, "a compute -> compute barrier after a blit kept the compute encoder")
+	dispatch(&r, fill, &push, W / 8 + 1, H / 8 + 1)
+	begin(&other)
+	copy_buffer_to_buffer(&other, slab_gpu(&d, s), slab_gpu(&d, s) + 2048, 1024)
+	first := submit(&other)
+	barrier(&r, {.Compute}, {.Compute})
+	testing.expect(t, r.compute == nil, "a compute -> compute barrier after another submit kept the compute encoder")
+	dispatch(&r, fill, &push, W / 8 + 1, H / 8 + 1)
+	testing.expect(t, wait(&d, submit(&r), 10_000_000_000), "wait timed out")
+	testing.expect(t, wait(&d, first, 10_000_000_000), "wait timed out")
+}

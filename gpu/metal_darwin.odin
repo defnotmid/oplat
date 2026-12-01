@@ -402,7 +402,7 @@ _texture_place :: proc(d: ^Device, row: ^Texture_Row, desc: Texture_Desc, heap: 
 	td := texture_descriptor(desc)
 	defer td->release()
 	sa := d.mtl->heapTextureSizeAndAlignWithDescriptor(td)
-	assert(offset >= 0 && offset % int(sa.align) == 0 && offset + int(sa.size) <= heap.size, "a placed texture is at its alignment, inside its heap")
+	assert(offset >= 0 && offset % int(sa.align) == 0 && int(sa.size) <= heap.size - offset, "a placed texture is at its alignment, inside its heap")
 	row.texture = heap.heap->newTextureWithDescriptor(td, NS.UInteger(offset))
 	return .None if row.texture != nil else .Out_Of_Memory
 }

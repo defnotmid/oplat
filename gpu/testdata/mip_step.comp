@@ -1,0 +1,20 @@
+#version 310 es
+// A mip level from the one before, as a mip chain built in compute does:
+// each texel is the source's texel at twice its coordinates, read through
+// the earlier level's texture slot and stored through the level's storage
+// slot, so a level's bytes are exactly its source's.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+push MipStep {
+	texture2D src;
+	layout(rgba8) writeonly image2D dst;
+	uvec2 size;
+} p;
+
+void main() {
+	uvec2 q = gl_GlobalInvocationID.xy;
+	if (q.x >= p.size.x || q.y >= p.size.y) {
+		return;
+	}
+	imageStore(p.dst, ivec2(q), texelFetch(p.src, ivec2(q) * 2, 0));
+}

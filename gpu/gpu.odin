@@ -147,8 +147,8 @@ Texture_Desc :: struct {
 	format:        Format,
 	usage:         Texture_Usage,
 	// Mip levels, each half the one before (rounded down, at least 1): 0 is
-	// 1. Sampling reads them all; a pass renders into one. Depth and storage
-	// textures have one.
+	// 1. Sampling reads them all; a pass renders into one, and a storage
+	// write into one. Depth textures have one.
 	levels:        u32,
 	// Samples a texel: 0 or 1, or 4 for a multisampled colour or depth
 	// target, which a pass resolves into a one-sample texture and which is
@@ -714,10 +714,13 @@ texture_place :: proc(d: ^Device, desc: Texture_Desc, heap: Heap, offset: int) -
 
 // Discards a placed texture's contents and readies it for use, before its
 // first use and before its first after another texture used its bytes. It
-// goes before the barrier that orders that use after the earlier work on
-// those bytes: on Vulkan that barrier changes its layout with its own stages
-// (with none before it, the next pass, dispatch or copy does, after
-// nothing); on Metal there is nothing to do.
+// goes right before the barrier that orders that use after the earlier work
+// on those bytes, whose later stages name the use; with no earlier work on
+// them, right before the use. On Vulkan that barrier changes its layout,
+// after its earlier stages and before those of its later stages the texture
+// can be used in (with no barrier first, the use does, after nothing); a
+// barrier before the host alone leaves it for the next. On Metal there is
+// nothing to do.
 texture_init :: proc(r: ^Recorder, t: Texture) {
 	assert(!r.in_pass)
 	d := r.device
