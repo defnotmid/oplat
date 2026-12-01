@@ -32,9 +32,11 @@ field for field, in oksl's GLSL dialect:
     vec4 t = texelFetch(draw.albedo, p, 0);
     imageStore(draw.dst, p, c);
 
-- Handle types: `texture2D`, `texture2DArray`, `itexture2D`, `utexture2D`,
-  `sampler`, and image fields with a format qualifier. There is no combined
-  `sampler2D` under this layout.
+- Handle types: `texture2D`, `texture2DArray`, `sampler`, and image fields
+  with a format qualifier (rgba8 or rgba16f). There is no combined
+  `sampler2D` under this layout. `gpu/` has no integer formats, so oksl
+  rejects `itexture2D`, `utexture2D` and integer images here; the header's
+  integer views below are layout only, for when a sibling needs one.
 - Pointers are `readonly T*`, `writeonly T*`, or `T*`, which is read-write.
   Only compute shaders write, through pointers or storage images, so a
   graphics stage's pointer is `readonly T*`, written out, and oksl diagnoses
@@ -138,9 +140,10 @@ caller's build.
 - On Metal two typed views can't share `[[buffer(1)]]` (Metal rejects it:
   "cannot reserve 'buffer' resource location at index 1"), hence the header.
   `gpu/` writes it once: every field holds the same address, the start of the
-  ID array. oksl emits the whole header whenever a module samples, so its
-  layout never depends on the views a shader uses, and every pass binds
-  `[[buffer(1)]]` and `[[buffer(2)]]` for both stages. In MSL, with each
+  ID array. oksl emits the whole header whenever a module samples or uses a
+  storage image, so its layout never depends on the views a shader uses,
+  and declares `[[buffer(2)]]` when the module uses a sampler; every pass
+  binds both for both stages, which is harmless where one is undeclared. In MSL, with each
   table entry one ID:
 
       struct Tex2D       { texture2d<float> t; };
@@ -240,7 +243,8 @@ exactly:
   alignment, as Odin's does (o3d's four shadow matrices). Non-square
   matrices aren't measured yet, so oksl rejects them in shared structs.
 - No `bool` in shared structs: Odin's is 1 byte, a shader's 4. Use `b32` or
-  `u32`; oksl rejects `bool`.
+  `u32`; oksl rejects `bool` in push blocks and pointee structs. (Its loose
+  uniforms under the fixed rule take `bool` and `bvec` as `b32`.)
 - oksl writes every member's offset explicitly. Vulkan's scalar block layout
   is only what makes those offsets legal. In MSL, oksl uses packed types where
   Metal would align more than Odin: `float2`, `float3` and `float4` vectors
