@@ -24,9 +24,9 @@ macOS support starts at the oldest release Apple still patches: macOS 15
 today, which has Metal's residency sets and CADisplayLink. The floor rises
 as Apple drops releases.
 
-oplat is built and tested with Odin dev-2026-11 (nightly 9a69916). Older
-Odin releases lack `vendor:darwin/AudioToolbox`, which `audio/` uses on
-macOS.
+oplat is built and tested with Odin dev-2026-12 (nightly 709b1cf). Odin
+releases before dev-2026-11 lack `vendor:darwin/AudioToolbox`, which
+`audio/` uses on macOS.
 
 ## `gpu/`
 
