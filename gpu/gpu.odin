@@ -138,7 +138,11 @@ Texture_Usage :: bit_set[enum u8 {
 	Sampled, // in the shaders' texture table, at its handle's slot
 	// In the storage-image table, at the same slot; RGBA8_Unorm or
 	// RGBA16_Float. A write to the slot writes level 0; a view
-	// (texture_view) writes its level.
+	// (texture_view) writes its level. A texture shaders can write may
+	// lose the compression a GPU keeps for others: on the M4, o3d's glass
+	// scenes, sampling a 1080p RGBA16_Float texture, took 0.12-0.26 ms
+	// more a frame from this usage alone (2026-12-01). A texture sampled
+	// much more than written is better as a copy without it.
 	Storage,
 }]
 
