@@ -1721,9 +1721,39 @@ backend_close :: proc(slot: ^Window_Slot) {
 	b^ = {}
 }
 
+@(private = "file")
+tray_poll_has_persistent_error :: proc(polled: []linux.Poll_Fd) -> bool {
+	has_err := false
+	for p in polled {
+		if (.ERR in p.revents) || (.HUP in p.revents) || (.NVAL in p.revents) {
+			has_err = true
+			break
+		}
+	}
+	if !has_err {
+		return false
+	}
+	after_pfds: [16]linux.Poll_Fd
+	n_after := tray_linux_poll_fds(after_pfds[:])
+	for p in polled {
+		if (.ERR not_in p.revents) && (.HUP not_in p.revents) && (.NVAL not_in p.revents) {
+			continue
+		}
+		for a in after_pfds[:n_after] {
+			if a.fd == p.fd {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 @(private)
 pump_wayland :: proc(timeout_ms: i32) -> bool {
 	tray_linux_dispatch()
+	if timeout_ms != 0 && g_events.count > 0 {
+		return true
+	}
 	dpy := g_wl_state.display
 	if dpy == nil {
 		tray_pfds: [16]linux.Poll_Fd
@@ -1735,17 +1765,27 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 			rc, perr := linux.poll(tray_pfds[:n_tray], timeout_ms)
 			if perr == .NONE && rc > 0 {
 				tray_linux_dispatch()
+				if tray_poll_has_persistent_error(tray_pfds[:n_tray]) {
+					return false
+				}
 			} else if perr != .NONE && perr != .EINTR {
 				return false
 			}
 		}
 		return true
 	}
-	g_wl.display_dispatch_pending(dpy)
+	if g_wl.display_dispatch_pending(dpy) < 0 {
+		return false
+	}
 	g_wl.display_flush(dpy)
+	if timeout_ms != 0 && g_events.count > 0 {
+		return true
+	}
 
 	if g_wl.display_prepare_read(dpy) != 0 {
-		g_wl.display_dispatch_pending(dpy)
+		if g_wl.display_dispatch_pending(dpy) < 0 {
+			return false
+		}
 		return true
 	}
 
@@ -1766,7 +1806,7 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 	} else {
 		g_wl.display_cancel_read(dpy)
 	}
-	if (.ERR in pfds[0].revents) || (.HUP in pfds[0].revents) {
+	if (.ERR in pfds[0].revents) || (.HUP in pfds[0].revents) || (.NVAL in pfds[0].revents) {
 		return false
 	}
 	if perr != .NONE && perr != .EINTR {
@@ -1774,6 +1814,9 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 	}
 	if perr == .NONE && rc > 0 && n_tray > 0 {
 		tray_linux_dispatch()
+		if tray_poll_has_persistent_error(pfds[1:1 + n_tray]) {
+			return false
+		}
 	}
 	return true
 }

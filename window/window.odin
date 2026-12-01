@@ -999,10 +999,8 @@ has_event_source :: proc() -> bool {
 	return false
 }
 
-// wait returns queued events or waits up to timeout_ms (-1 = indefinitely) until
-// at least one event is queued, the timeout expires, or no window/tray event
-// source is active.
-wait :: proc(out: []Event, timeout_ms: i32 = -1) -> []Event {
+@(private)
+wait_with :: proc(out: []Event, timeout_ms: i32, step: proc(rem_ms: i32) -> bool) -> []Event {
 	if g_events.queued_drops == 0 {
 		drop_store_reset(&g_drops)
 	}
@@ -1027,11 +1025,18 @@ wait :: proc(out: []Event, timeout_ms: i32 = -1) -> []Event {
 			}
 			rem_ms = i32((rem + time.Millisecond - 1) / time.Millisecond)
 		}
-		if !backend_wait(rem_ms) {
+		if !step(rem_ms) {
 			break
 		}
 	}
 	return ring_drain(&g_events, out)
+}
+
+// wait returns queued events or waits up to timeout_ms (-1 = indefinitely) until
+// at least one event is queued, the timeout expires, or no window/tray event
+// source is active.
+wait :: proc(out: []Event, timeout_ms: i32 = -1) -> []Event {
+	return wait_with(out, timeout_ms, backend_wait)
 }
 
 size :: proc(w: Window) -> (width, height: i32) {

@@ -893,3 +893,83 @@ test_wait_zero_and_no_source :: proc(t: ^testing.T) {
 	testing.expect(t, has_event_source(), "active tray must count as event source")
 	testing.expect_value(t, len(wait(evs[:], 0)), 0)
 }
+
+@(private = "file")
+test_wait_step_calls: int
+@(private = "file")
+test_wait_push_on_call: int
+@(private = "file")
+test_wait_step_ok: bool
+
+@(private = "file")
+test_wait_step_stub :: proc(rem_ms: i32) -> bool {
+	test_wait_step_calls += 1
+	if !test_wait_step_ok {
+		return false
+	}
+	if test_wait_push_on_call > 0 && test_wait_step_calls == test_wait_push_on_call {
+		push_event(Event{kind = .Frame})
+		return true
+	}
+	time.sleep(min(10 * time.Millisecond, time.Duration(max(rem_ms, i32(1))) * time.Millisecond))
+	return true
+}
+
+@(test)
+test_wait_deadline_loop :: proc(t: ^testing.T) {
+	saved_win := g_windows[1]
+	defer g_windows[1] = saved_win
+	saved_events := g_events
+	defer g_events = saved_events
+
+	g_events = {}
+	g_windows[1].active = true
+	evs: [16]Event
+
+	// Case 1: empty wakeups continue looping until the deadline expires.
+	test_wait_step_calls = 0
+	test_wait_push_on_call = 0
+	test_wait_step_ok = true
+	t0 := time.tick_now()
+	got := wait_with(evs[:], 50, test_wait_step_stub)
+	dt := time.tick_since(t0)
+	testing.expect_value(t, len(got), 0)
+	testing.expect(t, test_wait_step_calls >= 3, "wait must keep looping across empty wakeups")
+	testing.expect(t, dt >= 40 * time.Millisecond, "wait must honor caller deadline across empty wakeups")
+
+	// Case 2: empty wakeups keep looping, then return as soon as a real event arrives.
+	test_wait_step_calls = 0
+	test_wait_push_on_call = 3
+	test_wait_step_ok = true
+	t1 := time.tick_now()
+	got = wait_with(evs[:], 500, test_wait_step_stub)
+	dt = time.tick_since(t1)
+	testing.expect_value(t, len(got), 1)
+	if len(got) == 1 {
+		testing.expect_value(t, got[0].kind, Event_Kind.Frame)
+	}
+	testing.expect_value(t, test_wait_step_calls, 3)
+	testing.expect(t, dt < 100 * time.Millisecond, "wait must stop once an event is queued")
+
+	// Case 3: backend returning false exits immediately even on infinite timeout.
+	test_wait_step_calls = 0
+	test_wait_push_on_call = 0
+	test_wait_step_ok = false
+	t2 := time.tick_now()
+	got = wait_with(evs[:], -1, test_wait_step_stub)
+	dt = time.tick_since(t2)
+	testing.expect_value(t, len(got), 0)
+	testing.expect_value(t, test_wait_step_calls, 1)
+	testing.expect(t, dt < 25 * time.Millisecond, "backend failure must exit infinite wait")
+
+	// Case 4: already-queued event returns immediately without invoking step.
+	test_wait_step_calls = 0
+	test_wait_step_ok = true
+	push_event(Event{kind = .Close})
+	got = wait_with(evs[:], -1, test_wait_step_stub)
+	testing.expect_value(t, len(got), 1)
+	if len(got) == 1 {
+		testing.expect_value(t, got[0].kind, Event_Kind.Close)
+	}
+	testing.expect_value(t, test_wait_step_calls, 0)
+}
