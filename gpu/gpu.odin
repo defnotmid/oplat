@@ -644,6 +644,9 @@ texture_desc :: proc(desc: Texture_Desc) -> Texture_Desc {
 	return desc
 }
 
+// A texture in memory gpu/ finds for it, a range of a block of textures.
+// Its contents are undefined until texture_init, which it needs before its
+// first use, as every texture does.
 texture_create :: proc(d: ^Device, desc: Texture_Desc) -> (Texture, Error) {
 	desc := desc
 	desc = texture_desc(desc)
@@ -694,8 +697,9 @@ texture_size_align :: proc(d: ^Device, desc: Texture_Desc) -> (size, align: int,
 
 // A texture at `offset` in `heap`, a multiple of its alignment there
 // (texture_size_align), its bytes inside the heap. Its contents are undefined
-// until texture_init, which every placed texture needs before its first
-// use, and again before its first use after another texture used its bytes.
+// until texture_init, which it needs before its first use, as every texture
+// does, and again before its first use after another texture used its
+// bytes.
 texture_place :: proc(d: ^Device, desc: Texture_Desc, heap: Heap, offset: int) -> (Texture, Error) {
 	desc := desc
 	desc = texture_desc(desc)
@@ -716,20 +720,25 @@ texture_place :: proc(d: ^Device, desc: Texture_Desc, heap: Heap, offset: int) -
 	return Texture(h), .None
 }
 
-// Discards a placed texture's contents and readies it for use, before its
-// first use and before its first after another texture used its bytes. It
-// goes right before the barrier that orders that use after the earlier work
-// on those bytes, whose later stages name the use; with no earlier work on
-// them, right before the use. On Vulkan that barrier changes its layout,
-// after its earlier stages and before those of its later stages the texture
-// can be used in (with no barrier first, the use does, after nothing); a
+// Discards a texture's contents and readies it for use. Every texture
+// needs it before its first use, and a placed one again before its first
+// use after another texture used its bytes; a surface's images and views
+// need none. It goes right before the barrier that orders that use after
+// the earlier work on those bytes, whose later stages name the use. With no
+// earlier work on them, as for texture_create's, it goes right before the
+// use, with no barrier between, in this recorder or any submitted before
+// the one making the use. On Vulkan that barrier changes its layout, after
+// its earlier stages and before those of its later stages the texture can
+// be used in (with no barrier first, the use does, after nothing); a
 // barrier before the host alone leaves it for the next. On Metal there is
-// nothing to do.
+// nothing to do. Run again, it discards the contents again. A texture
+// never initialized can be destroyed.
 texture_init :: proc(r: ^Recorder, t: Texture) {
 	assert(!r.in_pass)
 	d := r.device
 	slot := slots_check(&d.texture_slots, u32(t))
-	assert(d.textures[slot].placed, "texture_init is for placed textures")
+	row := &d.textures[slot]
+	assert(row.view_of == 0 && row.surface == .None, "texture_init is for a texture, not a view or a surface's image")
 	_texture_init(r, slot)
 }
 

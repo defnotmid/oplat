@@ -638,10 +638,24 @@ test_tlsf :: proc(t: ^testing.T) {
 // returns its pixels. With no triangles it draws one, with push as its push
 // block. `written`: the stages in which earlier submits wrote the textures
 // the draw samples, which a barrier orders it after.
+// Readies new textures for use in a submit of their own, as a caller that
+// makes textures away from the recorder that first uses them does: a
+// texture_init in any earlier submit orders that use.
+@(private)
+init_fresh :: proc(d: ^Device, texs: ..Texture) {
+	r: Recorder
+	if recorder_init(d, &r) != .None do return
+	defer recorder_destroy(&r)
+	begin(&r)
+	for tex in texs do texture_init(&r, tex)
+	wait(d, submit(&r), WAIT_NS)
+}
+
 @(private = "file")
 render :: proc(t: ^testing.T, d: ^Device, clear: [4]f32, pipeline: Graphics_Pipeline, tris: []Tri = nil, push: []u8 = nil, written: Stages = {}) -> (pixels: [W * H][4]u8, ok: bool) {
 	target, terr := texture_create(d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	testing.expect_value(t, terr, Error.None) or_return
+	init_fresh(d, target)
 	defer texture_destroy(d, target)
 	slab, serr := slab_create(d, .Cpu_Read, W * H * 4)
 	testing.expect_value(t, serr, Error.None) or_return
@@ -733,12 +747,13 @@ test_timeline :: proc(t: ^testing.T) {
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
-// Making a texture submits nothing and waits for nothing: its first layout
-// change rides the next submit. Twenty are made with no submit between (more
-// than the eight setup submits gpu/ once kept in flight), and five of them
-// destroyed before any submit. One made after a recorder began is cleared
-// and read back by that recorder. One destroyed straight after a submit that
-// carried its layout change, and used nothing of it, waits for that submit.
+// Making a texture submits nothing and waits for nothing, and one never
+// initialized can be destroyed: twenty are made with no submit between, and
+// five destroyed before any. One made after a recorder began is initialized
+// there right before its pass, with no barrier between, and cleared and
+// read back. Another is initialized in a submit of its own and cleared and
+// read back by the next, from another recorder, not waiting for the first:
+// a texture_init in any earlier submit orders the use.
 @(test)
 test_texture_setup :: proc(t: ^testing.T) {
 	d: Device
@@ -754,37 +769,52 @@ test_texture_setup :: proc(t: ^testing.T) {
 	}
 	testing.expectf(t, submitted(&d) == before, "making textures submitted: the newest point is %d, was %d", submitted(&d), before)
 	for tex in made[:5] do texture_destroy(&d, tex)
+	for tex in made[5:] do texture_destroy(&d, tex)
 
-	slab, serr := slab_create(&d, .Cpu_Read, W * H * 4)
+	slab, serr := slab_create(&d, .Cpu_Read, 2 * W * H * 4)
 	if !testing.expect_value(t, serr, Error.None) do return
 	defer slab_destroy(&d, slab)
-	r: Recorder
+	r, next: Recorder
 	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
 	defer recorder_destroy(&r)
+	if !testing.expect_value(t, recorder_init(&d, &next), Error.None) do return
+	defer recorder_destroy(&next)
+	clear_and_read :: proc(r: ^Recorder, d: ^Device, tex: Texture, colour: [4]f32, to: Gpu_Ptr) {
+		pass := Pass{}
+		pass.colors[0] = {texture = tex, load = .Clear, clear = colour}
+		pass_begin(r, pass)
+		pass_end(r)
+		barrier(r, {.Color_Output}, {.Copy})
+		copy_texture_to_buffer(r, tex, to)
+		barrier(r, {.Copy}, {.Host})
+	}
+
 	begin(&r)
 	target, terr := texture_create(&d, desc)
 	if !testing.expect_value(t, terr, Error.None) do return
-	pass := Pass{}
-	pass.colors[0] = {texture = target, load = .Clear, clear = {1, 0, 0, 1}}
-	pass_begin(&r, pass)
-	pass_end(&r)
-	barrier(&r, {.Color_Output}, {.Copy})
-	copy_texture_to_buffer(&r, target, slab_gpu(&d, slab))
-	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS)) do return
-	pixels: [W * H][4]u8
-	copy(([^]u8)(&pixels[0])[:size_of(pixels)], slab_cpu(&d, slab))
-	wrong := 0
-	for p in pixels do if p != {255, 0, 0, 255} do wrong += 1
-	testing.expectf(t, wrong == 0, "%d of %d pixels aren't the clear colour; first is %v", wrong, W * H, pixels[0])
-	texture_destroy(&d, target)
-	for tex in made[5:] do texture_destroy(&d, tex)
+	defer texture_destroy(&d, target)
+	texture_init(&r, target)
+	clear_and_read(&r, &d, target, {1, 0, 0, 1}, slab_gpu(&d, slab))
+	first := submit(&r)
 
 	late, lerr := texture_create(&d, desc)
 	if !testing.expect_value(t, lerr, Error.None) do return
+	defer texture_destroy(&d, late)
+	begin(&next)
+	texture_init(&next, late)
+	alone := submit(&next)
+	if !testing.expect(t, wait(&d, first, WAIT_NS)) do return
 	begin(&r)
-	submit(&r)
-	texture_destroy(&d, late)
+	clear_and_read(&r, &d, late, {0, 1, 0, 1}, slab_gpu(&d, slab) + W * H * 4)
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS)) do return
+	testing.expect(t, done(&d, alone))
+
+	pixels := ([^][4]u8)(raw_data(slab_cpu(&d, slab)))[:2 * W * H]
+	for want, k in ([2][4]u8{{255, 0, 0, 255}, {0, 255, 0, 255}}) {
+		wrong := 0
+		for p in pixels[k * W * H:][:W * H] do if p != want do wrong += 1
+		testing.expectf(t, wrong == 0, "texture %d: %d of %d pixels aren't %v; first is %v", k, wrong, W * H, want, pixels[k * W * H])
+	}
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
@@ -855,6 +885,9 @@ test_texture_memory :: proc(t: ^testing.T) {
 	wrong :: proc(t: ^testing.T, d: ^Device, r: ^Recorder, tex: Texture, read: Slab, colour: Maybe([4]f32), want: [4]u8) -> int {
 		begin(r)
 		if c, ok := colour.?; ok {
+			// Cleared whole: its bytes taken as fresh (the last texture in
+			// them was waited for), so initialized right before the pass.
+			texture_init(r, tex)
 			pass := Pass{}
 			pass.colors[0] = {texture = tex, load = .Clear, clear = c}
 			pass_begin(r, pass)
@@ -1043,6 +1076,7 @@ test_pass_ticks :: proc(t: ^testing.T) {
 	SIZE :: 512
 	target, terr := texture_create(&d, {width = SIZE, height = SIZE, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, target)
 	defer texture_destroy(&d, target)
 	pipeline, perr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
 	if !testing.expect_value(t, perr, Error.None) do return
@@ -1220,6 +1254,7 @@ test_surface_headless :: proc(t: ^testing.T) {
 	w, h := texture_size(&d, tex)
 	samples, terr := texture_create(&d, {width = w, height = h, format = format, usage = {.Color_Target}, samples = 4})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, samples)
 	defer texture_destroy(&d, samples)
 	slab, serr := slab_create(&d, .Cpu_Read, int(w * h * 4))
 	if !testing.expect_value(t, serr, Error.None) do return
@@ -1263,9 +1298,11 @@ test_indexed_depth :: proc(t: ^testing.T) {
 	defer pipeline_destroy(&d, pipeline)
 	color, cerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, cerr, Error.None) do return
+	init_fresh(&d, color)
 	defer texture_destroy(&d, color)
 	depth, derr := texture_create(&d, {width = W, height = H, format = .D32_Float, usage = {.Depth_Target}})
 	if !testing.expect_value(t, derr, Error.None) do return
+	init_fresh(&d, depth)
 	defer texture_destroy(&d, depth)
 
 	// 16-bit indices at byte 16 and 32-bit ones at byte 32: one quad, twice.
@@ -1352,9 +1389,11 @@ test_vertex_pointer :: proc(t: ^testing.T) {
 	defer pipeline_destroy(&d, pipeline)
 	color, cerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, cerr, Error.None) do return
+	init_fresh(&d, color)
 	defer texture_destroy(&d, color)
 	depth, derr := texture_create(&d, {width = W, height = H, format = .D32_Float, usage = {.Depth_Target}})
 	if !testing.expect_value(t, derr, Error.None) do return
+	init_fresh(&d, depth)
 	defer texture_destroy(&d, depth)
 
 	// Indices at byte 0, vertices at byte 64. In clip space the near quad
@@ -1474,6 +1513,7 @@ test_upload :: proc(t: ^testing.T) {
 	UP_AT :: 256
 	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Sampled, .Storage}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, tex)
 	defer texture_destroy(&d, tex)
 	up, uerr := slab_create(&d, .Cpu_Write, UP_AT + TW * TH * 4)
 	if !testing.expect_value(t, uerr, Error.None) do return
@@ -1555,10 +1595,12 @@ test_sampling :: proc(t: ^testing.T) {
 	TH :: 4
 	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Sampled}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, tex)
 	FW :: 2
 	FH :: 2
 	flat, ferr := texture_create(&d, {width = FW, height = FH, format = .RGBA8_Unorm, usage = {.Sampled}})
 	if !testing.expect_value(t, ferr, Error.None) do return
+	init_fresh(&d, flat)
 
 	// The triangle at byte 0, the textures' texels at 64 and 128.
 	TEX_AT :: 64
@@ -1662,6 +1704,7 @@ test_nv12 :: proc(t: ^testing.T) {
 	PLANES_AT :: 256
 	frame, terr := texture_create(&d, {width = FW, height = FH, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, frame)
 	defer texture_destroy(&d, frame)
 	up, uerr := slab_create(&d, .Cpu_Write, FW * FH * 4)
 	if !testing.expect_value(t, uerr, Error.None) do return
@@ -1762,6 +1805,7 @@ test_storage_image :: proc(t: ^testing.T) {
 	defer pipeline_destroy(&d, sprites)
 	image, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage, .Sampled}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, image)
 	defer texture_destroy(&d, image)
 	verts, verr := slab_create(&d, .Cpu_Write, 3 * size_of(Vertex))
 	if !testing.expect_value(t, verr, Error.None) do return
@@ -1834,6 +1878,7 @@ test_storage_levels :: proc(t: ^testing.T) {
 	defer compute_pipeline_destroy(&d, step)
 	image, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage, .Sampled}, levels = 3})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, image)
 	defer texture_destroy(&d, image)
 	views: [3]Texture
 	views[0] = image
@@ -1845,6 +1890,7 @@ test_storage_levels :: proc(t: ^testing.T) {
 	defer for l in 1 ..< 3 do texture_destroy(&d, views[l])
 	only, oerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage}, levels = 2})
 	if !testing.expect_value(t, oerr, Error.None) do return
+	init_fresh(&d, only)
 	defer texture_destroy(&d, only)
 	only_1, ierr := texture_view(&d, only, 1)
 	if !testing.expect_value(t, ierr, Error.None) do return
@@ -1901,6 +1947,7 @@ test_storage_levels :: proc(t: ^testing.T) {
 	defer compute_pipeline_destroy(&d, half_fill)
 	half, herr := texture_create(&d, {width = W, height = H, format = .RGBA16_Float, usage = {.Storage, .Sampled}, levels = 3})
 	if !testing.expect_value(t, herr, Error.None) do return
+	init_fresh(&d, half)
 	defer texture_destroy(&d, half)
 	half_2, verr := texture_view(&d, half, 2)
 	if !testing.expect_value(t, verr, Error.None) do return
@@ -1965,6 +2012,7 @@ test_blend :: proc(t: ^testing.T) {
 		e: Error
 		tex, e = texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 		if !testing.expect_value(t, e, Error.None) do return
+		init_fresh(&d, tex)
 	}
 	defer for tex in targets do texture_destroy(&d, tex)
 	readback, rerr := slab_create(&d, .Cpu_Read, 2 * W * H * 4)
@@ -2030,6 +2078,7 @@ test_scissor :: proc(t: ^testing.T) {
 	defer pipeline_destroy(&d, pipeline)
 	target, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, target)
 	defer texture_destroy(&d, target)
 	readback, rerr := slab_create(&d, .Cpu_Read, 2 * W * H * 4)
 	if !testing.expect_value(t, rerr, Error.None) do return
@@ -2090,6 +2139,7 @@ test_formats :: proc(t: ^testing.T) {
 	defer pipeline_destroy(&d, sprites)
 	view, verr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, verr, Error.None) do return
+	init_fresh(&d, view)
 	defer texture_destroy(&d, view)
 	slab, slerr := slab_create(&d, .Cpu_Write, 3 * size_of(Vertex))
 	if !testing.expect_value(t, slerr, Error.None) do return
@@ -2121,6 +2171,7 @@ test_formats :: proc(t: ^testing.T) {
 			continue
 		}
 		if !testing.expect_value(t, terr, Error.None) do return
+		init_fresh(&d, tex)
 		defer texture_destroy(&d, tex)
 		tris, perr := pipeline_create(&d, {vertex = TRI_VERT, fragment = TRI_FRAG, colors = {{format = f.format}, {}, {}, {}}})
 		if !testing.expect_value(t, perr, Error.None) do return
@@ -2187,12 +2238,14 @@ test_mips :: proc(t: ^testing.T) {
 	testing.expect_value(t, level_count(TW, TH), 6)
 	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}, levels = 3})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, tex)
 	defer texture_destroy(&d, tex)
 	sprites, serr := pipeline_create(&d, {vertex = SPRITE_VERT, fragment = SPRITE_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
 	if !testing.expect_value(t, serr, Error.None) do return
 	defer pipeline_destroy(&d, sprites)
 	view, verr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, verr, Error.None) do return
+	init_fresh(&d, view)
 	defer texture_destroy(&d, view)
 
 	// Uploads: level 1's region at byte 64, level 2's whole at 256; the
@@ -2297,12 +2350,15 @@ test_msaa :: proc(t: ^testing.T) {
 	defer pipeline_destroy(&d, pipeline)
 	color, cerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}, samples = 4})
 	if !testing.expect_value(t, cerr, Error.None) do return
+	init_fresh(&d, color)
 	defer texture_destroy(&d, color)
 	depth, derr := texture_create(&d, {width = W, height = H, format = .D32_Float, usage = {.Depth_Target}, samples = 4})
 	if !testing.expect_value(t, derr, Error.None) do return
+	init_fresh(&d, depth)
 	defer texture_destroy(&d, depth)
 	resolved, rerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, rerr, Error.None) do return
+	init_fresh(&d, resolved)
 	defer texture_destroy(&d, resolved)
 	indices, ierr := slab_create(&d, .Cpu_Write, 16)
 	if !testing.expect_value(t, ierr, Error.None) do return
@@ -2364,9 +2420,11 @@ test_sample_mask :: proc(t: ^testing.T) {
 	defer pipeline_destroy(&d, pipeline)
 	color, cerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}, samples = 4})
 	if !testing.expect_value(t, cerr, Error.None) do return
+	init_fresh(&d, color)
 	defer texture_destroy(&d, color)
 	resolved, rerr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, rerr, Error.None) do return
+	init_fresh(&d, resolved)
 	defer texture_destroy(&d, resolved)
 	readback, berr := slab_create(&d, .Cpu_Read, 2 * W * H * 4)
 	if !testing.expect_value(t, berr, Error.None) do return
@@ -2419,6 +2477,7 @@ test_viewport :: proc(t: ^testing.T) {
 	defer pipeline_destroy(&d, pipeline)
 	target, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, target)
 	defer texture_destroy(&d, target)
 	readback, berr := slab_create(&d, .Cpu_Read, W * H * 4)
 	if !testing.expect_value(t, berr, Error.None) do return
@@ -2504,6 +2563,7 @@ test_arrays :: proc(t: ^testing.T) {
 	TH :: 12
 	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}, levels = 2, layers = 2})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, tex)
 	defer texture_destroy(&d, tex)
 	pipeline, perr := pipeline_create(&d, {vertex = LAYERS_VERT, fragment = LAYERS_FRAG, colors = {{format = .RGBA8_Unorm}, {}, {}, {}}})
 	if !testing.expect_value(t, perr, Error.None) do return
@@ -2513,6 +2573,7 @@ test_arrays :: proc(t: ^testing.T) {
 		e: Error
 		v, e = texture_create(&d, {width = TW >> uint(i), height = TH >> uint(i), format = .RGBA8_Unorm, usage = {.Color_Target}})
 		if !testing.expect_value(t, e, Error.None) do return
+		init_fresh(&d, v)
 	}
 	defer for v in views do texture_destroy(&d, v)
 	RX, RY, RW, RH :: 3, 2, 5, 4
@@ -2603,6 +2664,7 @@ test_texture_view :: proc(t: ^testing.T) {
 	TH :: 24
 	tex, terr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}, levels = 3})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, tex)
 	levels: [2]Texture
 	for &v, i in levels {
 		e: Error
@@ -2699,6 +2761,7 @@ test_material :: proc(t: ^testing.T) {
 		e: Error
 		tex, e = texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Sampled}})
 		if !testing.expect_value(t, e, Error.None) do return
+		init_fresh(&d, tex)
 	}
 	defer for tex in textures do texture_destroy(&d, tex)
 	// The triangle at byte 0, the Materials at 64, the texels at 128 and
@@ -2758,12 +2821,14 @@ test_copies :: proc(t: ^testing.T) {
 	TH :: 12
 	array, aerr := texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Sampled}, layers = 2})
 	if !testing.expect_value(t, aerr, Error.None) do return
+	init_fresh(&d, array)
 	defer texture_destroy(&d, array)
 	targets: [2]Texture
 	for &tex in targets {
 		e: Error
 		tex, e = texture_create(&d, {width = TW, height = TH, format = .RGBA8_Unorm, usage = {.Color_Target}})
 		if !testing.expect_value(t, e, Error.None) do return
+		init_fresh(&d, tex)
 	}
 	defer for tex in targets do texture_destroy(&d, tex)
 	src, serr := slab_create(&d, .Cpu_Write, TW * TH * 4 + 256)
@@ -2835,6 +2900,7 @@ test_abandoned_recording :: proc(t: ^testing.T) {
 	defer device_destroy(&d)
 	tex, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Color_Target, .Sampled}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, tex)
 	defer texture_destroy(&d, tex)
 	slab, serr := slab_create(&d, .Cpu_Read, W * H * 4)
 	if !testing.expect_value(t, serr, Error.None) do return

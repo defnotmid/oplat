@@ -61,6 +61,7 @@ test_metal_compute_barrier_in_encoder :: proc(t: ^testing.T) {
 	defer compute_pipeline_destroy(&d, fill)
 	image, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, image)
 	defer texture_destroy(&d, image)
 	readback, rerr := slab_create(&d, .Cpu_Read, W * H * 4)
 	if !testing.expect_value(t, rerr, Error.None) do return
@@ -102,6 +103,7 @@ test_metal_compute_barrier_ends_encoder :: proc(t: ^testing.T) {
 	defer compute_pipeline_destroy(&d, fill)
 	image, terr := texture_create(&d, {width = W, height = H, format = .RGBA8_Unorm, usage = {.Storage}})
 	if !testing.expect_value(t, terr, Error.None) do return
+	init_fresh(&d, image)
 	defer texture_destroy(&d, image)
 	s, serr := slab_create(&d, .Gpu_Only, 4096)
 	if !testing.expect_value(t, serr, Error.None) do return

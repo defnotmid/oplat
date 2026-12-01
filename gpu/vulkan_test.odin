@@ -10,8 +10,8 @@ import vk "vendor:vulkan"
 // used in, so neither the host's nor a stage its usage has no part in. A
 // barrier before the host alone leaves it for the next. With no barrier
 // after it, the next pass, copy, dispatch or submit makes it, after nothing
-// and before the texture's own stages, as texture_create's first layout
-// change is. Sync validation sees no hazard between images sharing memory,
+// and before the texture's own stages, as for a created texture's fresh
+// bytes. Sync validation sees no hazard between images sharing memory,
 // so this checks the barriers recorded.
 @(test)
 test_vulkan_init_rides_barrier :: proc(t: ^testing.T) {
@@ -86,16 +86,19 @@ test_vulkan_init_rides_barrier :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, wait(&d, point, WAIT_NS), "wait timed out")
 
-	// texture_create's first layout change, in the next submit's setup.
+	// A created texture's fresh bytes: its layout change, at the submit,
+	// is after nothing and before a sampled texture's stages alone.
 	sampled, serr := texture_create(&d, {width = 16, height = 16, format = .RGBA8_Unorm, usage = {.Sampled}})
 	if !testing.expect_value(t, serr, Error.None) do return
 	defer texture_destroy(&d, sampled)
 	begin(&r)
+	texture_init(&r, sampled)
 	testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out")
-	if testing.expect_value(t, len(d.setup_barriers), 1) {
-		b := d.setup_barriers[0]
-		testing.expectf(t, .FRAGMENT_SHADER in b.dstStageMask && .COPY in b.dstStageMask, "a sampled texture's first layout change is before %v", b.dstStageMask)
-		testing.expectf(t, b.dstStageMask & {.ALL_COMMANDS, .COLOR_ATTACHMENT_OUTPUT, .EARLY_FRAGMENT_TESTS} == {}, "a sampled texture's first layout change is before %v", b.dstStageMask)
+	if testing.expect_value(t, len(r.init_barriers), 1) {
+		b := r.init_barriers[0]
+		testing.expectf(t, b.srcStageMask == {}, "a created texture's layout change waits for %v", b.srcStageMask)
+		testing.expectf(t, .FRAGMENT_SHADER in b.dstStageMask && .COPY in b.dstStageMask, "a sampled texture's layout change is before %v", b.dstStageMask)
+		testing.expectf(t, b.dstStageMask & {.ALL_COMMANDS, .COLOR_ATTACHMENT_OUTPUT, .EARLY_FRAGMENT_TESTS} == {}, "a sampled texture's layout change is before %v", b.dstStageMask)
 	}
 	testing.expect_value(t, d.validation_errors, 0)
 }
