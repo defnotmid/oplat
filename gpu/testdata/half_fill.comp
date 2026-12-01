@@ -1,0 +1,19 @@
+#version 310 es
+// Fills an RGBA16_Float storage image with values no 8-bit format holds,
+// each exact in a half float: the texel's coordinates, a negative, and a
+// value past 1 that names the level written.
+layout(local_size_x = 8, local_size_y = 8) in;
+
+push HalfFill {
+	layout(rgba16f) writeonly image2D dst;
+	uvec2 size;
+	float level;
+} p;
+
+void main() {
+	uvec2 q = gl_GlobalInvocationID.xy;
+	if (q.x >= p.size.x || q.y >= p.size.y) {
+		return;
+	}
+	imageStore(p.dst, ivec2(q), vec4(vec2(q), -1.5, 1000.0 + p.level));
+}

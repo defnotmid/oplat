@@ -120,6 +120,14 @@ NV12 :: Shader {
 }
 
 @(private = "file")
+HALF_FILL :: Shader {
+	spirv       = #load("testdata/half_fill.comp.spv"),
+	spirv_entry = "main",
+	msl         = #load("testdata/half_fill.comp.metal", string),
+	msl_entry   = "oksl_main",
+}
+
+@(private = "file")
 MIP_STEP :: Shader {
 	spirv       = #load("testdata/mip_step.comp.spv"),
 	spirv_entry = "main",
@@ -258,7 +266,8 @@ Record :: struct {
 }
 
 // nv12.comp's push block (oksl's port of onimite's rgba_to_nv12.comp),
-// storage_image.comp's and mip_step.comp's, each with its workgroup size.
+// storage_image.comp's, mip_step.comp's and half_fill.comp's, each with its
+// workgroup size.
 Nv12Push :: struct {
 	source:      Texture,
 	destination: Gpu_Ptr,
@@ -280,6 +289,13 @@ MipStep :: struct {
 	size: [2]u32,
 }
 MipStep_GROUP_SIZE :: [3]u32{8, 8, 1}
+
+HalfFill :: struct {
+	dst:   Texture,
+	size:  [2]u32,
+	level: f32,
+}
+HalfFill_GROUP_SIZE :: [3]u32{8, 8, 1}
 
 W :: 64
 H :: 48
@@ -1802,8 +1818,9 @@ test_storage_image :: proc(t: ^testing.T) {
 // the fill within a level of its exact value, and each level after holds
 // exactly the texels of the one before at twice its coordinates. A texture
 // that is storage alone takes a view of a level, which a write fills. An
-// RGBA16_Float storage texture of three levels and a view of one are made
-// too.
+// RGBA16_Float storage texture of three levels is written in level 0
+// through its own slot and in level 2 through a view, with values no 8-bit
+// format holds, and each reads back exactly.
 @(test)
 test_storage_levels :: proc(t: ^testing.T) {
 	d: Device
@@ -1878,14 +1895,39 @@ test_storage_levels :: proc(t: ^testing.T) {
 	wrong = 0
 	for i in 0 ..< W * H / 4 do if got[3 * W * H + i] != {0, 0, 255, 255} do wrong += 1
 	testing.expectf(t, wrong == 0, "storage alone, level 1: %d of %d texels aren't blue", wrong, W * H / 4)
-	// RGBA16_Float storage, with views of its levels, is made on every
-	// device; writing it waits for a shader declaring rgba16f.
+
+	half_fill, ferr := compute_pipeline_create(&d, {shader = HALF_FILL, group_size = HalfFill_GROUP_SIZE})
+	if !testing.expect_value(t, ferr, Error.None) do return
+	defer compute_pipeline_destroy(&d, half_fill)
 	half, herr := texture_create(&d, {width = W, height = H, format = .RGBA16_Float, usage = {.Storage, .Sampled}, levels = 3})
-	if testing.expect_value(t, herr, Error.None) {
-		level, verr := texture_view(&d, half, 2)
-		testing.expect_value(t, verr, Error.None)
-		if verr == .None do texture_destroy(&d, level)
-		texture_destroy(&d, half)
+	if !testing.expect_value(t, herr, Error.None) do return
+	defer texture_destroy(&d, half)
+	half_2, verr := texture_view(&d, half, 2)
+	if !testing.expect_value(t, verr, Error.None) do return
+	defer texture_destroy(&d, half_2)
+	// Level 0 takes 2 * ONE bytes; level 2 follows it.
+	begin(&r)
+	for l in ([2]u32{0, 2}) {
+		push := HalfFill{dst = half if l == 0 else half_2, size = {W >> l, H >> l}, level = f32(l)}
+		dispatch(&r, half_fill, &push, (W >> l) / 8 + 1, (H >> l) / 8 + 1)
+	}
+	barrier(&r, {.Compute}, {.Copy})
+	for l in ([2]u32{0, 2}) do copy_texture_to_buffer(&r, half, slab_gpu(&d, readback) + Gpu_Ptr(l * ONE), {level = l})
+	barrier(&r, {.Copy}, {.Host})
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	halves := ([^][4]f16)(raw_data(slab_cpu(&d, readback)))
+	for l in ([2]u32{0, 2}) {
+		w, h := int(W >> l), int(H >> l)
+		at := int(l) * ONE / 8
+		bad, first := 0, -1
+		for y in 0 ..< h do for x in 0 ..< w {
+			want := [4]f16{f16(x), f16(y), -1.5, 1000 + f16(l)}
+			if halves[at + y * w + x] != want {
+				if first < 0 do first = y * w + x
+				bad += 1
+			}
+		}
+		testing.expectf(t, bad == 0, "RGBA16_Float level %d: %d of %d texels wrong; texel %d is %v", l, bad, w * h, first, halves[at + max(first, 0)])
 	}
 	testing.expect_value(t, d.validation_errors, 0)
 }
