@@ -1,6 +1,7 @@
 package work
 
 import "base:runtime"
+import "core:log"
 import "core:slice"
 import "core:sync"
 import "core:testing"
@@ -191,15 +192,17 @@ test_low_job_map_with_busy_workers :: proc(t: ^testing.T) {
 	p: Pool
 	if !testing.expect(t, pool_init(&p, 3)) do return
 	defer pool_destroy(&p)
+	low := len(p.sets[.Low].threads)
 	gate: Gate
-	blockers: [2]Job
+	blockers := make([]Job, low - 1)
+	defer delete(blockers)
 	for &b in blockers {
 		b = {procedure = block, data = &gate}
 		spawn(&p, &b, .Low)
 	}
 	defer for &b in blockers do join(&b)
 	defer sync.atomic_store(&gate.open, 1)
-	if !testing.expect(t, reaches(&gate.started, 2), "the blockers never started") do return
+	if !testing.expect(t, reaches(&gate.started, low - 1), "the blockers never started") do return
 
 	Export :: struct {
 		p:      ^Pool,
@@ -222,7 +225,7 @@ test_low_job_map_with_busy_workers :: proc(t: ^testing.T) {
 	}
 	if !testing.expect(t, finished, "a Low job's map never finished while the other Low threads were busy") do return
 	ids := set_ids(&p.sets[.Low])
-	testing.expect(t, slice.contains(ids[:3], e.thread), "the Low job ran outside the Low set")
+	testing.expect(t, slice.contains(ids[:low], e.thread), "the Low job ran outside the Low set")
 	testing.expect(t, slice.all_of(e.tr.visits[:], 1))
 	testing.expect(t, slice.all_of(e.tr.thread[:], e.thread), "a chunk of the Low job's map ran on another thread")
 	testing.expect(t, slice.all_of(e.tr.priority[:], Priority.Low), "a chunk of the Low job's map ran High")
@@ -237,14 +240,15 @@ test_join_runs_queued_job :: proc(t: ^testing.T) {
 	if !testing.expect(t, pool_init(&p, 3)) do return
 	defer pool_destroy(&p)
 	gate: Gate
-	blockers: [3]Job
+	blockers := make([]Job, len(p.sets[.Low].threads))
+	defer delete(blockers)
 	for &b in blockers {
 		b = {procedure = block, data = &gate}
 		spawn(&p, &b, .Low)
 	}
 	defer for &b in blockers do join(&b)
 	defer sync.atomic_store(&gate.open, 1)
-	if !testing.expect(t, reaches(&gate.started, 3), "the blockers never started") do return
+	if !testing.expect(t, reaches(&gate.started, len(blockers)), "the blockers never started") do return
 
 	Inner :: struct {
 		p:  ^Pool,
@@ -463,4 +467,22 @@ test_idle_frees_temp :: proc(t: ^testing.T) {
 	testing.expect(t, pr.before.used > 0 && pr.before.blocks == 2, "the first job's scratch didn't take two blocks")
 	testing.expect_value(t, pr.after.used, 0)
 	testing.expect_value(t, pr.after.blocks, 1)
+}
+
+// The sets' sizes: High as asked, Low from the CPU within it, none with no
+// threads; the cores the CPU reports are logged, to read on each machine.
+@(test)
+test_set_sizes :: proc(t: ^testing.T) {
+	physical, efficiency, ok := _cores()
+	testing.expect(t, ok, "the OS reported no cores")
+	testing.expect(t, physical >= 1 && efficiency >= 0)
+	log.infof("%d physical cores, %d efficiency CPUs: a Low set of %d with %d High", physical, efficiency, low_threads(default_threads()), default_threads())
+	for threads in ([]int{0, 1, 3, default_threads()}) {
+		p: Pool
+		if !testing.expect(t, pool_init(&p, threads)) do return
+		testing.expect_value(t, len(p.sets[.High].threads), threads)
+		low := len(p.sets[.Low].threads)
+		testing.expectf(t, low >= min(threads, 1) && low <= threads, "%d threads: a Low set of %d", threads, low)
+		pool_destroy(&p)
+	}
 }

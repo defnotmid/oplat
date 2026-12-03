@@ -1,13 +1,18 @@
 // One pool of worker threads for an app and the libraries it runs: maps over
 // ranges, which the calling thread helps with, and jobs that run on their own.
 //
-// The pool has two sets of threads, High and Low, of the same size, each
-// thread's OS priority set once when it starts. Frame work and work the user
-// waits to see run High; prefetch and export run Low. With no High work the
-// Low threads have every core, and when High work arrives the OS preempts the
-// Low threads mid-chunk: oplat splits no cores between the two. (A thread
-// can't switch class per chunk instead: on Linux, without privileges, it can
-// lower its own priority but never raise it again.)
+// The pool has two sets of threads, High and Low, each thread's OS priority
+// set once when it starts. Frame work and work the user waits to see run
+// High; prefetch and export run Low, which the OS preempts mid-chunk when
+// High work arrives. (A thread can't switch class per chunk instead: on
+// Linux, without privileges, it can lower its own priority but never raise
+// it again.)
+//
+// The sets are sized from the CPU, for a quick frame over a quick export.
+// High has a thread for each logical CPU but the caller's. Low has one for
+// each efficiency core where the CPU has two kinds of core, which is where
+// the OS runs low-priority work anyway, and otherwise one for each physical
+// core but the caller's, so High work starts on cores Low work doesn't hold.
 //
 // Priority comes from the calling thread: a map from a thread outside the
 // pool runs High, and a map from inside a job runs at the job's priority.
@@ -133,15 +138,18 @@ default_threads :: proc() -> int {
 	return max(os.get_processor_core_count() - 1, 0)
 }
 
-// Starts `threads` threads in each set. With none, maps and jobs run on the
-// calling thread. False, with nothing started, if the OS made too few.
+// Starts `threads` High threads, and Low threads as the CPU calls for (see
+// the package doc), at least one and at most `threads`. With none, maps and
+// jobs run on the calling thread. False, with nothing started, if the OS
+// made too few.
 pool_init :: proc(p: ^Pool, threads: int, allocator := context.allocator) -> bool {
 	assert(threads >= 0)
 	p^ = {allocator = allocator}
 	names := [Priority]string{.High = "work high", .Low = "work low"}
+	counts := [Priority]int{.High = threads, .Low = low_threads(threads)}
 	for &s, priority in p.sets {
 		s.priority = priority
-		s.threads = make([]^thread.Thread, threads, allocator)
+		s.threads = make([]^thread.Thread, counts[priority], allocator)
 		for &t in s.threads {
 			t = thread.create_and_start_with_poly_data(&s, worker, init_context = context, name = names[priority])
 			if t == nil {
@@ -151,6 +159,15 @@ pool_init :: proc(p: ^Pool, threads: int, allocator := context.allocator) -> boo
 		}
 	}
 	return true
+}
+
+// The Low set's size for a High set of `threads`, from the CPU: its
+// efficiency cores, or its physical cores but the caller's.
+@(private)
+low_threads :: proc(threads: int) -> int {
+	physical, efficiency, ok := _cores()
+	if !ok do return threads
+	return clamp(efficiency > 0 ? efficiency : physical - 1, min(threads, 1), threads)
 }
 
 // Stops the threads once the jobs they run return. No map may be open and no
