@@ -1,9 +1,11 @@
 ODIN ?= odin
 FLAGS := -vet -strict-style
-PACKAGES := $(wildcard window gpu audio)
+PACKAGES := $(wildcard window gpu audio work)
 # Only core:, base: and the OS-native vendor: packages; the packages import
 # nothing of each other.
 ALLOWED := '"(core:|base:|vendor:darwin/|vendor:directx/|vendor:vulkan)'
+# work, which libraries with no window or GPU build on, only core: and base:.
+WORK_ALLOWED := '"(core:|base:)'
 
 # gpu's test shaders, compiled from gpu/testdata/*.vert, *.frag and *.comp by
 # okslc at a pinned oksl tag; the outputs are committed, so check and test
@@ -18,6 +20,7 @@ check:
 	for p in $(PACKAGES); do \
 		! grep -hE '^\s*import ' $$p/*.odin | grep -vE $(ALLOWED) || exit 1; \
 	done
+	! grep -hE '^\s*import ' work/*.odin | grep -vE $(WORK_ALLOWED)
 	for p in $(PACKAGES); do $(ODIN) check $$p $(FLAGS) -no-entry-point || exit 1; done
 test:
 	mkdir -p out

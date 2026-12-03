@@ -15,6 +15,14 @@ stay in them.
   D3D12 has no shader pointers.
 - `audio/`: one push-based f32 playback stream, at the source's rate and
   channel count. WASAPI, CoreAudio and PipeWire.
+- `work/`: one pool of worker threads for an app and the libraries it runs
+  (ovg's software bands, oicut's codecs): maps over ranges, which the calling
+  thread helps with, and jobs. Two sets of threads of the same size, High for
+  frame work and Low for prefetch and export, each thread's OS priority set
+  once (QoS classes on macOS, EcoQoS and below-normal priority on Windows, a
+  higher nice value on Linux), so the OS preempts Low work mid-chunk when
+  High work arrives and Low work has every core when none does. Priority comes from the calling thread; only a
+  spawned job names one.
 
 The packages import nothing of each other (`make check`). Each OS's backend
 is picked by file name (`_linux.odin`, `_darwin.odin`, `_windows.odin`), with
