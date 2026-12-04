@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:c"
 import "core:sys/linux"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 @(private = "file")
@@ -291,4 +292,92 @@ test_wayland_pump_and_hide :: proc(t: ^testing.T) {
 	}
 	backend_hide(&slot)
 	testing.expect(t, test_wl_roundtrip_called, "backend_hide must sync with display_roundtrip")
+}
+
+@(test)
+test_wayland_wake :: proc(t: ^testing.T) {
+	saved_wl := g_wl
+	defer g_wl = saved_wl
+	saved_wl_state := g_wl_state
+	defer g_wl_state = saved_wl_state
+	saved_dbus := g_dbus
+	defer g_dbus = saved_dbus
+	saved_events := g_events
+	defer g_events = saved_events
+	saved_window := g_windows[1]
+	defer g_windows[1] = saved_window
+
+	quiet_fds: [2]linux.Fd
+	if !testing.expect_value(t, linux.pipe2(&quiet_fds, {}), linux.Errno.NONE) do return
+	defer _ = linux.close(quiet_fds[0])
+	defer _ = linux.close(quiet_fds[1])
+
+	g_wl = {}
+	g_wl_state = {}
+	g_dbus = {}
+	g_events = {}
+	g_windows[1] = {active = true, gen = 1}
+
+	g_wl.loaded = true
+	g_wl.display_dispatch_pending = stub_wl_dispatch_pending
+	g_wl.display_flush = stub_wl_flush
+	g_wl.display_prepare_read = stub_wl_prepare_read
+	g_wl.display_cancel_read = stub_wl_cancel_read
+	g_wl.display_get_fd = stub_wl_get_fd
+	g_wl_state.display = &test_dummy_display
+	test_wl_dispatch_mode = 0
+	test_wl_prepare_ret = 0
+	test_wl_poll_fd = quiet_fds[0]
+
+	ensure_wake_fd()
+	defer close_wake_fd()
+
+	evs: [16]Event
+
+	// 1. Cross-thread wake() interrupts wait().
+	waker := thread.create_and_start(proc() {
+		time.sleep(15 * time.Millisecond)
+		wake()
+	})
+	testing.expect(t, waker != nil)
+	t0 := time.tick_now()
+	got := wait(evs[:], 5 * time.Second)
+	dt := time.tick_since(t0)
+	if waker != nil {
+		thread.join(waker)
+		thread.destroy(waker)
+	}
+	testing.expect_value(t, len(got), 0)
+	testing.expect(t, dt < 200 * time.Millisecond, "cross-thread wake() must interrupt wait()")
+
+	// 2. wake() called before wait() returns immediately.
+	wake()
+	t1 := time.tick_now()
+	got = wait(evs[:], 5 * time.Second)
+	dt = time.tick_since(t1)
+	testing.expect_value(t, len(got), 0)
+	testing.expect(t, dt < 50 * time.Millisecond, "pre-wait wake() must return immediately")
+
+	// 3. Coalescing: 64 wake() calls wake wait() once; next wait() sleeps its timeout.
+	for _ in 0 ..< 64 do wake()
+	t2 := time.tick_now()
+	got = wait(evs[:], 5 * time.Second)
+	dt = time.tick_since(t2)
+	testing.expect_value(t, len(got), 0)
+	testing.expect(t, dt < 50 * time.Millisecond)
+
+	t3 := time.tick_now()
+	got = wait(evs[:], 20 * time.Millisecond)
+	dt = time.tick_since(t3)
+	testing.expect_value(t, len(got), 0)
+	testing.expect(t, dt >= 15 * time.Millisecond, "coalesced wake() must not keep waking subsequent wait()")
+
+	// 4. poll() consumes a prior wake(), so the next wait() sleeps its timeout.
+	wake()
+	_ = poll(evs[:])
+	t4 := time.tick_now()
+	got = wait(evs[:], 20 * time.Millisecond)
+	dt = time.tick_since(t4)
+	testing.expect_value(t, len(got), 0)
+	testing.expect(t, dt >= 15 * time.Millisecond, "poll() must consume pending wake()")
 }

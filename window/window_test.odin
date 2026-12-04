@@ -975,3 +975,10 @@ test_wait_deadline_loop :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, test_wait_step_calls, 0)
 }
+
+@(test)
+test_wake_noop_without_backend :: proc(t: ^testing.T) {
+	_ = t
+	wake()
+	wake()
+}

@@ -1031,10 +1031,17 @@ wait_with :: proc(out: []Event, timeout: Maybe(time.Duration), step: proc(rem: M
 }
 
 // wait returns queued events, or waits until at least one event is queued,
-// `timeout` passes (nil waits with no limit, 0 doesn't wait), or no window
-// or tray is left to send one.
+// `timeout` passes (nil waits with no limit, 0 doesn't wait), wake() is
+// called from another thread, or no window or tray is left to send one.
 wait :: proc(out: []Event, timeout: Maybe(time.Duration) = nil) -> []Event {
 	return wait_with(out, timeout, backend_wait)
+}
+
+// wake interrupts an active or upcoming wait() from any thread while the backend
+// is open (stop waking threads before shutdown()). Coalesced, and a no-op while
+// closed (do not call concurrently with open() or shutdown()).
+wake :: proc() {
+	backend_wake()
 }
 
 // A wait as the OS calls take it: whole milliseconds, rounded up, and -1 for

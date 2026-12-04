@@ -56,6 +56,7 @@ ensure_tray_win32_class :: proc() -> bool {
 	g_tray_w32.hinstance = hinst
 	g_tray_w32.class_atom = atom != 0 ? atom : 1
 	g_tray_w32.taskbar_created_msg = win.RegisterWindowMessageW("TaskbarCreated")
+	ensure_wake_event()
 	return true
 }
 

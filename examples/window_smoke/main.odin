@@ -6,6 +6,7 @@ package main
 
 import "core:fmt"
 import "core:os"
+import "core:thread"
 import "core:time"
 import win "../../window"
 
@@ -26,6 +27,64 @@ fill_frame_pattern :: proc(f: win.Frame, seed: u8) {
 			b := u32(seed)
 			row[x] = 0xFF000000 | (b << 16) | (g << 8) | r
 		}
+	}
+}
+
+// A wait that ended with no events: how long it took, and whether it ended
+// before its limit. An event the OS sends meanwhile is taken and the wait
+// goes on within the same limit.
+quiet_wait :: proc(limit: time.Duration) -> (took: time.Duration, early: bool) {
+	evs: [64]win.Event
+	start := time.tick_now()
+	for {
+		left := limit - time.tick_since(start)
+		if left <= 0 do return time.tick_since(start), false
+		if len(win.wait(evs[:], left)) == 0 {
+			took = time.tick_since(start)
+			return took, took < limit - time.Millisecond
+		}
+	}
+}
+
+// wake() from another thread ends a wait; a wake before the wait ends it at
+// once; any number of wakes end one wait, and the wait after sleeps its limit.
+wake_check :: proc() {
+	LIMIT :: 3 * time.Second
+	SHORT :: 150 * time.Millisecond
+	// Whatever the new window still has to say.
+	for settle := time.tick_now(); time.tick_since(settle) < 300 * time.Millisecond; {
+		_, _ = quiet_wait(50 * time.Millisecond)
+	}
+
+	waker := thread.create_and_start(proc() {
+		time.sleep(60 * time.Millisecond)
+		win.wake()
+	})
+	took, early := quiet_wait(LIMIT)
+	thread.join(waker)
+	thread.destroy(waker)
+	if !early || took < 50 * time.Millisecond || took > time.Second {
+		fail("wake() from another thread did not end the wait when sent: %v", took)
+	}
+
+	win.wake()
+	if took, early = quiet_wait(LIMIT); !early || took > 500 * time.Millisecond {
+		fail("wake() before a wait did not end it at once: %v", took)
+	}
+
+	wakers: [4]^thread.Thread
+	for &x in wakers do x = thread.create_and_start(proc() {
+		for _ in 0 ..< 1000 do win.wake()
+	})
+	for x in wakers {
+		thread.join(x)
+		thread.destroy(x)
+	}
+	if took, early = quiet_wait(LIMIT); !early || took > 500 * time.Millisecond {
+		fail("4000 wake() calls did not end the wait: %v", took)
+	}
+	if took, early = quiet_wait(SHORT); early {
+		fail("4000 wake() calls ended more than one wait: the next took %v of %v", took, SHORT)
 	}
 }
 
@@ -75,6 +134,7 @@ main :: proc() {
 
 	evs: [16]win.Event
 	_ = win.poll(evs[:])
+	wake_check()
 	win.close(w)
 
 	bw, berr := win.open({

@@ -169,12 +169,66 @@ Wayland_State :: struct {
 	ti_win:                     Window,
 	ti_pending_commit:          [dynamic]u8,
 	ti_commit_serial:           u32,
+	wake_fd:                    linux.Fd,
+	wake_open:                  bool,
 
 	outputs:              [MAX_OUTPUTS]Wl_Output_Info,
 }
 
 @(private)
 g_wl_state: Wayland_State
+
+// Wake fd following Linux eventfd(2) + poll(2): wakes poll() cleanly from any thread.
+@(private)
+ensure_wake_fd :: proc() {
+	if g_wl_state.wake_open {
+		return
+	}
+	fd, err := linux.eventfd(0, {.CLOEXEC, .NONBLOCK})
+	if err == .NONE {
+		g_wl_state.wake_fd = fd
+		g_wl_state.wake_open = true
+	}
+}
+
+@(private)
+close_wake_fd :: proc() {
+	if g_wl_state.wake_open {
+		_ = linux.close(g_wl_state.wake_fd)
+		g_wl_state.wake_fd = 0
+		g_wl_state.wake_open = false
+	}
+}
+
+@(private)
+drain_wake_fd :: proc() -> bool {
+	if !g_wl_state.wake_open {
+		return false
+	}
+	drained := false
+	for {
+		val: u64
+		n, err := linux.read(g_wl_state.wake_fd, mem.ptr_to_bytes(&val))
+		if n == size_of(val) {
+			drained = true
+			continue
+		}
+		if err == .EINTR {
+			continue
+		}
+		break
+	}
+	return drained
+}
+
+@(private)
+backend_wake :: proc() {
+	if !g_wl_state.wake_open {
+		return
+	}
+	val := u64(1)
+	_, _ = linux.write(g_wl_state.wake_fd, mem.ptr_to_bytes(&val))
+}
 
 @(private)
 wl_add_dispatcher :: proc(proxy: rawptr, fn: Wl_Dispatcher_Proc, user_data: rawptr) {
@@ -1490,6 +1544,7 @@ ensure_wayland_connected :: proc() -> Error {
 			wl_add_dispatcher(g_wl_state.text_input, text_input_dispatch, nil)
 		}
 	}
+	ensure_wake_fd()
 	return .None
 }
 
@@ -1817,9 +1872,19 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 	}
 	dpy := g_wl_state.display
 	if dpy == nil || g_wl_state.lost {
-		tray_pfds: [16]linux.Poll_Fd
+		tray_pfds: [17]linux.Poll_Fd
 		n_tray := tray_linux_poll_fds(tray_pfds[:])
-		if n_tray == 0 {
+		wake_idx := -1
+		total := n_tray
+		if g_wl_state.wake_open {
+			wake_idx = total
+			tray_pfds[total] = linux.Poll_Fd{
+				fd     = g_wl_state.wake_fd,
+				events = {.IN},
+			}
+			total += 1
+		}
+		if total == 0 {
 			// Nothing will come from a lost compositor: the wait is a sleep.
 			if g_wl_state.lost && timeout_ms != 0 {
 				_, _ = linux.poll(tray_pfds[:0], timeout_ms)
@@ -1827,13 +1892,22 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 			return false
 		}
 		if timeout_ms != 0 {
-			rc, perr := linux.poll(tray_pfds[:n_tray], timeout_ms)
+			rc, perr := linux.poll(tray_pfds[:total], timeout_ms)
 			if perr == .NONE && rc > 0 {
-				tray_linux_dispatch()
-				if tray_poll_has_persistent_error(tray_pfds[:n_tray]) {
+				if n_tray > 0 {
+					tray_linux_dispatch()
+					if tray_poll_has_persistent_error(tray_pfds[:n_tray]) {
+						return false
+					}
+				}
+				if wake_idx >= 0 && (.IN in tray_pfds[wake_idx].revents) {
+					_ = drain_wake_fd()
 					return false
 				}
 			} else if perr != .NONE && perr != .EINTR {
+				return false
+			}
+			if n_tray == 0 {
 				return false
 			}
 		}
@@ -1854,13 +1928,23 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 		return true
 	}
 
-	pfds: [17]linux.Poll_Fd
+	pfds: [18]linux.Poll_Fd
 	pfds[0] = linux.Poll_Fd{
 		fd     = linux.Fd(g_wl.display_get_fd(dpy)),
 		events = {.IN},
 	}
-	n_tray := tray_linux_poll_fds(pfds[1:])
-	rc, perr := linux.poll(pfds[:1 + n_tray], timeout_ms)
+	base := 1
+	wake_idx := -1
+	if g_wl_state.wake_open {
+		wake_idx = base
+		pfds[base] = linux.Poll_Fd{
+			fd     = g_wl_state.wake_fd,
+			events = {.IN},
+		}
+		base += 1
+	}
+	n_tray := tray_linux_poll_fds(pfds[base:])
+	rc, perr := linux.poll(pfds[:base + n_tray], timeout_ms)
 	if perr == .NONE && rc > 0 && (.IN in pfds[0].revents) {
 		if g_wl.display_read_events(dpy) < 0 {
 			return wayland_lost()
@@ -1879,15 +1963,20 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 	}
 	if perr == .NONE && rc > 0 && n_tray > 0 {
 		tray_linux_dispatch()
-		if tray_poll_has_persistent_error(pfds[1:1 + n_tray]) {
+		if tray_poll_has_persistent_error(pfds[base:base + n_tray]) {
 			return false
 		}
+	}
+	if wake_idx >= 0 && perr == .NONE && rc > 0 && (.IN in pfds[wake_idx].revents) {
+		_ = drain_wake_fd()
+		return false
 	}
 	return true
 }
 
 @(private)
 backend_poll :: proc() {
+	_ = drain_wake_fd()
 	_ = pump_wayland(0)
 	service_key_repeat()
 }
@@ -2344,6 +2433,7 @@ backend_shutdown :: proc() {
 	if g_wl_state.clipboard_buf != nil {
 		delete(g_wl_state.clipboard_buf)
 	}
+	close_wake_fd()
 	g_wl_state = {}
 	unload_wayland_libs()
 	backend_tray_shutdown()

@@ -20,6 +20,7 @@ import "base:runtime"
 import "core:c"
 import "core:math"
 import "core:mem"
+import "core:sync"
 import "core:time"
 import CF "core:sys/darwin/CoreFoundation"
 import CG "core:sys/darwin/CoreGraphics"
@@ -78,6 +79,8 @@ IOSURFACE_COUNT :: 3
 // 'BGRA' (kCVPixelFormatType_32BGRA): native WindowServer format for CALayer.contents.
 @(private)
 IOSURFACE_PIXEL_FORMAT_BGRA :: i32(0x42475241)
+@(private)
+OPLAT_WAKE_TAG :: NS.Integer(0x4f504c57)
 
 @(private)
 Backend_Window :: struct {
@@ -118,10 +121,33 @@ AppKit_State :: struct {
 	dl_target:   ^NS.Object,
 	dl_sel:      AK.SEL,
 	cursors:     [Cursor]^AK.Cursor,
+	woke:        bool,
 }
 
 @(private)
 g_ak: AppKit_State
+@(private)
+g_ak_wake_pending: bool
+
+// Coalesced ApplicationDefined wakeup via NSApplication.postEvent:atStart:,
+// which Apple documents as safe to call from background threads.
+@(private)
+backend_wake :: proc() {
+	app := g_ak.app
+	if app == nil {
+		return
+	}
+	if sync.atomic_exchange(&g_ak_wake_pending, true) {
+		return
+	}
+	NS.scoped_autoreleasepool()
+	ev := AK.Event.otherEventWithType(.ApplicationDefined, CG.Point{}, {}, 0, 0, nil, 0, OPLAT_WAKE_TAG, 0)
+	if ev != nil {
+		app->postEvent(ev, false)
+	} else {
+		sync.atomic_store(&g_ak_wake_pending, false)
+	}
+}
 
 @(private)
 slot_from_ns_window :: proc(win: ^AK.Window) -> ^Window_Slot {
@@ -1247,6 +1273,7 @@ init_appkit :: proc() -> Error {
 
 	g_ak.app = app
 	g_ak.initialized = true
+	sync.atomic_store(&g_ak_wake_pending, false)
 	return .None
 }
 
@@ -1514,6 +1541,10 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 	}
 	ev_type := ev->type()
 	if ev_type == .ApplicationDefined {
+		if ev->data1() == OPLAT_WAKE_TAG {
+			sync.atomic_store(&g_ak_wake_pending, false)
+			g_ak.woke = true
+		}
 		return
 	}
 
@@ -1794,13 +1825,19 @@ backend_close :: proc(slot: ^Window_Slot) {
 backend_poll :: proc() {
 	NS.scoped_autoreleasepool()
 	pump_events()
+	g_ak.woke = false
 }
 
 @(private)
 backend_wait :: proc(timeout: Maybe(time.Duration)) -> bool {
 	timeout_ms := os_wait_ms(timeout)
 	NS.scoped_autoreleasepool()
+	g_ak.woke = false
 	pump_events()
+	if g_ak.woke {
+		g_ak.woke = false
+		return false
+	}
 	if g_events.count > 0 {
 		return true
 	}
@@ -1823,6 +1860,10 @@ backend_wait :: proc(timeout: Maybe(time.Duration)) -> bool {
 		handle_nsevent(ev)
 	}
 	pump_events()
+	if g_ak.woke {
+		g_ak.woke = false
+		return false
+	}
 	return true
 }
 
@@ -2048,6 +2089,7 @@ backend_shutdown :: proc() {
 	dl_target := g_ak.dl_target
 	dl_sel := g_ak.dl_sel
 	g_ak = {}
+	sync.atomic_store(&g_ak_wake_pending, false)
 	g_ak.delegate = del
 	g_ak.dl_target = dl_target
 	g_ak.dl_sel = dl_sel

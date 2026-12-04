@@ -71,10 +71,34 @@ Win32_State :: struct {
 	class_atom:  win.ATOM,
 	resizing:    bool,
 	cursors:     [Cursor]win.HCURSOR,
+	wake_event:  win.HANDLE,
 }
 
 @(private)
 g_w32: Win32_State
+
+// Auto-reset wake event following Win32 Synchronization API (CreateEventW / SetEvent).
+@(private)
+ensure_wake_event :: proc() {
+	if g_w32.wake_event == nil {
+		g_w32.wake_event = win.CreateEventW(nil, false, false, nil)
+	}
+}
+
+@(private)
+close_wake_event :: proc() {
+	if g_w32.wake_event != nil {
+		_ = win.CloseHandle(g_w32.wake_event)
+		g_w32.wake_event = nil
+	}
+}
+
+@(private)
+backend_wake :: proc() {
+	if g_w32.wake_event != nil {
+		_ = win.SetEvent(g_w32.wake_event)
+	}
+}
 
 @(private)
 loword :: proc(v: uintptr) -> u16 {
@@ -501,6 +525,7 @@ init_win32 :: proc() -> Error {
 	g_w32.hinstance = hinst
 	g_w32.class_atom = atom
 	g_w32.initialized = true
+	ensure_wake_event()
 	return .None
 }
 
@@ -1119,13 +1144,26 @@ emit_pending_frames :: proc() {
 
 @(private)
 backend_poll :: proc() {
+	if g_w32.wake_event != nil {
+		_ = win.ResetEvent(g_w32.wake_event)
+	}
 	pump_messages()
 	emit_pending_frames()
 }
 
 @(private)
+wait_msg_or_wake :: proc(ev: win.HANDLE, ms: win.DWORD) -> win.DWORD {
+	if ev != nil {
+		e := ev
+		return win.MsgWaitForMultipleObjects(1, &e, false, ms, win.QS_ALLINPUT)
+	}
+	return win.MsgWaitForMultipleObjects(0, nil, false, ms, win.QS_ALLINPUT)
+}
+
+@(private)
 backend_wait :: proc(timeout: Maybe(time.Duration)) -> bool {
 	timeout_ms := os_wait_ms(timeout)
+	ev := g_w32.wake_event
 	pump_messages()
 	if g_events.count > 0 {
 		return true
@@ -1137,19 +1175,20 @@ backend_wait :: proc(timeout: Maybe(time.Duration)) -> bool {
 	if any_frame_pending() {
 		// DwmFlush synchronizes CPU-presented windows with DWM's vsync.
 		// In headless/session-0 environments DwmFlush fails; fall back cleanly.
+		res := win.DWORD(win.WAIT_TIMEOUT)
 		if win.DwmFlush() < 0 {
 			ms := win.DWORD(16) if timeout_ms < 0 else win.DWORD(min(timeout_ms, i32(16)))
-			_ = win.MsgWaitForMultipleObjects(0, nil, false, ms, win.QS_ALLINPUT)
+			res = wait_msg_or_wake(ev, ms)
 		}
 		pump_messages()
 		emit_pending_frames()
-		return true
+		return !(ev != nil && res == win.WAIT_OBJECT_0)
 	}
 
 	ms := win.INFINITE if timeout_ms < 0 else win.DWORD(timeout_ms)
-	_ = win.MsgWaitForMultipleObjects(0, nil, false, ms, win.QS_ALLINPUT)
+	res := wait_msg_or_wake(ev, ms)
 	pump_messages()
-	return true
+	return !(ev != nil && res == win.WAIT_OBJECT_0)
 }
 
 @(private)
@@ -1386,6 +1425,7 @@ backend_shutdown :: proc() {
 	if g_w32.initialized && g_w32.class_atom != 0 {
 		_ = win.UnregisterClassW("OplatWindow", g_w32.hinstance)
 	}
+	close_wake_event()
 	g_w32 = {}
 }
 

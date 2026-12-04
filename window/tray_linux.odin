@@ -1081,6 +1081,7 @@ backend_tray_open :: proc(slot: ^Tray_Slot, handle: Tray, desc: Tray_Desc) -> Er
 	g_dbus.message_unref(rep)
 	g_dbus.error_free(&err)
 	g_dbus.connection_flush(conn)
+	ensure_wake_fd()
 	return .None
 }
 
