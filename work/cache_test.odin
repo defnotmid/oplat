@@ -1493,3 +1493,50 @@ test_worker_temp_allocator_idle_release :: proc(t: ^testing.T) {
 		testing.expect(t, s3.cap_after[lane] > 0)
 	}
 }
+
+// Broadcasts in a row, from every lane in turn, small and large: each lane
+// ends with the root's value, with other sync points between them or none.
+@(test)
+test_lane_broadcast_in_a_row :: proc(t: ^testing.T) {
+	LANES :: 4
+	ROUNDS :: 2000
+	Big :: struct {
+		v: [BROADCAST_BYTES / 8 + 1]u64,
+	}
+	St :: struct {
+		bad: int, // atomic: values a lane got that were not the root's
+	}
+	task :: proc(data: rawptr) {
+		st := (^St)(data)
+		lane, lanes := lane_here()
+		for i in 0 ..< ROUNDS {
+			root := i % lanes
+			// What only the root knows, until it is broadcast.
+			small := [2]u64{u64(lane) << 32 | u64(i), ~u64(i)}
+			lane_broadcast(&small, root)
+			if small != {u64(root) << 32 | u64(i), ~u64(i)} do sync.atomic_add(&st.bad, 1)
+
+			// The next one at once, from another lane, with nothing between.
+			next := (root + 1) % lanes
+			flag := u8(lane)
+			lane_broadcast(&flag, next)
+			if flag != u8(next) do sync.atomic_add(&st.bad, 1)
+
+			if i % 3 == 0 do lane_sync()
+
+			big: Big
+			for &x, k in big.v do x = u64(lane) * 1000 + u64(k) + u64(i)
+			lane_broadcast(&big, root)
+			for x, k in big.v {
+				if x != u64(root) * 1000 + u64(k) + u64(i) do sync.atomic_add(&st.bad, 1)
+			}
+		}
+	}
+	st: St
+	run_lanes(LANES, task, &st)
+	testing.expect_value(t, st.bad, 0)
+	// A lane alone keeps its own value.
+	own := 7
+	lane_broadcast(&own)
+	testing.expect_value(t, own, 7)
+}

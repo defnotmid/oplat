@@ -29,6 +29,7 @@
 // thin build there is one lane, so the same code builds either way.
 package work
 
+import "base:intrinsics"
 import "base:runtime"
 import "core:os"
 import "core:sync"
@@ -50,8 +51,7 @@ Async :: struct {
 	threads:     []^thread.Thread,
 	starts:      []Async_Start,
 	barrier:     Barrier,
-	// Where lane_broadcast's value is, between its two sync points.
-	broadcast:   rawptr,
+	broadcast:   Broadcast,
 	start:       sync.Futex,
 	// Builds asked for, by priority, and the ones the running tick took.
 	batches:     [Priority]Batch,
@@ -184,10 +184,27 @@ BARRIER_SPIN :: 2000 when ODIN_OS == .Windows else 0
 
 // A thread's lanes, as lane_alone hands them back to its scope's end.
 Lane_Ctx :: struct {
-	lane:      int,
-	lanes:     int,
-	barrier:   ^Barrier,
-	broadcast: ^rawptr,
+	lane:       int,
+	lanes:      int,
+	barrier:    ^Barrier,
+	broadcast:  ^Broadcast,
+	broadcasts: int, // the small broadcasts this lane has made, the same on every lane
+}
+
+// The largest value a broadcast hands over at one sync point.
+BROADCAST_BYTES :: 64
+
+// What a set of lanes broadcast through. A value of up to BROADCAST_BYTES
+// is copied into one of two slots, taken in turn, and the lanes copy it out
+// after the one sync point. The slot is written again two broadcasts later,
+// which is past a sync point every lane reaches only once it has its copy.
+// A larger value is read through `large`, from the root lane's own, which
+// stays put until a second sync point. Each slot has a cache line to
+// itself: the root may write the next while the lanes still read this one.
+@(private)
+Broadcast :: struct #align (64) {
+	slots: [2][BROADCAST_BYTES]u8,
+	large: rawptr,
 }
 
 @(private, thread_local)
@@ -274,14 +291,24 @@ lane_sync :: proc() {
 
 // A sync point at which every lane's `v` takes the value lane `root` has in
 // its own: what one lane worked out, such as a table it sized, handed to
-// the rest.
+// the rest. It is one sync point for a value of up to BROADCAST_BYTES and
+// two for a larger one. Every lane makes the same broadcasts in the same
+// order.
 lane_broadcast :: proc(v: ^$T, root := 0) {
 	c := &lane_ctx
 	if c.lanes <= 1 do return
-	if c.lane == root do c.broadcast^ = rawptr(uintptr(v))
-	barrier_wait(c.barrier)
-	if c.lane != root do v^ = (^T)(c.broadcast^)^
-	barrier_wait(c.barrier)
+	when size_of(T) <= BROADCAST_BYTES {
+		slot := &c.broadcast.slots[c.broadcasts & 1]
+		c.broadcasts += 1
+		if c.lane == root do intrinsics.mem_copy_non_overlapping(slot, v, size_of(T))
+		barrier_wait(c.barrier)
+		if c.lane != root do intrinsics.mem_copy_non_overlapping(v, slot, size_of(T))
+	} else {
+		if c.lane == root do c.broadcast.large = rawptr(uintptr(v))
+		barrier_wait(c.barrier)
+		if c.lane != root do v^ = (^T)(c.broadcast.large)^
+		barrier_wait(c.barrier)
+	}
 }
 
 // Runs `task(data)` on `lanes` lanes at once, lane 0 on the calling thread
@@ -293,7 +320,7 @@ lane_broadcast :: proc(v: ^$T, root := 0) {
 run_lanes :: proc(lanes: int, task: proc(data: rawptr), data: rawptr, stop: ^bool = nil) {
 	Run :: struct {
 		barrier:   Barrier,
-		broadcast: rawptr,
+		broadcast: Broadcast,
 		// 0 until the lanes are counted, then how many there are.
 		lanes:     sync.Futex,
 		task:      proc(data: rawptr),
@@ -328,7 +355,7 @@ run_lanes :: proc(lanes: int, task: proc(data: rawptr), data: rawptr, stop: ^boo
 			}
 			r := s.run
 			for sync.atomic_load(&r.lanes) == 0 do sync.futex_wait(&r.lanes, 0)
-			lane_ctx = {s.lane, int(sync.atomic_load(&r.lanes)), &r.barrier, &r.broadcast}
+			lane_ctx = {lane = s.lane, lanes = int(sync.atomic_load(&r.lanes)), barrier = &r.barrier, broadcast = &r.broadcast}
 			current_stop = r.stop
 			r.task(r.data)
 		}, init_context = ctx)
@@ -338,7 +365,7 @@ run_lanes :: proc(lanes: int, task: proc(data: rawptr), data: rawptr, stop: ^boo
 	}
 	if started > 0 {
 		run.barrier.count = i32(started + 1)
-		lane_ctx = {0, started + 1, &run.barrier, &run.broadcast}
+		lane_ctx = {lane = 0, lanes = started + 1, barrier = &run.barrier, broadcast = &run.broadcast}
 	}
 	sync.atomic_store(&run.lanes, sync.Futex(started + 1))
 	sync.futex_broadcast(&run.lanes)
@@ -459,7 +486,7 @@ async_lane :: proc(start: ^Async_Start) {
 	lane := start.lane
 	for sync.atomic_load(&a.start) == 0 do sync.futex_wait(&a.start, 0)
 	if sync.atomic_load(&a.start) == 2 do return
-	lane_ctx = {lane, len(a.threads), &a.barrier, &a.broadcast}
+	lane_ctx = {lane = lane, lanes = len(a.threads), barrier = &a.barrier, broadcast = &a.broadcast}
 	worker = lane
 	seen := u32(0)
 	for {
