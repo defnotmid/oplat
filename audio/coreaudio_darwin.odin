@@ -108,7 +108,8 @@ coreaudio_output_cb :: proc "c" (inUserData: rawptr, inAQ: AT.QueueRef, inBuffer
 	state.in_flight_frames = max(state.in_flight_frames - prev_frames, 0)
 	inBuffer.mUserData = nil
 
-	if state.closing || state.suppress_enqueue {
+	// A failed queue takes nothing more from the ring.
+	if state.closing || state.suppress_enqueue || state.failed {
 		sync.cond_broadcast(&state.space_cond)
 		sync.cond_broadcast(&state.drain_cond)
 		sync.mutex_unlock(&state.mu)
