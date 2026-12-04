@@ -15,23 +15,23 @@ stay in them.
   D3D12 has no shader pointers.
 - `audio/`: one push-based f32 playback stream, at the source's rate and
   channel count. WASAPI, CoreAudio and PipeWire.
-- `work/`: one pool of worker threads for an app and the libraries it runs
-  (ovg's and o3d's CPU renderers, oicut's codecs): wide tasks divided into
-  lanes, which the calling thread helps with, and jobs. Two sets of threads,
-  High for frame work and Low for prefetch and export, each thread's OS
-  priority set once (QoS classes on macOS, EcoQoS and below-normal priority
-  on Windows, nice 19 on Linux), so the OS preempts Low work when High work
-  arrives. The sets are sized from the CPU for a quick frame over a quick
-  export: High has a thread per logical CPU, Low one per efficiency core, or
-  per physical core where all are one kind, each leaving the caller's.
-  Priority comes from the calling thread; only a spawned job names one. Also
-  `Cache(K, V)`, a handle to a cache the pool holds: one value per key,
-  checked by a generation hash and sharded by core. Lookups never block
-  and return the previous value while a new generation builds; a job
-  publishes its value as soon as it is built, waiting only for whoever
-  still holds the old one. The app counts its frames with one `pool_tick`
-  for every cache; the pool evicts unused entries on its own threads and
-  stops their builds.
+- `work/`: threads for an app and the libraries it runs (ovg's and o3d's CPU
+  renderers, oicut's codecs), as lanes: threads that run the same code in
+  step, each on its share. Lane code asks which lane it is (`lane_here`),
+  takes its share (`lane_range`), meets the other lanes at sync points
+  (`lane_sync`) and hands them what one lane worked out (`lane_broadcast`).
+  It takes no pool, and alone on a thread it is one lane. `run_lanes` starts
+  lanes for one call. `Async` keeps them for work nobody waits for: they
+  tick in step, building what the caches are asked for, High builds before
+  Low. `Cache(K, V)` is a handle to a cache an `Async` holds: one value per
+  key, checked by a generation hash and sharded by core. Lookups never block
+  and return the previous value while a new generation builds. A build runs
+  on one lane, or wide on all of them; one that needs an entry not yet made
+  gives up its turn and runs again after it. A value is stored as soon as it
+  is built, waiting only for whoever still holds the old one. The app counts
+  its frames with one `async_tick` for every cache; unused entries are
+  evicted at the start of a tick, and a build nobody wants any more is
+  stopped.
 
 The packages import nothing of each other (`make check`). Each OS's backend
 is picked by file name (`_linux.odin`, `_darwin.odin`, `_windows.odin`), with

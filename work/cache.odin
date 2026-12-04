@@ -1,19 +1,20 @@
-// Generation-checked, stripe-sharded artifact cache on a Pool.
+// Generation-checked, stripe-sharded artifact cache on an Async.
 //
 // Callers look up plain value keys inside an Access scope. Hits take a shared
 // read lock and check equality against the last completed generation; misses or
-// stale entries return the previous value (Stale) or zero (Pending) and enqueue
-// at most one Job per key on the Pool. The job publishes its value itself, on
-// its pool thread, as soon as it is built: `make` and `destroy` run on pool
-// threads, so what they touch is safe to use from any thread, or is finished
-// later by the thread that draws with it. The app counts its frames with
-// pool_tick, once for every cache on the pool; an entry unused for
-// evict_after and evict_ticks frames expires, and the pool evicts it on a
-// pool thread and stops its build if one is running.
+// stale entries return the previous value (Stale) or zero (Pending) and ask
+// for at most one build per key. The Async's lanes run the builds in their
+// next tick, and each stores its value as soon as it is built: `make` and
+// `destroy` run on those threads, so what they touch is safe to use from any
+// thread, or is finished later by the thread that draws with it. The app
+// counts its frames with async_tick, once for every cache; an entry unused
+// for evict_after and evict_ticks frames expires, and the lanes evict it at
+// the start of a tick, or its build is stopped if one is running.
 //
-// A value an Access scope holds is never destroyed: a job with a newer value
-// waits for the scopes holding the old one to close before it replaces it, so
-// keep a scope around the reads of cached values, not around long work.
+// A value an Access scope holds is never destroyed: a build with a newer
+// value waits for the scopes holding the old one to close before it replaces
+// it, so keep a scope around the reads of cached values, not around long
+// work.
 package work
 
 import "base:intrinsics"
@@ -32,7 +33,12 @@ DEFAULT_CACHE_SLOTS :: 256
 Cache_Status :: enum u8 {
 	Ok,
 	Failed,
+	// The build stopped because `stop^` was set: nothing is stored, and the
+	// next lookup asks again.
 	Cancelled,
+	// The build needs an entry that isn't made yet (its cache_get came back
+	// Pending or Stale). It runs again next tick, after the one it needs.
+	Retry,
 }
 
 // State reported by cache_get for the requested (key, gen).
@@ -45,19 +51,25 @@ Cache_State :: enum u8 {
 
 // App-supplied callbacks and eviction defaults for a Cache.
 Cache_Config :: struct($K, $V: typeid) {
-	// Worker entry point. Polls stop^ (nested lanes calls stop automatically).
-	// `gen^` holds the requested gen on entry and may be updated with what was built.
+	// Builds a value, on an Async thread. It polls stop^, which stopped()
+	// reads too. `gen^` holds the requested gen on entry and may be updated
+	// with what was built.
 	make:        proc(ctx: rawptr, key: K, gen: ^u64, stop: ^bool) -> (val: V, status: Cache_Status),
 	// Optional destructor for replaced, evicted, or destroyed .Ok values. A
-	// replaced value is destroyed on the pool thread that built its successor,
-	// an evicted one on the pool thread that sweeps, the rest by
-	// cache_destroy's caller.
+	// replaced value is destroyed on the thread that built its successor, an
+	// evicted one on the lane that evicts it, the rest by cache_destroy's
+	// caller.
 	destroy:     proc(ctx: rawptr, val: V),
 	ctx:         rawptr,
+	// Every lane runs `make` at once, one build at a time, instead of one
+	// lane: for builds written for lanes (lane_here, lane_sync,
+	// lane_broadcast). What lane 0 returns is the build's result; the other
+	// lanes return nothing that needs destroying.
+	wide:        bool,
 	// An entry expires once it has gone unused for this long and for this
-	// many of the pool's ticks. nil is the default (DEFAULT_EVICT_AFTER,
-	// DEFAULT_EVICT_TICKS); 0 doesn't wait, so with both 0 an unused entry
-	// goes at the next sweep, ticks or none.
+	// many of the app's frames (async_tick). nil is the default
+	// (DEFAULT_EVICT_AFTER, DEFAULT_EVICT_TICKS); 0 doesn't wait, so with
+	// both 0 an unused entry goes at the next tick of the lanes.
 	evict_after: Maybe(time.Duration),
 	evict_ticks: Maybe(u64),
 }
@@ -98,7 +110,7 @@ Access_Point :: struct {
 	// Two counts in one word, so a scope lets go and learns of a waiter in
 	// one atomic step and touches the node no more. Low half: access scopes
 	// holding the value. High half: threads blocked on the node, which are
-	// cache_wait callers and a job waiting for the scopes to let go. While
+	// cache_wait callers and a build waiting for the scopes to let go. While
 	// either is non-zero the node neither expires nor is evicted.
 	state:        u64,
 	// The node's stripe's futex, which the last scope to close wakes.
@@ -112,7 +124,7 @@ ACCESS_WAITER :: u64(1) << 32
 @(private = "file")
 ACCESS_PINS :: ACCESS_WAITER - 1
 
-// The last scope to let go of a value wakes the job waiting to replace it.
+// The last scope to let go of a value wakes the build waiting to replace it.
 // Once the count drops the node may be evicted, so `cv` is read first and
 // the waiters come from the same step that drops it.
 @(private = "file")
@@ -145,14 +157,37 @@ Cache_Node :: struct($K, $V: typeid) {
 	completed_gen:  u64,
 	access:         Access_Point,
 	evict_ns:       i64,
-	// A build is reserved, queued or running, until it has published and
-	// destroyed the value it replaced.
-	running:        bool,
+	// A build is asked for or running, until it has published and destroyed
+	// the value it replaced (atomic: 0 or 1).
+	working:        u32,
 	stop:           bool,
-	request_gen:    u64,
-	job:            Job,
-	cache:          ^Cache_Table(K, V),
+	// A build read this entry (atomic), and the Async's request_gen when it
+	// was last read: it stays until that has gone up.
+	depended:       bool,
+	touched_gen:    u64,
 	stripe:         ^Cache_Stripe(K, V),
+}
+
+@(private)
+List :: struct($T: typeid) {
+	head, tail: ^T,
+}
+
+@(private)
+push :: proc(l: ^List($T), e: ^T) {
+	e.prev, e.link = l.tail, nil
+	if l.tail != nil do l.tail.link = e
+	else do l.head = e
+	l.tail = e
+}
+
+@(private)
+unlink :: proc(l: ^List($T), e: ^T) {
+	if e.prev != nil do e.prev.link = e.link
+	else do l.head = e.link
+	if e.link != nil do e.link.prev = e.prev
+	else do l.tail = e.prev
+	e.prev, e.link = nil, nil
 }
 
 // Padded to 128 bytes so each stripe's lock, futex, and counters sit on their
@@ -169,33 +204,33 @@ Cache_Stripe :: struct($K, $V: typeid) #align(128) {
 	in_flight:       int,
 }
 
-// A generation-checked artifact cache on a pool: a handle, free to copy and
-// store, from cache_create until cache_destroy or the pool's own destroy.
+// A generation-checked artifact cache on an Async: a handle, free to copy and
+// store, from cache_create until cache_destroy or the Async's own destroy.
 // The zero handle names no cache.
 Cache :: struct($K, $V: typeid) where intrinsics.type_is_valid_map_key(K) {
-	handle: u32, // the low 16 bits are the pool's row, the high 16 its generation
+	handle: u32, // the low 16 bits are the Async's row, the high 16 its generation
 }
 
 // What the handle names: the cache itself, sharded across one stripe per
-// physical core. It sits with its slots and stripes in one arena of its own,
+// logical core. It sits with its slots and stripes in one arena of its own,
 // sized at create and released whole; nodes come from each stripe's arena.
 @(private)
 Cache_Table :: struct($K, $V: typeid) {
 	arena:       virtual.Arena,
-	pool:        ^Pool,
+	async:       ^Async,
+	run:         proc(r: ^Request) -> (retry: bool),
 	cfg:         Cache_Config(K, V),
 	slots:       []List(Cache_Node(K, V)),
 	slot_mask:   u64,
 	slot_shift:  u64,
 	stripes:     []Cache_Stripe(K, V),
-	epoch:       time.Tick,
 	evict_ns:    i64,
 	evict_ticks: u64,
 }
 
 @(private)
-cache_table :: #force_inline proc(p: ^Pool, cache: Cache($K, $V)) -> ^Cache_Table(K, V) {
-	return (^Cache_Table(K, V))(pool_cache_table(p, cache.handle))
+cache_table :: #force_inline proc(a: ^Async, cache: Cache($K, $V)) -> ^Cache_Table(K, V) {
+	return (^Cache_Table(K, V))(async_cache_table(a, cache.handle))
 }
 
 @(private)
@@ -212,8 +247,7 @@ hash_key :: #force_inline proc(key: $K) -> u64 {
 
 @(private = "file")
 cache_stripe_count :: proc() -> int {
-	phys, _, ok := _cores()
-	return max(ok ? phys : os.get_processor_core_count(), 1)
+	return max(os.get_processor_core_count(), 1)
 }
 
 @(private = "file")
@@ -297,7 +331,7 @@ find_node :: #force_inline proc(slot: ^List(Cache_Node($K, $V)), key: K) -> ^Cac
 @(private = "file")
 find_or_create_node :: proc(c: ^Cache_Table($K, $V), slot: ^List(Cache_Node(K, V)), s: ^Cache_Stripe(K, V), key: K, cur_tick: u64, want_evict: i64, update_evict := true) -> ^Cache_Node(K, V) {
 	if n := find_node(slot, key); n != nil {
-		touch_access(c.epoch, &n.access, cur_tick)
+		touch_access(c.async.epoch, &n.access, cur_tick)
 		if update_evict do sync.atomic_store_explicit(&n.evict_ns, want_evict, .Relaxed)
 		return n
 	}
@@ -311,8 +345,9 @@ find_or_create_node :: proc(c: ^Cache_Table($K, $V), slot: ^List(Cache_Node(K, V
 		n = (^Cache_Node(K, V))(raw_data(bytes))
 	}
 	n.key = key
+	n.stripe = s
 	n.access.cv = &s.cv
-	sync.atomic_store_explicit(&n.access.last_time_ns, i64(time.tick_since(c.epoch)), .Relaxed)
+	sync.atomic_store_explicit(&n.access.last_time_ns, i64(time.tick_since(c.async.epoch)), .Relaxed)
 	sync.atomic_store_explicit(&n.access.last_tick, cur_tick, .Relaxed)
 	sync.atomic_store_explicit(&n.evict_ns, want_evict, .Relaxed)
 	push(slot, n)
@@ -320,98 +355,127 @@ find_or_create_node :: proc(c: ^Cache_Table($K, $V), slot: ^List(Cache_Node(K, V
 	return n
 }
 
-// Reserves the node's one build, under the stripe's write lock. The caller
-// then unlocks and calls spawn_build.
+// Asks for the node's build, for the caller that set `working`.
 @(private = "file")
-reserve_build :: proc(c: ^Cache_Table($K, $V), s: ^Cache_Stripe(K, V), n: ^Cache_Node(K, V), gen: u64) {
-	assert(!n.running)
-	n.running = true
-	n.request_gen = gen
+request :: proc(c: ^Cache_Table($K, $V), n: ^Cache_Node(K, V), gen: u64, priority: Priority) {
 	sync.atomic_store_explicit(&n.stop, false, .Relaxed)
-	n.cache, n.stripe = c, s
-	sync.atomic_add(&s.in_flight, 1)
-	pool_build_began(c.pool)
+	sync.atomic_add(&n.stripe.in_flight, 1)
+	a := c.async
+	b := &a.batches[priority]
+	sync.lock(&b.mutex)
+	append(&b.wide if c.cfg.wide else &b.thin, Request{run = c.run, table = c, node = n, gen = gen})
+	// Set with the request in the batch, and cleared as a tick takes the
+	// batch: Low builds give way only to a High one their tick didn't take.
+	if priority == .High do sync.atomic_store(&a.high, true)
+	sync.unlock(&b.mutex)
+	kick(a)
 }
 
-// Spawns the build reserve_build reserved, outside the stripe's lock, so a
-// pool with no threads runs it here without deadlocking on that lock.
+// Notes a read of the node: one from inside a build keeps the node until
+// that build has had its retry.
 @(private = "file")
-spawn_build :: proc(c: ^Cache_Table($K, $V), n: ^Cache_Node(K, V), priority: Priority) {
-	// A request is also what sets the pool sweeping, once per tick.
-	sweep_request(c.pool)
-	// Only cache_wait gets here with the last job unsettled; cache_get
-	// leaves the build to its next call instead of waiting.
-	if !job_settled(&n.job) do join(&n.job)
-	n.job = {
-		data = n,
-		stop = &n.stop,
-		procedure = proc(data: rawptr) {
-			node := (^Cache_Node(K, V))(data)
-			c, s := node.cache, node.stripe
-			gen := node.request_gen
-			val, status := c.cfg.make(c.cfg.ctx, node.key, &gen, &node.stop)
+node_read :: #force_inline proc(c: ^Cache_Table($K, $V), n: ^Cache_Node(K, V)) {
+	sync.atomic_store_explicit(&n.touched_gen, sync.atomic_load_explicit(&c.async.request_gen, .Relaxed), .Relaxed)
+	if in_build do sync.atomic_store_explicit(&n.depended, true, .Relaxed)
+}
 
-			old: V
-			had_old := false
-			sync.rw_mutex_lock(&s.rw)
-			if status == .Ok {
-				if node.has_val {
-					// Scopes pin under the stripe's lock, so once none holds
-					// the old value here, none can before the swap below.
-					sync.atomic_add(&node.access.state, ACCESS_WAITER)
-					for {
-						seq := sync.atomic_load(&s.cv)
-						if sync.atomic_load(&node.access.state) & ACCESS_PINS == 0 do break
-						sync.rw_mutex_unlock(&s.rw)
-						sync.futex_wait(&s.cv, u32(seq))
-						sync.rw_mutex_lock(&s.rw)
-					}
-					sync.atomic_sub(&node.access.state, ACCESS_WAITER)
-					old, had_old = node.val, true
-				}
-				node.val, node.has_val, node.failed = val, true, false
-			} else if status == .Failed {
-				node.failed = true
-			}
-			if status != .Cancelled {
-				node.has_completed, node.completed_gen = true, gen
-				sync.atomic_store_explicit(&node.access.last_time_ns, i64(time.tick_since(c.epoch)), .Relaxed)
-				sync.atomic_store_explicit(&node.access.last_tick, sync.atomic_load_explicit(&c.pool.tick, .Relaxed), .Relaxed)
-			}
-			if had_old && c.cfg.destroy != nil {
-				// The new value is visible from here. The old one is destroyed
-				// before the node can build again, so the next build's
-				// spawner never waits on this destroy.
-				sync.atomic_add(&s.cv, 1)
+// What every lookup does with the node it found, under the stripe's lock,
+// shared or not: asks for a build if the node is behind `gen` and none is
+// asked for, and notes a build reading it.
+@(private = "file")
+node_ask :: #force_inline proc(c: ^Cache_Table($K, $V), n: ^Cache_Node(K, V), gen: u64, priority: Priority) {
+	node_read(c, n)
+	if n.has_completed && n.completed_gen == gen do return
+	if _, won := sync.atomic_compare_exchange_strong(&n.working, 0, 1); won do request(c, n, gen, priority)
+}
+
+// Runs one build: `make`, then on lane 0 (the only lane of a thin build)
+// the value is stored, once the scopes holding the one it replaces let go.
+@(private = "file")
+cache_run :: proc(c: ^Cache_Table($K, $V), node: ^Cache_Node(K, V), requested: u64) -> (retry: bool) {
+	s := node.stripe
+	gen := requested
+	val: V
+	status := Cache_Status.Cancelled
+	// Every lane of a wide build goes in or none does, on lane 0's reading
+	// of the flag, and all are out before the value is stored: once it is,
+	// the cache may be destroyed.
+	lane, _ := lane_here()
+	skip := lane == 0 && is_stopped(&node.stop)
+	lane_broadcast(&skip)
+	if !skip {
+		was := current_stop
+		current_stop = &node.stop
+		val, status = c.cfg.make(c.cfg.ctx, node.key, &gen, &node.stop)
+		current_stop = was
+	}
+	lane_sync()
+	if lane != 0 do return false
+	if status == .Retry {
+		if !is_stopped(&node.stop) do return true
+		status = .Cancelled
+	}
+
+	old: V
+	had_old := false
+	sync.rw_mutex_lock(&s.rw)
+	if status == .Ok {
+		if node.has_val {
+			// Scopes pin under the stripe's lock, so once none holds the old
+			// value here, none can before the swap below.
+			sync.atomic_add(&node.access.state, ACCESS_WAITER)
+			for {
+				seq := sync.atomic_load(&s.cv)
+				if sync.atomic_load(&node.access.state) & ACCESS_PINS == 0 do break
 				sync.rw_mutex_unlock(&s.rw)
-				sync.futex_broadcast(&s.cv)
-				c.cfg.destroy(c.cfg.ctx, old)
+				sync.futex_wait(&s.cv, u32(seq))
 				sync.rw_mutex_lock(&s.rw)
 			}
-			node.running = false
-			sync.atomic_sub(&s.in_flight, 1)
-			sync.atomic_add(&s.cv, 1)
-			sync.rw_mutex_unlock(&s.rw)
-			sync.futex_broadcast(&s.cv)
-			pool_build_ended(c.pool)
-		},
+			sync.atomic_sub(&node.access.state, ACCESS_WAITER)
+			old, had_old = node.val, true
+		}
+		node.val, node.has_val, node.failed = val, true, false
+	} else if status == .Failed {
+		node.failed = true
 	}
-	spawn(c.pool, &n.job, priority)
+	if status != .Cancelled {
+		node.has_completed, node.completed_gen = true, gen
+		sync.atomic_store_explicit(&node.access.last_time_ns, i64(time.tick_since(c.async.epoch)), .Relaxed)
+		sync.atomic_store_explicit(&node.access.last_tick, sync.atomic_load_explicit(&c.async.tick, .Relaxed), .Relaxed)
+	}
+	if had_old && c.cfg.destroy != nil {
+		// The new value is visible from here. The old one is destroyed before
+		// the node can build again.
+		sync.atomic_add(&s.cv, 1)
+		sync.rw_mutex_unlock(&s.rw)
+		sync.futex_broadcast(&s.cv)
+		c.cfg.destroy(c.cfg.ctx, old)
+		sync.rw_mutex_lock(&s.rw)
+	}
+	sync.atomic_store(&node.working, 0)
+	sync.atomic_sub(&s.in_flight, 1)
+	sync.atomic_add(&s.cv, 1)
+	sync.rw_mutex_unlock(&s.rw)
+	sync.futex_broadcast(&s.cv)
+	return false
 }
 
 @(private = "file")
-wait_stripe_locked :: proc(s: ^Cache_Stripe($K, $V)) {
+wait_stripe_locked :: proc(s: ^Cache_Stripe($K, $V), limit: Maybe(time.Duration) = nil) {
 	seq := sync.atomic_load(&s.cv)
 	sync.rw_mutex_unlock(&s.rw)
-	sync.futex_wait(&s.cv, u32(seq))
+	if left, timed := limit.?; timed {
+		sync.futex_wait_with_timeout(&s.cv, u32(seq), left)
+	} else {
+		sync.futex_wait(&s.cv, u32(seq))
+	}
 	sync.rw_mutex_lock(&s.rw)
 }
 
-// Makes a cache on `pool`. False, with the zero handle, if the pool already
-// holds MAX_CACHES, or the OS gave no memory or no thread for the pool's
-// first cache.
-cache_create :: proc(pool: ^Pool, cfg: Cache_Config($K, $V)) -> (cache: Cache(K, V), ok: bool) {
-	assert(pool != nil && cfg.make != nil)
+// Makes a cache on `async`. False, with the zero handle, if it already holds
+// MAX_CACHES or the OS gave no memory.
+cache_create :: proc(async: ^Async, cfg: Cache_Config($K, $V)) -> (cache: Cache(K, V), ok: bool) {
+	assert(async != nil && cfg.make != nil)
 	stripe_count := cache_stripe_count()
 	slot_count, slot_shift := 1, u64(0)
 	for min_slots := max(DEFAULT_CACHE_SLOTS, stripe_count); slot_count < min_slots; {
@@ -436,13 +500,15 @@ cache_create :: proc(pool: ^Pool, cfg: Cache_Config($K, $V)) -> (cache: Cache(K,
 
 	c^ = {
 		arena       = arena,
-		pool        = pool,
+		async       = async,
+		run         = proc(r: ^Request) -> bool {
+			return cache_run((^Cache_Table(K, V))(r.table), (^Cache_Node(K, V))(r.node), r.gen)
+		},
 		cfg         = cfg,
 		slots       = slots,
 		slot_mask   = u64(slot_count - 1),
 		slot_shift  = slot_shift,
 		stripes     = stripes,
-		epoch       = time.tick_now(),
 		evict_ns    = resolve_evict_ns(cfg.evict_after, i64(DEFAULT_EVICT_AFTER)),
 		evict_ticks = cfg.evict_ticks.? or_else DEFAULT_EVICT_TICKS,
 	}
@@ -453,42 +519,56 @@ cache_create :: proc(pool: ^Pool, cfg: Cache_Config($K, $V)) -> (cache: Cache(K,
 		s.arena = stripe_arena_init()
 	}
 
-	cache.handle, ok = pool_cache_add(
-		pool,
+	cache.handle, ok = async_cache_add(
+		async,
 		c,
 		evict = proc(table: rawptr) {cache_evict((^Cache_Table(K, V))(table))},
 		cancel = proc(table: rawptr) {cache_cancel((^Cache_Table(K, V))(table))},
+		stop = proc(table: rawptr) {cache_stop((^Cache_Table(K, V))(table))},
 		destroy = proc(table: rawptr) {table_destroy((^Cache_Table(K, V))(table))},
 	)
 	if !ok do virtual.arena_destroy(&arena)
 	return
 }
 
-// Stops and drains all in-flight jobs, destroys every live value through
+// Stops and drains the builds asked for, destroys every live value through
 // Cache_Config.destroy, and releases the cache's memory; its handles name
 // nothing from here on. The zero handle is left alone. No access scope may
 // hold a value, no cache_wait may be blocked, and no other call on the cache
 // may be running.
-cache_destroy :: proc(p: ^Pool, cache: Cache($K, $V)) {
+cache_destroy :: proc(a: ^Async, cache: Cache($K, $V)) {
 	if cache.handle == 0 do return
-	// Off the pool's table first, so neither the sweep nor the cancel thread
-	// is in or enters the cache from here on.
-	table_destroy((^Cache_Table(K, V))(pool_cache_remove(p, cache.handle)))
+	// Off the rows first, so neither a lane evicting nor the cancel thread is
+	// in or enters the cache from here on.
+	table_destroy((^Cache_Table(K, V))(async_cache_remove(a, cache.handle)))
 }
 
 @(private = "file")
 table_destroy :: proc(c: ^Cache_Table($K, $V)) {
-	for &s in c.stripes {
-		sync.rw_mutex_lock(&s.rw)
-		if sync.atomic_load(&s.in_flight) > 0 {
-			for slot_idx in s.slot_first ..< s.slot_end {
-				for n := c.slots[slot_idx].head; n != nil; n = n.link {
-					if n.running do sync.atomic_store_explicit(&n.stop, true, .Release)
+	// Builds still waiting for a tick leave the batches here, so the cache
+	// doesn't wait behind other caches' work for them; one a tick has taken
+	// finds its stop flag set.
+	a := c.async
+	for &b in a.batches {
+		sync.lock(&b.mutex)
+		for list in ([2]^[dynamic]Request{&b.wide, &b.thin}) {
+			kept := 0
+			for r in list {
+				if r.table != rawptr(c) {
+					list[kept] = r
+					kept += 1
+					continue
 				}
+				n := (^Cache_Node(K, V))(r.node)
+				sync.atomic_store(&n.working, 0)
+				sync.atomic_sub(&n.stripe.in_flight, 1)
 			}
+			resize(list, kept)
 		}
-		sync.rw_mutex_unlock(&s.rw)
+		sync.unlock(&b.mutex)
 	}
+	cache_stop(c)
+	kick(a)
 
 	for &s in c.stripes {
 		sync.rw_mutex_lock(&s.rw)
@@ -498,8 +578,6 @@ table_destroy :: proc(c: ^Cache_Table($K, $V)) {
 		for slot_idx in s.slot_first ..< s.slot_end {
 			for n := c.slots[slot_idx].head; n != nil; n = n.link {
 				assert(sync.atomic_load(&n.access.state) == 0, "cache_destroy while an access scope holds a value or a cache_wait is blocked")
-				// Its job's memory goes with the arena below.
-				if !job_settled(&n.job) do join(&n.job)
 				if n.has_val && c.cfg.destroy != nil {
 					c.cfg.destroy(c.cfg.ctx, n.val)
 					n.has_val = false
@@ -514,96 +592,79 @@ table_destroy :: proc(c: ^Cache_Table($K, $V)) {
 }
 
 // Looks up `(key, gen)` and returns its current value (or the previous value
-// marked .Stale or .Failed) without blocking. Requests at most one background
-// build per key when stale or missing. Pins returned values in `access`.
-// On a pool with no threads at `priority` the build runs inside this call,
-// which then returns what it built; a key some scope still holds keeps its
-// old value until a call finds it let go.
-cache_get :: proc(p: ^Pool, cache: Cache($K, $V), access: ^Access, key: K, gen: u64, priority := Priority.High, evict_after: Maybe(time.Duration) = nil) -> (val: V, state: Cache_State) {
-	c := cache_table(p, cache)
+// marked .Stale or .Failed) without blocking. Asks for at most one build per
+// key when stale or missing. Pins returned values in `access`. Inside a
+// build, an entry it reads stays until the build has had its retry.
+cache_get :: proc(a: ^Async, cache: Cache($K, $V), access: ^Access, key: K, gen: u64, priority := Priority.High, evict_after: Maybe(time.Duration) = nil) -> (val: V, state: Cache_State) {
+	c := cache_table(a, cache)
 	slot_idx, stripe_idx := slot_and_stripe(c, key)
 	s, slot := &c.stripes[stripe_idx], &c.slots[slot_idx]
-	cur_tick := sync.atomic_load_explicit(&c.pool.tick, .Relaxed)
+	cur_tick := sync.atomic_load_explicit(&a.tick, .Relaxed)
 	want_evict := resolve_evict_ns(evict_after, c.evict_ns)
 
 	sync.rw_mutex_shared_lock(&s.rw)
 	if n := find_node(slot, key); n != nil {
-		touch_access(c.epoch, &n.access, cur_tick)
+		touch_access(a.epoch, &n.access, cur_tick)
 		if sync.atomic_load_explicit(&n.evict_ns, .Relaxed) != want_evict {
 			sync.atomic_store_explicit(&n.evict_ns, want_evict, .Relaxed)
 		}
-		if n.running || (n.has_completed && n.completed_gen == gen) {
-			val, state = node_result(access, n, gen)
-			sync.rw_mutex_shared_unlock(&s.rw)
-			return
-		}
+		node_ask(c, n, gen, priority)
+		val, state = node_result(access, n, gen)
+		sync.rw_mutex_shared_unlock(&s.rw)
+		return
 	}
 	sync.rw_mutex_shared_unlock(&s.rw)
 
 	sync.rw_mutex_lock(&s.rw)
 	n := find_or_create_node(c, slot, s, key, cur_tick, want_evict)
-	// A lookup never waits, so with the last job a moment short of settled
-	// the build is left to the next call.
-	build := !n.running && !(n.has_completed && n.completed_gen == gen) && job_settled(&n.job)
-	// A pool with no threads at this priority builds here, inside spawn. That
-	// build would wait on any scope holding the old value, this caller's
-	// among them, so it is left until none does, and the old value isn't
-	// handed out before it: the result is read once it is built.
-	here := len(c.pool.sets[priority].threads) == 0
-	if here && sync.atomic_load(&n.access.state) & ACCESS_PINS != 0 do build = false
-	if build do reserve_build(c, s, n, gen)
-	if !(build && here) do val, state = node_result(access, n, gen)
+	node_ask(c, n, gen, priority)
+	val, state = node_result(access, n, gen)
 	sync.rw_mutex_unlock(&s.rw)
-
-	if build {
-		spawn_build(c, n, priority)
-		if here {
-			sync.rw_mutex_shared_lock(&s.rw)
-			if built := find_node(slot, key); built != nil do val, state = node_result(access, built, gen)
-			sync.rw_mutex_shared_unlock(&s.rw)
-		}
-	}
 	return
 }
 
 // Touches `key` to keep an existing entry alive and returns its last built
 // value without spawning work or changing generations.
-cache_peek :: proc(p: ^Pool, cache: Cache($K, $V), access: ^Access, key: K) -> (val: V, ok: bool) {
-	c := cache_table(p, cache)
+cache_peek :: proc(a: ^Async, cache: Cache($K, $V), access: ^Access, key: K) -> (val: V, ok: bool) {
+	c := cache_table(a, cache)
 	slot_idx, stripe_idx := slot_and_stripe(c, key)
 	s := &c.stripes[stripe_idx]
-	cur_tick := sync.atomic_load_explicit(&c.pool.tick, .Relaxed)
+	cur_tick := sync.atomic_load_explicit(&c.async.tick, .Relaxed)
 
 	sync.rw_mutex_shared_lock(&s.rw)
 	defer sync.rw_mutex_shared_unlock(&s.rw)
 	n := find_node(&c.slots[slot_idx], key)
 	if n == nil do return {}, false
-	touch_access(c.epoch, &n.access, cur_tick)
+	touch_access(c.async.epoch, &n.access, cur_tick)
+	node_read(c, n)
 	if !n.has_val do return {}, false
 	pin_access(access, &n.access)
 	return n.val, true
 }
 
-// Blocks on the stripe's futex until `(key, gen)` completes, submitting work
-// as needed. Returns `(_, true)` on .Ok or `({}, false)` on .Failed; never
-// returns an older generation's value. When `make` is called for a wait, it
-// must build the gen it was asked for; if it reports another, `cache_wait`
-// asks again. While it waits the build isn't stopped for expiring.
+// Blocks until `(key, gen)` completes or `timeout` passes (nil waits with no
+// limit), asking for the build as needed. Returns `(_, true)` on .Ok, and
+// `({}, false)` on .Failed or when the time ran out; never an older
+// generation's value. When `make` is called for a wait, it must build the
+// gen it was asked for; if it reports another, `cache_wait` asks again.
+// While it waits the build isn't stopped for expiring.
 //
-// Not from a pool thread (a job, `make`, or a lane a pool thread runs): the
-// build it waits for may be queued behind the very threads that wait. And not
-// for a key `access` already holds, whose replacement waits for that scope to
+// On an Async thread (inside `make`) it doesn't wait: the build it would
+// wait for runs on the lanes that would be waiting. It asks, and returns
+// false unless the value is there, for `make` to return .Retry. And not for
+// a key `access` already holds, whose replacement waits for that scope to
 // close: close it first.
-cache_wait :: proc(p: ^Pool, cache: Cache($K, $V), access: ^Access, key: K, gen: u64, priority := Priority.High) -> (val: V, ok: bool) {
-	c := cache_table(p, cache)
+cache_wait :: proc(a: ^Async, cache: Cache($K, $V), access: ^Access, key: K, gen: u64, priority := Priority.High, timeout: Maybe(time.Duration) = nil) -> (val: V, ok: bool) {
+	c := cache_table(a, cache)
 	slot_idx, stripe_idx := slot_and_stripe(c, key)
 	s, slot := &c.stripes[stripe_idx], &c.slots[slot_idx]
-	cur_tick := sync.atomic_load_explicit(&c.pool.tick, .Relaxed)
+	cur_tick := sync.atomic_load_explicit(&a.tick, .Relaxed)
 
 	sync.rw_mutex_shared_lock(&s.rw)
 	if n := find_node(slot, key); n != nil {
-		touch_access(c.epoch, &n.access, cur_tick)
+		touch_access(a.epoch, &n.access, cur_tick)
 		if n.has_completed && n.completed_gen == gen {
+			node_ask(c, n, gen, priority)
 			if n.failed {
 				sync.rw_mutex_shared_unlock(&s.rw)
 				return {}, false
@@ -616,6 +677,9 @@ cache_wait :: proc(p: ^Pool, cache: Cache($K, $V), access: ^Access, key: K, gen:
 	}
 	sync.rw_mutex_shared_unlock(&s.rw)
 
+	limit, timed := timeout.?
+	deadline := time.tick_add(time.tick_now(), limit)
+
 	sync.rw_mutex_lock(&s.rw)
 	defer sync.rw_mutex_unlock(&s.rw)
 	n := find_or_create_node(c, slot, s, key, cur_tick, c.evict_ns, update_evict = false)
@@ -625,41 +689,46 @@ cache_wait :: proc(p: ^Pool, cache: Cache($K, $V), access: ^Access, key: K, gen:
 	defer sync.atomic_sub(&n.access.state, ACCESS_WAITER)
 
 	for {
-		touch_access(c.epoch, &n.access, sync.atomic_load_explicit(&c.pool.tick, .Relaxed))
+		touch_access(a.epoch, &n.access, sync.atomic_load_explicit(&a.tick, .Relaxed))
+		node_ask(c, n, gen, priority)
 		if n.has_completed && n.completed_gen == gen {
 			if n.failed do return {}, false
 			pin_access(access, &n.access)
 			return n.val, true
 		}
-		assert(!in_worker, "cache_wait would block a pool thread on a build queued behind it")
+		if in_async do return {}, false
 		assert(!access_holds(access, &n.access), "cache_wait for a key its own access scope holds; close the scope first")
-		if n.running {
+		if !timed {
 			wait_stripe_locked(s)
-		} else {
-			reserve_build(c, s, n, gen)
-			sync.rw_mutex_unlock(&s.rw)
-			spawn_build(c, n, priority)
-			sync.rw_mutex_lock(&s.rw)
+			continue
 		}
+		left := time.tick_diff(time.tick_now(), deadline)
+		if left <= 0 do return {}, false
+		wait_stripe_locked(s, left)
 	}
 }
 
-// Whether the node can go: expired, with no build and the pool through with
-// its job. Under the stripe's lock, shared or not.
+// Whether the node can go: expired, with no build, and read by no build
+// that may yet have its retry. Under the stripe's lock, shared or not.
 @(private = "file")
 evictable :: #force_inline proc(c: ^Cache_Table($K, $V), n: ^Cache_Node(K, V), now: i64, tick: u64) -> bool {
-	return !n.running && is_expired(&n.access, sync.atomic_load_explicit(&n.evict_ns, .Relaxed), now, tick, c.evict_ticks) && job_settled(&n.job)
+	return sync.atomic_load(&n.working) == 0 &&
+		is_expired(&n.access, sync.atomic_load_explicit(&n.evict_ns, .Relaxed), now, tick, c.evict_ticks) &&
+		(!sync.atomic_load_explicit(&n.depended, .Relaxed) ||
+				sync.atomic_load_explicit(&c.async.request_gen, .Relaxed) > sync.atomic_load_explicit(&n.touched_gen, .Relaxed))
 }
 
-// Evicts unpinned expired entries, for the pool's sweep job. A stripe is
-// looked over under its shared lock, which lookups share, and locked for
-// writing only once it holds something to evict.
+// Evicts unpinned expired entries from the calling lane's share of the
+// stripes, at the start of a tick. A stripe is looked over under its shared
+// lock, which lookups share, and locked for writing only once it holds
+// something to evict.
 @(private = "file")
 cache_evict :: proc(c: ^Cache_Table($K, $V)) {
-	tick := sync.atomic_load_explicit(&c.pool.tick, .Relaxed)
-	now := i64(time.tick_since(c.epoch))
+	tick := sync.atomic_load_explicit(&c.async.tick, .Relaxed)
+	now := i64(time.tick_since(c.async.epoch))
 
-	for &s in c.stripes {
+	first, end := lane_range(len(c.stripes), lane_here())
+	for &s in c.stripes[first:end] {
 		if sync.atomic_load_explicit(&s.node_count, .Relaxed) == 0 do continue
 
 		found := false
@@ -710,18 +779,33 @@ cache_evict :: proc(c: ^Cache_Table($K, $V)) {
 	}
 }
 
-// Stops the builds of expired entries, for the pool's cancel thread: shared
+// Stops every build of the cache's that is asked for or running.
+@(private = "file")
+cache_stop :: proc(c: ^Cache_Table($K, $V)) {
+	for &s in c.stripes {
+		if sync.atomic_load(&s.in_flight) == 0 do continue
+		sync.rw_mutex_shared_lock(&s.rw)
+		for slot_idx in s.slot_first ..< s.slot_end {
+			for n := c.slots[slot_idx].head; n != nil; n = n.link {
+				if sync.atomic_load(&n.working) != 0 do sync.atomic_store_explicit(&n.stop, true, .Release)
+			}
+		}
+		sync.rw_mutex_shared_unlock(&s.rw)
+	}
+}
+
+// Stops the builds of expired entries, for the cancel thread: shared
 // locks only, on the stripes with a build in flight, and no callback.
 @(private = "file")
 cache_cancel :: proc(c: ^Cache_Table($K, $V)) {
-	tick := sync.atomic_load_explicit(&c.pool.tick, .Relaxed)
-	now := i64(time.tick_since(c.epoch))
+	tick := sync.atomic_load_explicit(&c.async.tick, .Relaxed)
+	now := i64(time.tick_since(c.async.epoch))
 	for &s in c.stripes {
 		if sync.atomic_load_explicit(&s.in_flight, .Relaxed) == 0 do continue
 		sync.rw_mutex_shared_lock(&s.rw)
 		for slot_idx in s.slot_first ..< s.slot_end {
 			for n := c.slots[slot_idx].head; n != nil; n = n.link {
-				if n.running && is_expired(&n.access, sync.atomic_load_explicit(&n.evict_ns, .Relaxed), now, tick, c.evict_ticks) {
+				if sync.atomic_load(&n.working) != 0 && is_expired(&n.access, sync.atomic_load_explicit(&n.evict_ns, .Relaxed), now, tick, c.evict_ticks) {
 					sync.atomic_store_explicit(&n.stop, true, .Release)
 				}
 			}

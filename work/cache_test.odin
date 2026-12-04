@@ -51,31 +51,23 @@ wait_entered :: proc(st: ^Test_State, n: int) -> bool {
 	return true
 }
 
-// One frame: the tick, then a sweep run here instead of waited for.
+// One frame: the app's tick, then a whole tick of the lanes, so what expired
+// is evicted before the test looks.
 @(private = "file")
-frame :: proc(p: ^Pool) {
-	pool_tick(p)
-	pool_sweep(p)
+frame :: proc(p: ^Async) {
+	async_tick(p)
+	async_settle(p)
 }
 
-// Waits until no build is in flight and the pool is through with every job:
-// each has published its value and destroyed the one it replaced, and the
-// next cache_get for a new generation builds.
+// Waits until no build is asked for or running: each has stored its value
+// and destroyed the one it replaced, and the next cache_get for a new
+// generation asks again.
 @(private = "file")
-wait_idle :: proc(p: ^Pool, cache: Cache($K, $V)) -> bool {
+wait_idle :: proc(p: ^Async, cache: Cache($K, $V)) -> bool {
 	c := cache_table(p, cache)
 	for _ in 0 ..< 5_000 {
 		busy := 0
-		for &s in c.stripes {
-			sync.rw_mutex_shared_lock(&s.rw)
-			busy += sync.atomic_load(&s.in_flight)
-			for slot_idx in s.slot_first ..< s.slot_end {
-				for n := c.slots[slot_idx].head; n != nil; n = n.link {
-					if !job_settled(&n.job) do busy += 1
-				}
-			}
-			sync.rw_mutex_shared_unlock(&s.rw)
-		}
+		for &s in c.stripes do busy += sync.atomic_load(&s.in_flight)
 		if busy == 0 do return true
 		time.sleep(time.Millisecond)
 	}
@@ -132,9 +124,9 @@ basic_cfg :: proc(st: ^Test_State, evict_after: Maybe(time.Duration) = nil, evic
 
 @(test)
 test_cache_hit_miss_stale :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 
 	st := Test_State{gate_on = true}
 	c, _ := cache_create(&p, basic_cfg(&st))
@@ -229,9 +221,9 @@ test_cache_gen_and_struct_keys :: proc(t: ^testing.T) {
 		tag: u8,
 		id:  u64,
 	}
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 1)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 1)) do return
+	defer async_destroy(&p)
 
 	State :: struct {
 		mutex:        sync.Mutex,
@@ -305,9 +297,9 @@ test_cache_gen_and_struct_keys :: proc(t: ^testing.T) {
 
 @(test)
 test_cache_failed_vs_cancelled :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 
 	st := Test_State{fail_gen = 1, cancel_gen = 3}
 	c, _ := cache_create(&p, basic_cfg(&st))
@@ -422,39 +414,37 @@ test_cache_failed_vs_cancelled :: proc(t: ^testing.T) {
 
 @(test)
 test_cache_headless_sequences :: proc(t: ^testing.T) {
-	// Zero-thread pool works without deadlocking.
+	// One lane: a lookup never builds, and a wait gets what the lane built.
 	{
-		p0: Pool
-		if !testing.expect(t, pool_init(&p0, 0)) do return
-		defer pool_destroy(&p0)
+		p0: Async
+		if !testing.expect(t, async_init(&p0, 0)) do return
+		defer async_destroy(&p0)
 		st0 := Test_State{}
 		c0, _ := cache_create(&p0, basic_cfg(&st0))
 		defer cache_destroy(&p0, c0)
 
 		acc := access_open()
 		defer access_destroy(&acc)
-		// With no threads the lookup builds the value itself and returns it.
-		first, s := cache_get(&p0, c0, &acc, 1, 1)
-		testing.expect_value(t, s, Cache_State.Ready)
-		testing.expect_value(t, first.gen, u64(1))
-		access_close(&acc)
+		_, s := cache_get(&p0, c0, &acc, 1, 1)
+		testing.expect_value(t, s, Cache_State.Pending)
+		testing.expect(t, wait_idle(&p0, c0))
 		frame(&p0)
 		v, s2 := cache_get(&p0, c0, &acc, 1, 1)
 		testing.expect_value(t, s2, Cache_State.Ready)
 		testing.expect_value(t, v.gen, u64(1))
 
-		// A new gen for a key this scope holds isn't built under it, where
-		// the build would wait on the scope: the old value comes back.
+		// A new gen for a key this scope holds: the old value comes back, and
+		// the build waits for the scope before it replaces it.
 		held, s3 := cache_get(&p0, c0, &acc, 1, 2)
 		testing.expect_value(t, s3, Cache_State.Stale)
 		testing.expect_value(t, held.gen, u64(1))
-		testing.expect_value(t, st0.make_calls, 1)
+		testing.expect_value(t, st0.destroy_calls, 0)
 		access_close(&acc)
 
-		// With the scope closed it is built here, and returned at once.
-		fresh, s4 := cache_get(&p0, c0, &acc, 1, 2)
-		testing.expect_value(t, s4, Cache_State.Ready)
+		fresh, ok := cache_wait(&p0, c0, &acc, 1, 2)
+		testing.expect(t, ok)
 		testing.expect_value(t, fresh.gen, u64(2))
+		testing.expect(t, wait_idle(&p0, c0))
 		testing.expect_value(t, st0.destroy_calls, 1)
 		access_close(&acc)
 
@@ -463,9 +453,9 @@ test_cache_headless_sequences :: proc(t: ^testing.T) {
 		testing.expect_value(t, v2.gen, u64(5))
 	}
 
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 
 	st := Test_State{}
 	c, _ := cache_create(&p, basic_cfg(&st))
@@ -535,9 +525,9 @@ test_cache_headless_sequences :: proc(t: ^testing.T) {
 
 @(test)
 test_cache_expiry_and_stop :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 
 	st := Test_State{}
 	c, _ := cache_create(&p, basic_cfg(&st, evict_after = 30 * time.Millisecond, evict_ticks = 2))
@@ -566,24 +556,19 @@ test_cache_expiry_and_stop :: proc(t: ^testing.T) {
 	frame(&p)
 	testing.expect_value(t, st.destroy_calls, 1)
 
-	// Expired in-flight job receives stop and aborts nested lanes task.
+	// An expired build is stopped, which stopped() reports inside it.
 	Stop_Job_Ctx :: struct {
-		pool:       ^Pool,
 		started:    int,
-		ran_lanes:  int,
 		saw_stop:   bool,
 		stopped_rv: bool,
 	}
-	sj := Stop_Job_Ctx{pool = &p}
+	sj := Stop_Job_Ctx{}
 	c2, _ := cache_create(&p, Cache_Config(int, int){
 		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
 			s := (^Stop_Job_Ctx)(ctx)
 			sync.atomic_add(&s.started, 1)
 			for !sync.atomic_load(stop) do time.sleep(time.Millisecond)
 			s.saw_stop = true
-			lanes(s.pool, 32, proc(data: rawptr, lane, n_lanes: int) {
-				sync.atomic_add((^int)(data), 1)
-			}, &s.ran_lanes)
 			s.stopped_rv = stopped()
 			return 0, .Cancelled
 		},
@@ -600,25 +585,25 @@ test_cache_expiry_and_stop :: proc(t: ^testing.T) {
 		time.sleep(time.Millisecond)
 	}
 	time.sleep(35 * time.Millisecond)
-	// Two frames past its threshold the entry has expired, and the pool's
-	// cancel thread stops its build within its next look.
-	frame(&p)
-	frame(&p)
+	// Two frames past its threshold the entry has expired, and the cancel
+	// thread stops its build within its next look: the lanes are all inside
+	// the tick that runs it.
+	async_tick(&p)
+	async_tick(&p)
 	testing.expect(t, wait_idle(&p, c2), "stopped job never finished")
 	frame(&p) // evicts the expired, cancelled node
 	testing.expect(t, sj.saw_stop)
 	testing.expect(t, sj.stopped_rv)
-	testing.expect_value(t, sj.ran_lanes, 0)
 }
 
-// The pool evicts on its own: a build request sets it sweeping once per tick,
-// and pool_tick does once a second has passed. The evicted value is destroyed
-// on a pool thread, and a cache that leaves the pool leaves the others be.
+// The lanes evict on their own: at the start of the tick a build request
+// sets off, and once a second with nothing asked for. The evicted value is
+// destroyed on a lane, and a cache that is destroyed leaves the others be.
 @(test)
 test_cache_pool_sweeps :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 
 	Sweep_State :: struct {
 		destroys:    int,
@@ -652,26 +637,23 @@ test_cache_pool_sweeps :: proc(t: ^testing.T) {
 		return false
 	}
 
-	// Key 1 expires; asking for key 2 is what sets the pool sweeping.
+	// Key 1 expires; asking for key 2 is what sets the lanes ticking.
 	_, ok := cache_wait(&p, c, nil, 1, 1)
 	testing.expect(t, ok)
 	time.sleep(10 * time.Millisecond)
-	pool_tick(&p)
+	async_tick(&p)
 	_, _ = cache_get(&p, c, nil, 2, 1)
-	testing.expect(t, destroyed(&st, 1), "a build request never set the pool sweeping")
+	testing.expect(t, destroyed(&st, 1), "a build request never set the lanes evicting")
 	testing.expect(t, sync.atomic_load(&st.destroy_tid) != sync.current_thread_id(), "an evicted value was destroyed on the caller's thread")
 
-	// Key 2 expires with nothing asked for; a tick a second after the last
-	// sweep is what sets the pool sweeping.
+	// Key 2 expires with nothing asked for: the lanes tick within a second
+	// all the same.
 	testing.expect(t, wait_idle(&p, c))
 	time.sleep(10 * time.Millisecond)
-	pool_tick(&p)
-	testing.expect_value(t, sync.atomic_load(&st.destroys), 1)
-	sync.atomic_store(&p.caches.swept_ns, i64(time.tick_since(p.epoch)) - i64(SWEEP_EVERY))
-	pool_tick(&p)
-	testing.expect(t, destroyed(&st, 2), "a tick a second after the last sweep never set the pool sweeping")
+	async_tick(&p)
+	testing.expect(t, destroyed(&st, 2), "the idle lanes never evicted")
 
-	// With `other` gone the pool sweeps on.
+	// With `other` gone the lanes evict on.
 	_, ok = cache_wait(&p, other, nil, 9, 1)
 	testing.expect(t, ok)
 	cache_destroy(&p, other)
@@ -688,9 +670,9 @@ test_cache_pool_sweeps :: proc(t: ^testing.T) {
 // sweep with no tick counted: nil is the default, 0 is none.
 @(test)
 test_cache_evicts_without_ticks :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 
 	st := Test_State{}
 	now, _ := cache_create(&p, basic_cfg(&st, evict_after = time.Duration(0), evict_ticks = u64(0)))
@@ -701,7 +683,7 @@ test_cache_evicts_without_ticks :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect(t, wait_idle(&p, now) && wait_idle(&p, kept))
 
-	pool_sweep(&p)
+	async_settle(&p)
 	testing.expect_value(t, st.destroy_calls, 1)
 	_, has := cache_peek(&p, now, nil, 1)
 	testing.expect(t, !has, "an entry with no eviction delay outlived a sweep")
@@ -714,8 +696,8 @@ test_cache_evicts_without_ticks :: proc(t: ^testing.T) {
 // left on it, values and all.
 @(test)
 test_cache_handles :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
 
 	st := Test_State{}
 	zero: Cache(int, Test_Val)
@@ -746,7 +728,7 @@ test_cache_handles :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	_, ok = cache_wait(&p, again, nil, 2, 1)
 	testing.expect(t, ok)
-	pool_destroy(&p)
+	async_destroy(&p)
 	testing.expect_value(t, st.destroy_calls, 2)
 	for v in st.live_seqs do testing.expect(t, !v, "the pool left a value alive")
 }
@@ -754,9 +736,9 @@ test_cache_handles :: proc(t: ^testing.T) {
 // A value is visible as soon as its job has built it, with no tick.
 @(test)
 test_cache_publishes_without_tick :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 	st := Test_State{}
 	c, _ := cache_create(&p, basic_cfg(&st))
 	defer cache_destroy(&p, c)
@@ -773,9 +755,9 @@ test_cache_publishes_without_tick :: proc(t: ^testing.T) {
 // same thread or another, and destroys the old one only then.
 @(test)
 test_cache_replacement_waits_for_scope :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 	st := Test_State{}
 	c, _ := cache_create(&p, basic_cfg(&st))
 	defer cache_destroy(&p, c)
@@ -803,7 +785,7 @@ test_cache_replacement_waits_for_scope :: proc(t: ^testing.T) {
 
 	// A waiter on another thread gets gen 2 once the scope closes.
 	Waiter :: struct {
-		p:   ^Pool,
+		p:   ^Async,
 		c:   Cache(int, Test_Val),
 		gen: u64,
 		ok:  bool,
@@ -828,12 +810,12 @@ test_cache_replacement_waits_for_scope :: proc(t: ^testing.T) {
 // ticks: it is neither stopped nor is its node evicted.
 @(test)
 test_cache_wait_outlives_expiry :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2)) do return
+	defer async_destroy(&p)
 
 	Slow :: struct {
-		p:      ^Pool,
+		p:      ^Async,
 		c:      Cache(int, int),
 		makes:  int,
 		stops:  int,
@@ -878,9 +860,9 @@ test_cache_wait_outlives_expiry :: proc(t: ^testing.T) {
 
 @(test)
 test_cache_stripe_contention :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 4)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 4)) do return
+	defer async_destroy(&p)
 
 	c, _ := cache_create(&p, Cache_Config(int, u64){
 		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (u64, Cache_Status) {
@@ -906,7 +888,7 @@ test_cache_stripe_contention :: proc(t: ^testing.T) {
 
 	// Phase 1: concurrent builds, waits, and ticks on stripe 0 across changing gens.
 	Worker_Ctx :: struct {
-		p:      ^Pool,
+		p:      ^Async,
 		c:      Cache(int, u64),
 		keys:   ^[16]int,
 		id:     int,
@@ -988,9 +970,9 @@ test_cache_arena_leaks_and_reuse :: proc(t: ^testing.T) {
 	}
 	alloc := mem.tracking_allocator(&track)
 
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 2, alloc)) do return
-	defer pool_destroy(&p)
+	p: Async
+	if !testing.expect(t, async_init(&p, 2, alloc)) do return
+	defer async_destroy(&p)
 
 	st := Test_State{}
 	c, _ := cache_create(&p, basic_cfg(&st, evict_after = 10 * time.Millisecond, evict_ticks = 2))
@@ -1036,4 +1018,311 @@ test_cache_arena_leaks_and_reuse :: proc(t: ^testing.T) {
 	cache_destroy(&p, c)
 
 	for v in st.live_seqs do testing.expect(t, !v, "value leaked without destroy")
+}
+
+// A wide build runs on every lane: lane 0 sizes a table and hands it to the
+// rest, each lane fills its share, and lane 0 returns what they made. The
+// same `make` builds alone when the cache is thin.
+@(test)
+test_cache_wide_build :: proc(t: ^testing.T) {
+	a: Async
+	if !testing.expect(t, async_init(&a, 4)) do return
+	defer async_destroy(&a)
+
+	Wide_State :: struct {
+		lanes_seen: [2]int, // atomic: the most lanes a build ran on, thin and wide
+		wide:       bool,
+	}
+	COUNT :: 1000
+	wide_make :: proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (sum: int, status: Cache_Status) {
+		st := (^Wide_State)(ctx)
+		lane, lanes := lane_here()
+		table: []int
+		if lane == 0 do table = make([]int, COUNT)
+		lane_broadcast(&table)
+
+		first, end := lane_range(COUNT, lane, lanes)
+		for i in first ..< end do table[i] += key + i
+		lane_sync()
+
+		if lane != 0 do return
+		for v in table do sum += v
+		delete(table)
+		sync.atomic_store(&st.lanes_seen[int(st.wide)], lanes)
+		return sum, .Ok
+	}
+	want :: proc(key: int) -> int {
+		return COUNT * key + COUNT * (COUNT - 1) / 2
+	}
+
+	thin_st, wide_st := Wide_State{}, Wide_State{wide = true}
+	thin, _ := cache_create(&a, Cache_Config(int, int){make = wide_make, ctx = &thin_st})
+	wide, _ := cache_create(&a, Cache_Config(int, int){make = wide_make, ctx = &wide_st, wide = true})
+
+	for key in 1 ..= 8 {
+		v, ok := cache_wait(&a, wide, nil, key, 1)
+		testing.expect(t, ok)
+		testing.expect_value(t, v, want(key))
+		v, ok = cache_wait(&a, thin, nil, key, 1)
+		testing.expect(t, ok)
+		testing.expect_value(t, v, want(key))
+	}
+	testing.expect_value(t, sync.atomic_load(&wide_st.lanes_seen[1]), 4)
+	testing.expect_value(t, sync.atomic_load(&thin_st.lanes_seen[0]), 1)
+}
+
+// A build that needs another entry gives up its turn until it is made. The
+// entry it reads has no eviction delay at all, and still stays for the retry.
+@(test)
+test_cache_retry_for_dependency :: proc(t: ^testing.T) {
+	a: Async
+	if !testing.expect(t, async_init(&a, 2)) do return
+	defer async_destroy(&a)
+
+	Dep_State :: struct {
+		async:     ^Async,
+		parts:     Cache(int, int),
+		part_runs: int, // atomic
+		sum_runs:  int, // atomic
+		retries:   int, // atomic
+	}
+	st := Dep_State{async = &a}
+	parts_ok, sums_ok: bool
+	st.parts, parts_ok = cache_create(&a, Cache_Config(int, int){
+		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+			sync.atomic_add(&(^Dep_State)(ctx).part_runs, 1)
+			time.sleep(2 * time.Millisecond)
+			return key * 10, .Ok
+		},
+		ctx = &st,
+		evict_after = time.Duration(0),
+		evict_ticks = u64(0),
+	})
+	sums: Cache(int, int)
+	sums, sums_ok = cache_create(&a, Cache_Config(int, int){
+		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (sum: int, status: Cache_Status) {
+			st := (^Dep_State)(ctx)
+			sync.atomic_add(&st.sum_runs, 1)
+			acc := access_open()
+			defer access_destroy(&acc)
+			missing := false
+			for part in 0 ..< 3 {
+				v, state := cache_get(st.async, st.parts, &acc, key + part, 1)
+				if state != .Ready do missing = true
+				sum += v
+			}
+			if missing {
+				sync.atomic_add(&st.retries, 1)
+				return 0, .Retry
+			}
+			return sum, .Ok
+		},
+		ctx = &st,
+	})
+	if !testing.expect(t, parts_ok && sums_ok) do return
+
+	v, ok := cache_wait(&a, sums, nil, 1, 1)
+	testing.expect(t, ok)
+	testing.expect_value(t, v, 10 + 20 + 30)
+	testing.expect_value(t, sync.atomic_load(&st.part_runs), 3)
+	testing.expect(t, sync.atomic_load(&st.retries) >= 1, "the sum never waited for its parts")
+	testing.expect(t, sync.atomic_load(&st.sum_runs) <= 3, "the sum ran again before its parts were made")
+
+	// With nothing asked for any more, the parts go.
+	testing.expect(t, async_settle(&a))
+	testing.expect(t, async_settle(&a))
+	_, has := cache_peek(&a, st.parts, nil, 1)
+	testing.expect(t, !has, "a part outlived the build that read it")
+}
+
+// Low builds give way to a High one asked for while they run: the ones not
+// started wait for the next tick, where the High build goes first.
+@(test)
+test_cache_low_gives_way :: proc(t: ^testing.T) {
+	Way_State :: struct {
+		low_done: int, // atomic
+	}
+	LOW :: 12
+	for wide in ([2]bool{false, true}) {
+		a: Async
+		if !testing.expect(t, async_init(&a, 2)) do return
+		defer async_destroy(&a)
+
+		st: Way_State
+		low, _ := cache_create(&a, Cache_Config(int, int){
+			make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+				time.sleep(10 * time.Millisecond)
+				if lane, _ := lane_here(); lane == 0 do sync.atomic_add(&(^Way_State)(ctx).low_done, 1)
+				return key, .Ok
+			},
+			ctx = &st,
+			wide = wide,
+		})
+		high, _ := cache_create(&a, Cache_Config(int, int){
+			make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+				return key, .Ok
+			},
+		})
+
+		// One Low build first, so the rest are asked for in one tick's batch
+		// while it runs.
+		_, _ = cache_get(&a, low, nil, 0, 1, .Low)
+		for sync.atomic_load(&a.begun) == 0 do time.sleep(100 * time.Microsecond)
+		for key in 1 ..< LOW do _, _ = cache_get(&a, low, nil, key, 1, .Low)
+		for sync.atomic_load(&st.low_done) < 2 do time.sleep(time.Millisecond)
+
+		v, ok := cache_wait(&a, high, nil, 7, 1, .High)
+		testing.expect(t, ok)
+		testing.expect_value(t, v, 7)
+		testing.expect(t, sync.atomic_load(&st.low_done) < LOW, "the High build waited for every Low one")
+
+		for key in 0 ..< LOW {
+			v, ok = cache_wait(&a, low, nil, key, 1, .Low)
+			testing.expect(t, ok)
+			testing.expect_value(t, v, key)
+		}
+		testing.expect_value(t, sync.atomic_load(&st.low_done), LOW)
+	}
+}
+
+// An entry that was already made when a build read it stays for that
+// build's retry too, though nothing else holds it and it has no eviction
+// delay.
+@(test)
+test_cache_retry_keeps_ready_entry :: proc(t: ^testing.T) {
+	a: Async
+	if !testing.expect(t, async_init(&a, 2)) do return
+	defer async_destroy(&a)
+
+	Keep_State :: struct {
+		async:     ^Async,
+		parts:     Cache(int, int),
+		pin:       ^Access,
+		part_runs: int, // atomic
+	}
+	held := access_open()
+	defer access_destroy(&held)
+	st := Keep_State{async = &a, pin = &held}
+	st.parts, _ = cache_create(&a, Cache_Config(int, int){
+		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+			sync.atomic_add(&(^Keep_State)(ctx).part_runs, 1)
+			return key * 10, .Ok
+		},
+		ctx = &st,
+		evict_after = time.Duration(0),
+		evict_ticks = u64(0),
+	})
+	sums, _ := cache_create(&a, Cache_Config(int, int){
+		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+			st := (^Keep_State)(ctx)
+			first, first_state := cache_get(st.async, st.parts, nil, 1, 1)
+			// The test's hold on part 1 ends here, with this build's read of
+			// it the only thing left to keep it.
+			access_close(st.pin)
+			second, second_state := cache_get(st.async, st.parts, nil, 2, 1)
+			if first_state != .Ready || second_state != .Ready do return 0, .Retry
+			return first + second, .Ok
+		},
+		ctx = &st,
+	})
+
+	_, ok := cache_wait(&a, st.parts, &held, 1, 1)
+	testing.expect(t, ok)
+	v, sum_ok := cache_wait(&a, sums, nil, 1, 1)
+	testing.expect(t, sum_ok)
+	testing.expect_value(t, v, 30)
+	testing.expect_value(t, sync.atomic_load(&st.part_runs), 2)
+}
+
+// A cache is destroyed, and an Async with it, while wide builds and builds
+// that read another cache are asked for and running.
+@(test)
+test_cache_destroy_mid_build :: proc(t: ^testing.T) {
+	Mid_State :: struct {
+		async: ^Async,
+		parts: Cache(int, int),
+	}
+	wide_make :: proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+		lane, lanes := lane_here()
+		total := 0
+		if lane == 0 do total = key
+		lane_broadcast(&total)
+		for _ in 0 ..< 200 {
+			if sync.atomic_load(stop) do break
+			time.sleep(10 * time.Microsecond)
+		}
+		lane_sync()
+		return total * lanes, .Ok
+	}
+	sum_make :: proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+		st := (^Mid_State)(ctx)
+		v, state := cache_get(st.async, st.parts, nil, key, 1)
+		return v, state == .Ready ? .Ok : .Retry
+	}
+
+	for round in 0 ..< 60 {
+		a: Async
+		if !testing.expect(t, async_init(&a, 3)) do return
+		st := Mid_State{async = &a}
+		// The parts take the first row, so they would go first.
+		st.parts, _ = cache_create(&a, Cache_Config(int, int){make = wide_make, wide = true})
+		sums, _ := cache_create(&a, Cache_Config(int, int){make = sum_make, ctx = &st})
+		wide, _ := cache_create(&a, Cache_Config(int, int){make = wide_make, wide = true})
+
+		for key in 0 ..< 6 {
+			_, _ = cache_get(&a, sums, nil, key, 1, key % 2 == 0 ? .High : .Low)
+			_, _ = cache_get(&a, wide, nil, key, 1, .Low)
+		}
+		time.sleep(time.Duration(round % 12) * 150 * time.Microsecond)
+		cache_destroy(&a, wide)
+		if round % 2 == 0 do time.sleep(200 * time.Microsecond)
+		async_destroy(&a)
+	}
+}
+
+// run_lanes runs lane code with no Async: every lane on its share, lane 0's
+// table handed to the rest, the caller's stop flag read on every lane, and
+// the caller's own lane as it was once the call returns.
+@(test)
+test_run_lanes :: proc(t: ^testing.T) {
+	Run_State :: struct {
+		sum:     int, // atomic
+		lanes:   int, // atomic: the most lanes seen
+		stopped: int, // atomic: lanes that read the stop flag set
+	}
+	COUNT :: 10_000
+	task :: proc(data: rawptr) {
+		st := (^Run_State)(data)
+		lane, lanes := lane_here()
+		table: []int
+		if lane == 0 do table = make([]int, COUNT)
+		lane_broadcast(&table)
+		first, end := lane_range(COUNT, lane, lanes)
+		for i in first ..< end do table[i] = i
+		lane_sync()
+		if lane == 0 {
+			sum := 0
+			for v in table do sum += v
+			delete(table)
+			sync.atomic_store(&st.sum, sum)
+			sync.atomic_store(&st.lanes, lanes)
+		}
+		if stopped() do sync.atomic_add(&st.stopped, 1)
+	}
+
+	for want in ([3]int{1, 4, 0}) {
+		st: Run_State
+		run_lanes(want, task, &st)
+		testing.expect_value(t, st.sum, COUNT * (COUNT - 1) / 2)
+		testing.expect_value(t, st.lanes, max(want, 1))
+		testing.expect_value(t, st.stopped, 0)
+		lane, lanes := lane_here()
+		testing.expect(t, lane == 0 && lanes == 1, "run_lanes left the caller a lane of its call")
+	}
+
+	stop := true
+	st: Run_State
+	run_lanes(3, task, &st, &stop)
+	testing.expect_value(t, st.stopped, 3)
+	testing.expect(t, !stopped())
 }
