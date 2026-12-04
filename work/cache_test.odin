@@ -1371,3 +1371,39 @@ test_worker_idx :: proc(t: ^testing.T) {
 	// A wide build runs once on every thread, each under its own index.
 	for n in wide_st.seen do testing.expect_value(t, n, 1)
 }
+
+// lane_alone makes one lane of a wide task one lane of one for a scope:
+// lane code inside it runs by itself with its sync points doing nothing,
+// and the lanes are back when the scope ends.
+@(test)
+test_lane_alone :: proc(t: ^testing.T) {
+	Alone_State :: struct {
+		inside: int, // atomic: lanes that saw (0, 1) inside the scope
+		after:  int, // atomic: lanes that saw their own lane again after it
+		sum:    int, // atomic
+	}
+	LANES :: 4
+	task :: proc(data: rawptr) {
+		st := (^Alone_State)(data)
+		lane, lanes := lane_here()
+		{
+			lane_alone()
+			l, n := lane_here()
+			// Lane code by itself: a broadcast and a sync point with nobody
+			// else at them return at once.
+			v := lane + 1
+			lane_broadcast(&v)
+			lane_sync()
+			if l == 0 && n == 1 do sync.atomic_add(&st.inside, 1)
+			sync.atomic_add(&st.sum, v)
+		}
+		l, n := lane_here()
+		if l == lane && n == lanes do sync.atomic_add(&st.after, 1)
+		lane_sync()
+	}
+	st: Alone_State
+	run_lanes(LANES, task, &st)
+	testing.expect_value(t, st.inside, LANES)
+	testing.expect_value(t, st.after, LANES)
+	testing.expect_value(t, st.sum, LANES * (LANES + 1) / 2)
+}

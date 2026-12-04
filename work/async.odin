@@ -145,7 +145,7 @@ Task :: struct {
 	cancelled: bool, // atomic: a High build is waiting, so Low ones start no more
 }
 
-@(private)
+// A thread's lanes, as lane_alone hands them back to its scope's end.
 Lane_Ctx :: struct {
 	lane:      int,
 	lanes:     int,
@@ -210,6 +210,24 @@ lane_here :: proc() -> (lane, lanes: int) {
 // builds, such as a recorder for its uploads.
 worker_idx :: proc() -> Maybe(int) {
 	return worker
+}
+
+// Makes the calling thread one lane of one until the enclosing scope ends,
+// when its lanes are as they were: for a lane of a wide task that runs lane
+// code by itself, such as each lane decoding its own image. Inside the
+// scope lane_here says (0, 1) and the sync points do nothing; stopped still
+// reads the task's flag. The other lanes don't wait for it, so the scope
+// ends before the next sync point they share.
+@(deferred_out = lane_alone_end)
+lane_alone :: proc() -> Lane_Ctx {
+	was := lane_ctx
+	lane_ctx = {}
+	return was
+}
+
+@(private)
+lane_alone_end :: proc(was: Lane_Ctx) {
+	lane_ctx = was
 }
 
 // Returns once every lane has reached it.
@@ -493,7 +511,6 @@ async_run_tick :: proc(a: ^Async) {
 		lane_sync()
 
 		// Thin builds, each lane claiming the next and building it alone.
-		wide_ctx := lane_ctx
 		for {
 			if priority == .Low && sync.atomic_load(&t.take) >= len(t.thin) / 2 && sync.atomic_load(&a.high) {
 				sync.atomic_store(&t.cancelled, true)
@@ -503,9 +520,11 @@ async_run_tick :: proc(a: ^Async) {
 			if i >= len(t.thin) do break
 			r := &t.thin[i]
 
-			lane_ctx = {}
-			retry := r.run(r)
-			lane_ctx = wide_ctx
+			retry: bool
+			{
+				lane_alone()
+				retry = r.run(r)
+			}
 
 			if retry do requeue(a, priority, nil, []Request{r^})
 		}
