@@ -49,7 +49,7 @@ Async :: struct {
 	allocator:   runtime.Allocator,
 	threads:     []^thread.Thread,
 	starts:      []Async_Start,
-	barrier:     sync.Barrier,
+	barrier:     Barrier,
 	// Where lane_broadcast's value is, between its two sync points.
 	broadcast:   rawptr,
 	start:       sync.Futex,
@@ -145,11 +145,48 @@ Task :: struct {
 	cancelled: bool, // atomic: a High build is waiting, so Low ones start no more
 }
 
+// Where a set of lanes meet: a wait returns once `count` threads are in
+// it. The last to arrive moves the generation on and wakes the rest, which
+// leave without taking anything in turn, so a sync point costs one wake
+// however many lanes there are.
+@(private)
+Barrier :: struct {
+	count:   i32,
+	arrived: i32,        // atomic: the threads waiting in this generation
+	gen:     sync.Futex, // atomic: moved on when a generation's threads are all in
+}
+
+@(private)
+barrier_wait :: proc(b: ^Barrier) {
+	// Read before arriving: this generation can't end until this thread
+	// has arrived, so the value read is the one it waits on.
+	gen := sync.atomic_load(&b.gen)
+	if sync.atomic_add(&b.arrived, 1) + 1 == b.count {
+		sync.atomic_store(&b.arrived, 0)
+		sync.atomic_add(&b.gen, 1)
+		sync.futex_broadcast(&b.gen)
+		return
+	}
+	when BARRIER_SPIN > 0 {
+		for _ in 0 ..< BARRIER_SPIN {
+			if sync.atomic_load(&b.gen) != gen do return
+			sync.cpu_relax()
+		}
+	}
+	for sync.atomic_load(&b.gen) == gen do sync.futex_wait(&b.gen, u32(gen))
+}
+
+// How long a lane looks for the others before it sleeps. It is each OS's
+// own barrier's choice: Windows' spins this many times by default, and the
+// pthread one sleeps at once.
+@(private)
+BARRIER_SPIN :: 2000 when ODIN_OS == .Windows else 0
+
 // A thread's lanes, as lane_alone hands them back to its scope's end.
 Lane_Ctx :: struct {
 	lane:      int,
 	lanes:     int,
-	barrier:   ^sync.Barrier,
+	barrier:   ^Barrier,
 	broadcast: ^rawptr,
 }
 
@@ -232,7 +269,7 @@ lane_alone_end :: proc(was: Lane_Ctx) {
 
 // Returns once every lane has reached it.
 lane_sync :: proc() {
-	if lane_ctx.lanes > 1 do sync.barrier_wait(lane_ctx.barrier)
+	if lane_ctx.lanes > 1 do barrier_wait(lane_ctx.barrier)
 }
 
 // A sync point at which every lane's `v` takes the value lane `root` has in
@@ -242,9 +279,9 @@ lane_broadcast :: proc(v: ^$T, root := 0) {
 	c := &lane_ctx
 	if c.lanes <= 1 do return
 	if c.lane == root do c.broadcast^ = rawptr(uintptr(v))
-	sync.barrier_wait(c.barrier)
+	barrier_wait(c.barrier)
 	if c.lane != root do v^ = (^T)(c.broadcast^)^
-	sync.barrier_wait(c.barrier)
+	barrier_wait(c.barrier)
 }
 
 // Runs `task(data)` on `lanes` lanes at once, lane 0 on the calling thread
@@ -255,7 +292,7 @@ lane_broadcast :: proc(v: ^$T, root := 0) {
 // thread has its own temp allocator, freed when it ends.
 run_lanes :: proc(lanes: int, task: proc(data: rawptr), data: rawptr, stop: ^bool = nil) {
 	Run :: struct {
-		barrier:   sync.Barrier,
+		barrier:   Barrier,
 		broadcast: rawptr,
 		// 0 until the lanes are counted, then how many there are.
 		lanes:     sync.Futex,
@@ -300,7 +337,7 @@ run_lanes :: proc(lanes: int, task: proc(data: rawptr), data: rawptr, stop: ^boo
 		started += 1
 	}
 	if started > 0 {
-		sync.barrier_init(&run.barrier, started + 1)
+		run.barrier.count = i32(started + 1)
 		lane_ctx = {0, started + 1, &run.barrier, &run.broadcast}
 	}
 	sync.atomic_store(&run.lanes, sync.Futex(started + 1))
@@ -317,7 +354,7 @@ run_lanes :: proc(lanes: int, task: proc(data: rawptr), data: rawptr, stop: ^boo
 async_init :: proc(a: ^Async, threads: int, allocator := context.allocator) -> bool {
 	n := max(threads, 1)
 	a^ = {allocator = allocator, epoch = time.tick_now(), used = 1}
-	sync.barrier_init(&a.barrier, n)
+	a.barrier.count = i32(n)
 	for &b in a.batches {
 		b.wide = make([dynamic]Request, allocator)
 		b.thin = make([dynamic]Request, allocator)
