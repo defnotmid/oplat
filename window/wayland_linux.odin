@@ -65,7 +65,11 @@ Backend_Window :: struct {
 	frac_scale:         rawptr,
 	viewport:           rawptr,
 	frame_cb:           rawptr,
+	// The toplevel's first configure is acked: a buffer may be attached.
 	configured:         bool,
+	// Kept to give the toplevel again when a hidden window is shown.
+	title:              [dynamic]u8,
+	app_id:             [dynamic]u8,
 	pending_w:          i32,
 	pending_h:          i32,
 	pending_maximized:  bool,
@@ -132,6 +136,9 @@ Wayland_State :: struct {
 	last_pointer_serial:  u32,
 	last_input_serial:    u32,
 	last_cursor_shape:    u32,
+	// The compositor is gone: every window was told to close, and nothing
+	// more comes from the display.
+	lost:                 bool,
 	scroll_dx:            f32,
 	scroll_dy:            f32,
 	scroll_v120_x:        bool,
@@ -252,6 +259,23 @@ set_cursor_shape_internal :: proc(shape: u32) {
 	g_wl_state.last_cursor_shape = shape
 }
 
+// Shows the cursor the pointer has where it is over `slot`: its resize
+// border's where the window draws its own border, else the one the app set.
+@(private)
+apply_pointer_cursor :: proc(slot: ^Window_Slot) {
+	b := &slot.backend
+	if (.Borderless in slot.flags) && !slot.fullscreen {
+		ht := eval_hit_test(slot, g_wl_state.pointer_x, g_wl_state.pointer_y)
+		if ht != .Normal && ht != .Draggable {
+			set_cursor_shape_internal(cursor_to_wp_shape(hit_test_to_cursor(ht)))
+			b.chrome_cursor_active = true
+			return
+		}
+	}
+	set_cursor_shape_internal(cursor_to_wp_shape(b.cursor))
+	b.chrome_cursor_active = false
+}
+
 @(private)
 emit_key_text :: proc(w: Window, code: u32) {
 	key := evdev_to_key(code)
@@ -262,7 +286,8 @@ emit_key_text :: proc(w: Window, code: u32) {
 		push_text_events(w, "\n", g_wl_state.mods, false)
 		return
 	}
-	if g_wl_state.xkb_state == nil {
+	// A shortcut, not text. Alt stays: AltGr characters are typed with it.
+	if g_wl_state.xkb_state == nil || .Ctrl in g_wl_state.mods || .Super in g_wl_state.mods {
 		return
 	}
 	if g_xkb.has_compose && g_wl_state.xkb_compose_state != nil {
@@ -588,7 +613,7 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 			g_wl_state.pointer_win = handle_for_slot(slot)
 			g_wl_state.pointer_x = f32(args[2].f) / 256.0
 			g_wl_state.pointer_y = f32(args[3].f) / 256.0
-			set_cursor_shape_internal(cursor_to_wp_shape(.Default))
+			apply_pointer_cursor(slot)
 			push_event(Event{
 				kind   = .Mouse_Enter,
 				window = g_wl_state.pointer_win,
@@ -619,19 +644,7 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 		g_wl_state.pointer_y = f32(args[2].f) / 256.0
 		slot := resolve_slot(g_wl_state.pointer_win)
 		if slot != nil {
-			if (.Borderless in slot.flags) && !slot.fullscreen {
-				ht := eval_hit_test(slot, g_wl_state.pointer_x, g_wl_state.pointer_y)
-				if ht != .Normal && ht != .Draggable {
-					set_cursor_shape_internal(cursor_to_wp_shape(hit_test_to_cursor(ht)))
-					slot.backend.chrome_cursor_active = true
-				} else if slot.backend.chrome_cursor_active {
-					set_cursor_shape_internal(cursor_to_wp_shape(slot.backend.cursor))
-					slot.backend.chrome_cursor_active = false
-				}
-			} else if slot.backend.chrome_cursor_active {
-				set_cursor_shape_internal(cursor_to_wp_shape(slot.backend.cursor))
-				slot.backend.chrome_cursor_active = false
-			}
+			apply_pointer_cursor(slot)
 			push_event(Event{
 				kind   = .Mouse_Move,
 				window = g_wl_state.pointer_win,
@@ -671,13 +684,15 @@ pointer_dispatch :: proc "c" (user_data, target: rawptr, opcode: u32, msg: ^Wl_M
 				g_wl_state.last_drag_click_time = click_time
 				g_wl_state.last_drag_click_x = g_wl_state.pointer_x
 				g_wl_state.last_drag_click_y = g_wl_state.pointer_y
-				move_args := [2]Wl_Argument{{o = g_wl_state.seat}, {u = serial}}
-				wl_call(slot.backend.xdg_toplevel, 5, move_args[:]) // move
+				if slot.backend.xdg_toplevel != nil {
+					move_args := [2]Wl_Argument{{o = g_wl_state.seat}, {u = serial}}
+					wl_call(slot.backend.xdg_toplevel, 5, move_args[:]) // move
+				}
 				return 0
 			} else if ht != .Normal {
 				g_wl_state.has_last_drag_click = false
 				edge := hit_test_to_xdg_edge(ht)
-				if edge != 0 {
+				if edge != 0 && slot.backend.xdg_toplevel != nil {
 					res_args := [3]Wl_Argument{{o = g_wl_state.seat}, {u = serial}, {u = edge}}
 					wl_call(slot.backend.xdg_toplevel, 6, res_args[:]) // resize
 					return 0
@@ -1579,40 +1594,7 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 	}
 	wl_add_dispatcher(wl_surf, surface_dispatch, slot)
 
-	xs_args := [2]Wl_Argument{{n = 0}, {o = wl_surf}}
-	xdg_surf := wl_call(g_wl_state.xdg_wm_base, 2, xs_args[:], &g_xdg_surface_interface)
-	if xdg_surf == nil {
-		wl_call(wl_surf, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
-		return .Create_Failed
-	}
-	wl_add_dispatcher(xdg_surf, xdg_surface_dispatch, slot)
-
-	xt_args := [1]Wl_Argument{{n = 0}}
-	xdg_top := wl_call(xdg_surf, 1, xt_args[:], &g_xdg_toplevel_interface)
-	if xdg_top == nil {
-		wl_call(xdg_surf, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
-		wl_call(wl_surf, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
-		return .Create_Failed
-	}
-	wl_add_dispatcher(xdg_top, xdg_toplevel_dispatch, slot)
-
 	slot.backend.wl_surface = wl_surf
-	slot.backend.xdg_surface = xdg_surf
-	slot.backend.xdg_toplevel = xdg_top
-
-	if g_wl_state.decoration_mgr != nil {
-		dec_args := [2]Wl_Argument{{n = 0}, {o = xdg_top}}
-		deco := wl_call(g_wl_state.decoration_mgr, 1, dec_args[:], &g_zxdg_toplevel_decoration_interface)
-		if deco != nil {
-			slot.backend.xdg_decoration = deco
-			mode := ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
-			if .Borderless in desc.flags {
-				mode = ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
-			}
-			m_args := [1]Wl_Argument{{u = mode}}
-			wl_call(deco, 1, m_args[:]) // set_mode
-		}
-	}
 
 	if g_wl_state.frac_scale_mgr != nil {
 		fs_args := [2]Wl_Argument{{n = 0}, {o = wl_surf}}
@@ -1628,39 +1610,109 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 		slot.backend.viewport = wl_call(g_wl_state.viewporter, 1, vp_args[:], &g_wp_viewport_interface)
 	}
 
-	backend_set_title(slot, desc.title)
-	app_buf: [256]u8
-	if app_cs, ok := cstr_from_buf(desc.app_id, app_buf[:]); ok {
-		a_args := [1]Wl_Argument{{s = app_cs}}
-		wl_call(xdg_top, 3, a_args[:]) // set_app_id
-	} else {
-		alloc_cs := strings.clone_to_cstring(desc.app_id)
-		a_args := [1]Wl_Argument{{s = alloc_cs}}
-		wl_call(xdg_top, 3, a_args[:])
-		delete(alloc_cs)
+	store_cstr(&slot.backend.title, desc.title)
+	store_cstr(&slot.backend.app_id, desc.app_id)
+	// The state its toplevel asks for, until a configure says what it got. A
+	// hidden window has no toplevel: backend_show makes it.
+	slot.fullscreen = .Fullscreen in desc.flags
+	if !(.Hidden in desc.flags) && !toplevel_create(slot) {
+		backend_close(slot)
+		return .Create_Failed
+	}
+	_ = handle
+	return .None
+}
+
+// Keeps `s` in `buf` as a C string, for the requests that take one.
+@(private)
+store_cstr :: proc(buf: ^[dynamic]u8, s: string) -> cstring {
+	resize(buf, len(s) + 1)
+	copy(buf[:], s)
+	buf[len(s)] = 0
+	return cstring(raw_data(buf^))
+}
+
+// Makes the surface a toplevel and says what the window is: title, app id,
+// decoration, size limits and the state the slot holds. Then the commit with
+// no buffer that asks for the first configure, which is acked before this
+// returns. The surface has no buffer attached: it is new, or hidden.
+@(private)
+toplevel_create :: proc(slot: ^Window_Slot) -> bool {
+	b := &slot.backend
+	xs_args := [2]Wl_Argument{{n = 0}, {o = b.wl_surface}}
+	xdg_surf := wl_call(g_wl_state.xdg_wm_base, 2, xs_args[:], &g_xdg_surface_interface)
+	if xdg_surf == nil {
+		return false
+	}
+	wl_add_dispatcher(xdg_surf, xdg_surface_dispatch, slot)
+
+	xt_args := [1]Wl_Argument{{n = 0}}
+	xdg_top := wl_call(xdg_surf, 1, xt_args[:], &g_xdg_toplevel_interface)
+	if xdg_top == nil {
+		wl_call(xdg_surf, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
+		return false
+	}
+	wl_add_dispatcher(xdg_top, xdg_toplevel_dispatch, slot)
+	b.xdg_surface = xdg_surf
+	b.xdg_toplevel = xdg_top
+	b.configured = false
+
+	if g_wl_state.decoration_mgr != nil {
+		dec_args := [2]Wl_Argument{{n = 0}, {o = xdg_top}}
+		deco := wl_call(g_wl_state.decoration_mgr, 1, dec_args[:], &g_zxdg_toplevel_decoration_interface)
+		if deco != nil {
+			b.xdg_decoration = deco
+			mode := ZXDG_TOPLEVEL_DECORATION_MODE_SERVER_SIDE
+			if .Borderless in slot.flags {
+				mode = ZXDG_TOPLEVEL_DECORATION_MODE_CLIENT_SIDE
+			}
+			m_args := [1]Wl_Argument{{u = mode}}
+			wl_call(deco, 1, m_args[:]) // set_mode
+		}
 	}
 
-	if !(.Resizable in desc.flags) {
-		backend_set_min_size(slot, desc.width, desc.height)
-		max_args := [2]Wl_Argument{{i = desc.width}, {i = desc.height}}
-		wl_call(xdg_top, 7, max_args[:]) // set_max_size
-	} else if desc.min_width > 0 || desc.min_height > 0 {
-		backend_set_min_size(slot, desc.min_width, desc.min_height)
+	t_args := [1]Wl_Argument{{s = cstring(raw_data(b.title))}}
+	wl_call(xdg_top, 2, t_args[:]) // set_title
+	a_args := [1]Wl_Argument{{s = cstring(raw_data(b.app_id))}}
+	wl_call(xdg_top, 3, a_args[:]) // set_app_id
+
+	if !(.Resizable in slot.flags) {
+		size_args := [2]Wl_Argument{{i = slot.width}, {i = slot.height}}
+		wl_call(xdg_top, 8, size_args[:]) // set_min_size
+		wl_call(xdg_top, 7, size_args[:]) // set_max_size
+	} else if slot.min_width > 0 || slot.min_height > 0 {
+		min_args := [2]Wl_Argument{{i = slot.min_width}, {i = slot.min_height}}
+		wl_call(xdg_top, 8, min_args[:]) // set_min_size
 	}
 
-	if .Maximized in desc.flags {
+	if slot.maximized {
 		wl_call(xdg_top, 9, nil) // set_maximized
 	}
-	if .Fullscreen in desc.flags {
+	if slot.fullscreen {
 		fs_args := [1]Wl_Argument{{o = nil}}
 		wl_call(xdg_top, 11, fs_args[:]) // set_fullscreen
 	}
 
-	// Initial empty commit to trigger xdg_surface.configure before attaching a buffer.
-	wl_call(wl_surf, 6, nil) // commit
+	wl_call(b.wl_surface, 6, nil) // commit
 	g_wl.display_roundtrip(g_wl_state.display)
-	_ = handle
-	return .None
+	return true
+}
+
+// Takes the toplevel role off the surface, which keeps its wl_surface and
+// whatever draws on it.
+@(private)
+toplevel_destroy :: proc(b: ^Backend_Window) {
+	if b.xdg_decoration != nil {
+		wl_call(b.xdg_decoration, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
+	}
+	if b.xdg_toplevel != nil {
+		wl_call(b.xdg_toplevel, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
+	}
+	if b.xdg_surface != nil {
+		wl_call(b.xdg_surface, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
+	}
+	b.xdg_decoration, b.xdg_toplevel, b.xdg_surface = nil, nil, nil
+	b.configured = false
 }
 
 @(private)
@@ -1702,15 +1754,7 @@ backend_close :: proc(slot: ^Window_Slot) {
 		if b.frac_scale != nil {
 			wl_call(b.frac_scale, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
 		}
-		if b.xdg_decoration != nil {
-			wl_call(b.xdg_decoration, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
-		}
-		if b.xdg_toplevel != nil {
-			wl_call(b.xdg_toplevel, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
-		}
-		if b.xdg_surface != nil {
-			wl_call(b.xdg_surface, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
-		}
+		toplevel_destroy(b)
 		if b.wl_surface != nil {
 			wl_call(b.wl_surface, 0, nil, nil, WL_MARSHAL_FLAG_DESTROY)
 		}
@@ -1718,6 +1762,8 @@ backend_close :: proc(slot: ^Window_Slot) {
 			g_wl.display_flush(g_wl_state.display)
 		}
 	}
+	delete(b.title)
+	delete(b.app_id)
 	b^ = {}
 }
 
@@ -1748,6 +1794,21 @@ tray_poll_has_persistent_error :: proc(polled: []linux.Poll_Fd) -> bool {
 	return false
 }
 
+// The compositor is gone. Each window is told to close, once; from here on
+// the display is no source of events, and a wait is not kept busy by it.
+@(private)
+wayland_lost :: proc() -> bool {
+	if !g_wl_state.lost {
+		g_wl_state.lost = true
+		for i := 1; i < len(g_windows); i += 1 {
+			if g_windows[i].active {
+				push_event(Event{kind = .Close, window = handle_for_slot(&g_windows[i])})
+			}
+		}
+	}
+	return false
+}
+
 @(private)
 pump_wayland :: proc(timeout_ms: i32) -> bool {
 	tray_linux_dispatch()
@@ -1755,10 +1816,14 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 		return true
 	}
 	dpy := g_wl_state.display
-	if dpy == nil {
+	if dpy == nil || g_wl_state.lost {
 		tray_pfds: [16]linux.Poll_Fd
 		n_tray := tray_linux_poll_fds(tray_pfds[:])
 		if n_tray == 0 {
+			// Nothing will come from a lost compositor: the wait is a sleep.
+			if g_wl_state.lost && timeout_ms != 0 {
+				_, _ = linux.poll(tray_pfds[:0], timeout_ms)
+			}
 			return false
 		}
 		if timeout_ms != 0 {
@@ -1775,7 +1840,7 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 		return true
 	}
 	if g_wl.display_dispatch_pending(dpy) < 0 {
-		return false
+		return wayland_lost()
 	}
 	g_wl.display_flush(dpy)
 	if timeout_ms != 0 && g_events.count > 0 {
@@ -1784,7 +1849,7 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 
 	if g_wl.display_prepare_read(dpy) != 0 {
 		if g_wl.display_dispatch_pending(dpy) < 0 {
-			return false
+			return wayland_lost()
 		}
 		return true
 	}
@@ -1798,16 +1863,16 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 	rc, perr := linux.poll(pfds[:1 + n_tray], timeout_ms)
 	if perr == .NONE && rc > 0 && (.IN in pfds[0].revents) {
 		if g_wl.display_read_events(dpy) < 0 {
-			return false
+			return wayland_lost()
 		}
 		if g_wl.display_dispatch_pending(dpy) < 0 {
-			return false
+			return wayland_lost()
 		}
 	} else {
 		g_wl.display_cancel_read(dpy)
 	}
 	if (.ERR in pfds[0].revents) || (.HUP in pfds[0].revents) || (.NVAL in pfds[0].revents) {
-		return false
+		return wayland_lost()
 	}
 	if perr != .NONE && perr != .EINTR {
 		return false
@@ -1840,19 +1905,16 @@ backend_wait :: proc(timeout_ms: i32) -> bool {
 
 @(private)
 backend_set_title :: proc(slot: ^Window_Slot, title: string) {
+	if slot.backend.wl_surface == nil {
+		return
+	}
+	// Kept for a hidden window, which has no toplevel until it is shown.
+	cs := store_cstr(&slot.backend.title, title)
 	if slot.backend.xdg_toplevel == nil {
 		return
 	}
-	buf: [512]u8
-	if cs, ok := cstr_from_buf(title, buf[:]); ok {
-		args := [1]Wl_Argument{{s = cs}}
-		wl_call(slot.backend.xdg_toplevel, 2, args[:]) // set_title
-	} else {
-		alloc_cs := strings.clone_to_cstring(title)
-		args := [1]Wl_Argument{{s = alloc_cs}}
-		wl_call(slot.backend.xdg_toplevel, 2, args[:])
-		delete(alloc_cs)
-	}
+	args := [1]Wl_Argument{{s = cs}}
+	wl_call(slot.backend.xdg_toplevel, 2, args[:]) // set_title
 	if g_wl_state.display != nil {
 		g_wl.display_flush(g_wl_state.display)
 	}
@@ -1861,6 +1923,11 @@ backend_set_title :: proc(slot: ^Window_Slot, title: string) {
 @(private)
 backend_set_cursor :: proc(slot: ^Window_Slot, cursor: Cursor) {
 	slot.backend.cursor = cursor
+	// The seat has one cursor: a window sets it only while the pointer is
+	// over it, and gets its own back when the pointer enters.
+	if g_wl_state.pointer_win != handle_for_slot(slot) {
+		return
+	}
 	if !slot.backend.chrome_cursor_active {
 		set_cursor_shape_internal(cursor_to_wp_shape(cursor))
 	}
@@ -1894,6 +1961,10 @@ backend_set_min_size :: proc(slot: ^Window_Slot, width, height: i32) {
 
 @(private)
 backend_show :: proc(slot: ^Window_Slot) {
+	b := &slot.backend
+	if b.wl_surface != nil && b.xdg_surface == nil && g_wl.loaded {
+		toplevel_create(slot)
+	}
 	backend_request_frame(slot)
 }
 
@@ -1910,6 +1981,11 @@ backend_hide :: proc(slot: ^Window_Slot) {
 	att_args := [3]Wl_Argument{{o = nil}, {i = 0}, {i = 0}}
 	wl_call(b.wl_surface, 1, att_args[:]) // attach(nil) unmaps surface
 	wl_call(b.wl_surface, 6, nil) // commit
+	// Unmapping returns a toplevel to its state before its first configure,
+	// with its title, app id, limits and state gone, and a compositor only
+	// counts a surface it had mapped as unmapped. Dropping the role says the
+	// same for every window: backend_show makes the toplevel again.
+	toplevel_destroy(b)
 	if g_wl_state.display != nil {
 		g_wl.display_roundtrip(g_wl_state.display)
 	}
@@ -1929,6 +2005,8 @@ backend_minimize :: proc(slot: ^Window_Slot) {
 @(private)
 backend_set_maximized :: proc(slot: ^Window_Slot, enabled: bool) {
 	if slot.backend.xdg_toplevel == nil {
+		// Hidden: the state it is shown in.
+		slot.maximized = enabled
 		return
 	}
 	wl_call(slot.backend.xdg_toplevel, enabled ? 9 : 10, nil) // set_maximized / unset_maximized
@@ -1940,6 +2018,7 @@ backend_set_maximized :: proc(slot: ^Window_Slot, enabled: bool) {
 @(private)
 backend_set_fullscreen :: proc(slot: ^Window_Slot, enabled: bool) {
 	if slot.backend.xdg_toplevel == nil {
+		slot.fullscreen = enabled
 		return
 	}
 	if enabled {
@@ -2099,7 +2178,8 @@ backend_end_frame :: proc(slot: ^Window_Slot, frame: Frame) -> Error {
 	}
 	sb.in_use = false
 
-	if slot.hidden {
+	// No buffer before the toplevel's configure is acked: the frame is dropped.
+	if slot.hidden || !b.configured {
 		return .None
 	}
 	if sb.format == WL_SHM_FORMAT_XRGB8888 {

@@ -1239,8 +1239,9 @@ init_appkit :: proc() -> Error {
 	g_ak.cursors[.Grabbing] = AK.Cursor.closedHandCursor()
 	g_ak.cursors[.Resize_NS] = AK.Cursor.resizeUpDownCursor()
 	g_ak.cursors[.Resize_EW] = AK.Cursor.resizeLeftRightCursor()
-	g_ak.cursors[.Resize_NESW] = AK.Cursor.frameResizeCursorFromPosition(AK.CursorFrameResizePosition_TopRight, AK.CursorFrameResizeDirections_All)
-	g_ak.cursors[.Resize_NWSE] = AK.Cursor.frameResizeCursorFromPosition(AK.CursorFrameResizePosition_TopLeft, AK.CursorFrameResizeDirections_All)
+	// Not documented as shared like the named cursors above, so kept.
+	g_ak.cursors[.Resize_NESW] = AK.Cursor.frameResizeCursorFromPosition(AK.CursorFrameResizePosition_TopRight, AK.CursorFrameResizeDirections_All)->retain()
+	g_ak.cursors[.Resize_NWSE] = AK.Cursor.frameResizeCursorFromPosition(AK.CursorFrameResizePosition_TopLeft, AK.CursorFrameResizeDirections_All)->retain()
 	g_ak.cursors[.Wait] = AK.Cursor.arrowCursor()
 
 	g_ak.app = app
@@ -1529,17 +1530,22 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 	case .KeyDown:
 		keycode := u16(ev->keyCode())
 		key := macos_keycode_to_key(keycode)
-		slot_key_down(slot, key)
-		push_event(Event{
-			kind       = .Key_Down,
-			window     = handle,
-			key        = key,
-			layout_key = macos_layout_key(keycode, key),
-			mods       = mods,
-			repeat     = ev->isARepeat(),
-		})
+		// A key the input method takes is no Key_Down: one pressed while it
+		// composes, or (below) the one that starts it composing.
+		had_marked := b.has_marked_text
+		queued := g_events.count
+		if !had_marked {
+			slot_key_down(slot, key)
+			push_event(Event{
+				kind       = .Key_Down,
+				window     = handle,
+				key        = key,
+				layout_key = macos_layout_key(keycode, key),
+				mods       = mods,
+				repeat     = ev->isARepeat(),
+			})
+		}
 		if !(.Ctrl in mods) && !(.Super in mods) {
-			had_marked := b.has_marked_text
 			b.in_key_down = true
 			b.text_inserted_in_key_down = false
 			b.current_key_mods = mods
@@ -1548,6 +1554,12 @@ handle_nsevent :: proc(ev: ^AK.Event) {
 				(cast(^AK.Responder)b.ns_view)->interpretKeyEvents(ev_arr)
 			}
 			b.in_key_down = false
+			// It began composing with this key, which queued nothing after
+			// the Key_Down: take that back.
+			if !had_marked && b.has_marked_text && g_events.count == queued + 1 {
+				g_events.count = queued
+				slot_key_up(slot, key)
+			}
 			if (key == .Enter || key == .Numpad_Enter) && !had_marked && !b.text_inserted_in_key_down {
 				push_text_events(handle, "\n", mods, false)
 			}

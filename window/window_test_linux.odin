@@ -150,6 +150,8 @@ test_wayland_pump_and_hide :: proc(t: ^testing.T) {
 	defer g_trays[1] = saved_tray
 	saved_events := g_events
 	defer g_events = saved_events
+	saved_window := g_windows[1]
+	defer g_windows[1] = saved_window
 
 	// Quiet pipe whose read end never becomes readable (polling -1 on it would hang).
 	quiet_fds: [2]linux.Fd
@@ -217,7 +219,23 @@ test_wayland_pump_and_hide :: proc(t: ^testing.T) {
 	g_wl_state.display = &test_dummy_display
 	test_wl_dispatch_calls = 0
 	test_wl_dispatch_mode = 2
+	g_windows[1] = {active = true, gen = 1}
 	testing.expect(t, !pump_wayland(-1), "display_dispatch_pending(-1) at pre-poll check must return false")
+	// The compositor is gone: the window is told to close, once, and a wait
+	// on the lost display sleeps its timeout out without asking it anything.
+	testing.expect(t, g_wl_state.lost)
+	testing.expect_value(t, g_events.count, 1)
+	lost_evs: [4]Event
+	lost_got := ring_drain(&g_events, lost_evs[:])
+	testing.expect(t, len(lost_got) == 1 && lost_got[0].kind == .Close && lost_got[0].window == handle_for_slot(&g_windows[1]))
+	test_wl_dispatch_calls = 0
+	t_lost := time.tick_now()
+	testing.expect(t, !pump_wayland(20))
+	testing.expect(t, time.tick_since(t_lost) >= 15 * time.Millisecond, "a wait on a lost display must sleep, not spin")
+	testing.expect_value(t, test_wl_dispatch_calls, 0)
+	testing.expect_value(t, g_events.count, 0)
+	g_windows[1] = {}
+	g_wl_state.lost = false
 
 	// 2b. Fatal display_dispatch_pending failure when prepare_read != 0 returns false.
 	g_events = {}
@@ -225,6 +243,8 @@ test_wayland_pump_and_hide :: proc(t: ^testing.T) {
 	test_wl_dispatch_mode = 3
 	test_wl_prepare_ret = -1
 	testing.expect(t, !pump_wayland(-1), "display_dispatch_pending(-1) inside prepare_read != 0 must return false")
+	testing.expect(t, g_wl_state.lost)
+	g_wl_state.lost = false
 
 	// 3. Persistent .HUP on a tray fd stops both dpy == nil wait(-1) and dpy != nil pump_wayland(-1).
 	hup_fds: [2]linux.Fd

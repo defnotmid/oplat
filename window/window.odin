@@ -936,7 +936,8 @@ open :: proc(desc: Desc = {}) -> (Window, Error) {
 	slot.pixel_width, slot.pixel_height = compute_pixel_size(d.width, d.height, slot.scale)
 	slot.hidden = .Hidden in d.flags
 	slot.maximized = .Maximized in d.flags
-	slot.fullscreen = .Fullscreen in d.flags
+	// The backend sets it once the window is fullscreen.
+	slot.fullscreen = false
 	slot.flags = d.flags
 	slot_clear_held_keys(slot)
 	apply_chrome(slot, d.chrome)

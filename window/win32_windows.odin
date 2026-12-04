@@ -11,9 +11,13 @@ package window
 // 3. Keys map from physical scancodes (like Linux evdev), not virtual-key
 //    codes, and WM_CHAR's UTF-16 surrogate pairs are joined (decode_utf16_unit).
 // 4. During modal resize and paint loops the window's Desc.on_paint runs,
-//    and WM_SETCURSOR applies cursors without warping the pointer (no
-//    SetCursorPos, so no synthetic WM_MOUSEMOVE).
-// 5. The window is WS_POPUP (without WS_CAPTION), with no non-client inset
+//    once per step: WM_SIZE paints and validates, so the WM_PAINT the class's
+//    redraw styles queue for the same step finds nothing to do.
+// 5. A cursor shows only over the window's client area: WM_SETCURSOR applies
+//    it there, and set_cursor applies it at once only when the pointer is
+//    there, so a resize border keeps its own. The pointer isn't warped to
+//    make Windows ask (no SetCursorPos, so no synthetic WM_MOUSEMOVE).
+// 6. The window is WS_POPUP (without WS_CAPTION), with no non-client inset
 //    when not maximized: on a GDI-capable HWND without
 //    WS_EX_NOREDIRECTIONBITMAP, WS_CAPTION triggers legacy Aero-Basic caption
 //    painting during HTCAPTION drags, and non-maximized insets leave
@@ -574,6 +578,7 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 			})
 			if g_w32.resizing && slot.on_paint != nil {
 				slot.on_paint(handle, slot.on_paint_data)
+				_ = win.ValidateRect(hwnd, nil)
 			}
 		}
 		return 0
@@ -840,6 +845,10 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 		if is_sys && wparam == win.VK_F4 {
 			return win.DefWindowProcW(hwnd, msg, wparam, lparam)
 		}
+		// The input method took the key: its text arrives as composition.
+		if is_down && wparam == win.VK_PROCESSKEY {
+			return 0
+		}
 		sc_code := u16((u32(lparam) >> 16) & 0xFF)
 		extended := (u32(lparam) & (1 << 24)) != 0
 		repeat := is_down && ((u32(lparam) & (1 << 30)) != 0)
@@ -1049,7 +1058,8 @@ backend_open :: proc(slot: ^Window_Slot, handle: Window, desc: Desc) -> Error {
 		backend_set_fullscreen(slot, true)
 	}
 	if !(.Hidden in desc.flags) {
-		cmd := win.SW_MAXIMIZE if (.Maximized in desc.flags) else win.SW_SHOW
+		// A fullscreen window is maximized when it leaves fullscreen.
+		cmd := win.SW_MAXIMIZE if (.Maximized in desc.flags) && !slot.fullscreen else win.SW_SHOW
 		_ = win.ShowWindow(hwnd, cmd)
 	}
 	return .None
@@ -1151,11 +1161,17 @@ backend_set_title :: proc(slot: ^Window_Slot, title: string) {
 
 @(private)
 backend_set_cursor :: proc(slot: ^Window_Slot, cursor: Cursor) {
+	hwnd := slot.backend.hwnd
 	slot.backend.cursor = cursor
-	if !g_w32.resizing {
-		if cur := g_w32.cursors[cursor]; cur != nil {
-			_ = win.SetCursor(cur)
-		}
+	if g_w32.resizing || hwnd == nil do return
+	// Only where WM_SETCURSOR would: the pointer over this window's client
+	// area, by the window's own hit test.
+	pt: win.POINT
+	if !win.GetCursorPos(&pt) || win.WindowFromPoint(pt) != hwnd do return
+	at := win.LPARAM(uintptr(u16(pt.x)) | uintptr(u16(pt.y)) << 16)
+	if win.SendMessageW(hwnd, win.WM_NCHITTEST, 0, at) != win.HTCLIENT do return
+	if cur := g_w32.cursors[cursor]; cur != nil {
+		_ = win.SetCursor(cur)
 	}
 }
 
@@ -1234,7 +1250,14 @@ backend_set_fullscreen :: proc(slot: ^Window_Slot, enabled: bool) {
 		}
 	} else {
 		slot.fullscreen = false
-		_ = win.SetWindowLongPtrW(hwnd, win.GWL_STYLE, b.saved_style)
+		// Saved before a window opened fullscreen was first shown, the style
+		// and the placement would hide it: it is as visible as it is now, in
+		// the state it was opened with.
+		visible := win.GetWindowLongPtrW(hwnd, win.GWL_STYLE) & win.LONG_PTR(win.WS_VISIBLE)
+		if b.saved_placement.showCmd == u32(win.SW_HIDE) && visible != 0 {
+			b.saved_placement.showCmd = u32(win.SW_SHOWMAXIMIZED if .Maximized in slot.flags else win.SW_SHOWNORMAL)
+		}
+		_ = win.SetWindowLongPtrW(hwnd, win.GWL_STYLE, b.saved_style & ~win.LONG_PTR(win.WS_VISIBLE) | visible)
 		_ = win.SetWindowPlacement(hwnd, &b.saved_placement)
 		_ = win.SetWindowPos(hwnd, nil, 0, 0, 0, 0, win.SWP_NOMOVE | win.SWP_NOSIZE | win.SWP_NOZORDER | win.SWP_NOOWNERZORDER | win.SWP_FRAMECHANGED)
 	}

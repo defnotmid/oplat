@@ -747,7 +747,7 @@ evdev_to_key :: proc(code: u32) -> Key {
 	case 119: return .Pause
 	case 125: return .Left_Super
 	case 126: return .Right_Super
-	case 139: return .Menu
+	case 127, 139: return .Menu // KEY_COMPOSE is the PC keyboard's menu key
 	}
 	return .Unknown
 }

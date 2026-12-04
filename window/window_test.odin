@@ -391,6 +391,8 @@ test_key_and_cursor_mappings :: proc(t: ^testing.T) {
 		testing.expect_value(t, evdev_to_key(1), Key.Escape)
 		testing.expect_value(t, evdev_to_key(30), Key.A)
 		testing.expect_value(t, evdev_to_key(57), Key.Space)
+		testing.expect_value(t, evdev_to_key(127), Key.Menu)
+		testing.expect_value(t, evdev_to_key(139), Key.Menu)
 		testing.expect_value(t, evdev_to_key(71), Key.Numpad_7)
 		testing.expect_value(t, evdev_to_key(96), Key.Numpad_Enter)
 		testing.expect_value(t, evdev_to_key(99), Key.Print_Screen)
