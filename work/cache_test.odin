@@ -545,11 +545,11 @@ test_cache_expiry_and_stop :: proc(t: ^testing.T) {
 	cache_tick(&c)
 	testing.expect_value(t, st.destroy_calls, 1)
 
-	// Expired in-flight job receives stop and aborts nested run map.
+	// Expired in-flight job receives stop and aborts nested lanes task.
 	Stop_Job_Ctx :: struct {
 		pool:       ^Pool,
 		started:    int,
-		ran_chunks: int,
+		ran_lanes:  int,
 		saw_stop:   bool,
 		stopped_rv: bool,
 	}
@@ -561,10 +561,10 @@ test_cache_expiry_and_stop :: proc(t: ^testing.T) {
 			sync.atomic_add(&s.started, 1)
 			for !sync.atomic_load(stop) do time.sleep(time.Millisecond)
 			s.saw_stop = true
-			stopped := run(s.pool, 32, proc(data: rawptr, first, end: int) {
+			lanes(s.pool, 32, proc(data: rawptr, lane, n_lanes: int) {
 				sync.atomic_add((^int)(data), 1)
-			}, &s.ran_chunks)
-			s.stopped_rv = stopped
+			}, &s.ran_lanes)
+			s.stopped_rv = stopped()
 			return 0, .Cancelled
 		},
 		ctx         = &sj,
@@ -586,7 +586,7 @@ test_cache_expiry_and_stop :: proc(t: ^testing.T) {
 	cache_tick(&c2) // tick 3 -> finishes Cancelled and evicts expired node
 	testing.expect(t, sj.saw_stop)
 	testing.expect(t, sj.stopped_rv)
-	testing.expect_value(t, sj.ran_chunks, 0)
+	testing.expect_value(t, sj.ran_lanes, 0)
 
 	// Confirm publish runs on cache_tick caller thread.
 	_, _ = cache_get(&c, nil, 2, 1)

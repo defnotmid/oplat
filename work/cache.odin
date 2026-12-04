@@ -36,7 +36,7 @@ Cache_State :: enum u8 {
 
 // App-supplied callbacks and eviction defaults for a Cache.
 Cache_Config :: struct($K, $V: typeid) {
-	// Worker entry point. Polls stop^ (nested run calls stop automatically).
+	// Worker entry point. Polls stop^ (nested lanes calls stop automatically).
 	// `gen^` holds the requested gen on entry and may be updated with what was built.
 	make:        proc(ctx: rawptr, key: K, gen: ^u64, stop: ^bool) -> (val: V, status: Cache_Status),
 	publish:     proc(ctx: rawptr, val: ^V), // Optional finalize hook run outside locks before .Ok becomes visible.

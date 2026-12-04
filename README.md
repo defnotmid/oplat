@@ -16,19 +16,20 @@ stay in them.
 - `audio/`: one push-based f32 playback stream, at the source's rate and
   channel count. WASAPI, CoreAudio and PipeWire.
 - `work/`: one pool of worker threads for an app and the libraries it runs
-  (ovg's software bands, oicut's codecs): maps over ranges, which the calling
-  thread helps with, and jobs. Two sets of threads, High for frame work and
-  Low for prefetch and export, each thread's OS priority set once (QoS
-  classes on macOS, EcoQoS and below-normal priority on Windows, nice 19 on
-  Linux), so the OS preempts Low work mid-chunk when High work arrives. The
-  sets are sized from the CPU for a quick frame over a quick export: High
-  has a thread per logical CPU, Low one per efficiency core, or per physical
-  core where all are one kind, each leaving the caller's. Priority comes from
-  the calling thread; only a spawned job names one. Also `Cache(K, V)`, over the
-  pool: one value per key, checked by a generation hash and sharded by core.
-  Lookups never block and return the previous value while a new generation
-  builds; a per-frame tick publishes finished results, stops expired jobs and
-  evicts unused entries once nothing holds them.
+  (ovg's and o3d's CPU renderers, oicut's codecs): wide tasks divided into
+  lanes, which the calling thread helps with, and jobs. Two sets of threads,
+  High for frame work and Low for prefetch and export, each thread's OS
+  priority set once (QoS classes on macOS, EcoQoS and below-normal priority
+  on Windows, nice 19 on Linux), so the OS preempts Low work when High work
+  arrives. The sets are sized from the CPU for a quick frame over a quick
+  export: High has a thread per logical CPU, Low one per efficiency core, or
+  per physical core where all are one kind, each leaving the caller's.
+  Priority comes from the calling thread; only a spawned job names one. Also
+  `Cache(K, V)`, over the pool: one value per key, checked by a generation
+  hash and sharded by core. Lookups never block and return the previous
+  value while a new generation builds; a per-frame tick publishes finished
+  results, stops expired jobs and evicts unused entries once nothing holds
+  them.
 
 The packages import nothing of each other (`make check`). Each OS's backend
 is picked by file name (`_linux.odin`, `_darwin.odin`, `_windows.odin`), with

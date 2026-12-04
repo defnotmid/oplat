@@ -8,31 +8,29 @@ import "core:testing"
 import "core:thread"
 import "core:time"
 
-// Where and at which priority each index of a map ran.
+// Where and at which priority each lane of a wide task ran.
 @(private = "file")
 Trace :: struct {
 	visits:   [64]i32,
+	lanes:    [64]int,
 	thread:   [64]int,
 	priority: [64]Priority,
 	stop:     [64]^bool,
-	ranges:   i32,
 	bad:      i32,
 }
 
 @(private = "file")
-trace :: proc(data: rawptr, first, end: int) {
+trace_lane :: proc(data: rawptr, lane, n_lanes: int) {
 	tr := (^Trace)(data)
-	if first < 0 || first >= end || end > len(tr.visits) {
+	if lane < 0 || lane >= n_lanes || lane >= len(tr.visits) {
 		sync.atomic_add(&tr.bad, 1)
 		return
 	}
-	for i in first ..< end {
-		tr.thread[i] = sync.current_thread_id()
-		tr.priority[i] = current
-		tr.stop[i] = current_stop
-		sync.atomic_add(&tr.visits[i], 1)
-	}
-	sync.atomic_add(&tr.ranges, 1)
+	tr.lanes[lane] = n_lanes
+	tr.thread[lane] = sync.current_thread_id()
+	tr.priority[lane] = current
+	tr.stop[lane] = current_stop
+	sync.atomic_add(&tr.visits[lane], 1)
 }
 
 // Jobs that block until the gate opens, to keep a set's threads busy.
@@ -59,29 +57,151 @@ reaches :: proc(counter: ^int, n: int) -> bool {
 	return false
 }
 
-// Each index is visited once, in non-empty, disjoint ranges, with no
-// threads, one and three in each set.
+@(private = "file")
+idle_wakes :: proc(p: ^Pool) -> (wakes: int, all_idle: bool) {
+	all_idle = true
+	for &s in p.sets {
+		sync.lock(&s.mutex)
+		wakes += s.wakes
+		all_idle &&= s.idle == len(s.threads)
+		sync.unlock(&s.mutex)
+	}
+	return
+}
+
+@(private = "file")
+settle_idle :: proc(p: ^Pool) -> (wakes: int, ok: bool) {
+	quiet, last := 0, -1
+	for _ in 0 ..< 10_000 {
+		all_idle: bool
+		wakes, all_idle = idle_wakes(p)
+		quiet = all_idle && wakes == last ? quiet + 1 : 0
+		last = wakes
+		if quiet == 50 do return wakes, true
+		time.sleep(time.Millisecond)
+	}
+	return
+}
+
+// Each lane in 0 ..< min(count, lane_count(p)) runs once with lanes == n,
+// covering 0, 1, below, equal to, and above lane_count, with 0, 1, and 3
+// threads per set.
 @(test)
-test_run_covers :: proc(t: ^testing.T) {
+test_lanes_covers :: proc(t: ^testing.T) {
 	for threads in ([]int{0, 1, 3}) {
 		p: Pool
 		if !testing.expect(t, pool_init(&p, threads)) do return
 		defer pool_destroy(&p)
-		for count in ([]int{0, 1, 2, 7, 64}) {
+		lc := lane_count(&p)
+		for count in ([]int{0, 1, max(lc - 1, 1), lc, lc + 3, 64}) {
 			tr: Trace
-			testing.expect(t, !run(&p, count, trace, &tr), "a map that ran every range returned stopped")
+			expected := count <= 0 ? 0 : min(count, lc)
+			lanes(&p, count, trace_lane, &tr)
 			testing.expect_value(t, tr.bad, 0)
-			for v, i in tr.visits {
-				if !testing.expectf(t, v == (i < count ? 1 : 0), "%d threads, count %d: index %d visited %d times", threads, count, i, v) do break
+			for i in 0 ..< len(tr.visits) {
+				v := tr.visits[i]
+				if !testing.expectf(t, v == (i < expected ? 1 : 0), "%d threads, count %d: lane %d visited %d times", threads, count, i, v) do break
+				if i < expected {
+					testing.expect_value(t, tr.lanes[i], expected)
+				}
 			}
-			testing.expect(t, count == 0 || (tr.ranges >= 1 && int(tr.ranges) <= count))
 		}
 	}
 }
 
-// Maps from four threads at once, 200 each, on one pool all finish whole.
+// No lane runs on two threads at once across repeated wide dispatches.
 @(test)
-test_concurrent_maps :: proc(t: ^testing.T) {
+test_lanes_exclusive :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 3)) do return
+	defer pool_destroy(&p)
+	State :: struct {
+		in_use: [64]i32,
+		visits: [64]i32,
+		bad:    i32,
+	}
+	check :: proc(data: rawptr, lane, n_lanes: int) {
+		s := (^State)(data)
+		if sync.atomic_add(&s.in_use[lane], 1) != 0 do sync.atomic_add(&s.bad, 1)
+		for _ in 0 ..< 1000 do sync.cpu_relax()
+		if sync.atomic_sub(&s.in_use[lane], 1) != 1 do sync.atomic_add(&s.bad, 1)
+		sync.atomic_add(&s.visits[lane], 1)
+	}
+	n := lane_count(&p)
+	s: State
+	for _ in 0 ..< 20 do lanes(&p, 16, check, &s)
+	testing.expect_value(t, s.bad, 0)
+	for i in 0 ..< len(s.visits) {
+		testing.expect_value(t, s.visits[i], i < n ? i32(20) : 0)
+	}
+}
+
+// lane_count and priority match the calling set: High outside the pool, Low
+// inside a Low job (<= High), and 1 with no threads.
+@(test)
+test_lanes_count_and_priority :: proc(t: ^testing.T) {
+	p0: Pool
+	if !testing.expect(t, pool_init(&p0, 0)) do return
+	testing.expect_value(t, lane_count(&p0), 1)
+	pool_destroy(&p0)
+
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 3)) do return
+	defer pool_destroy(&p)
+	high_count := len(p.sets[.High].threads) + 1
+	low_count := len(p.sets[.Low].threads) + 1
+	testing.expect_value(t, lane_count(&p), high_count)
+	testing.expect(t, low_count <= high_count)
+
+	tr_high: Trace
+	lanes(&p, 64, trace_lane, &tr_high)
+	for i in 0 ..< high_count {
+		testing.expect_value(t, tr_high.priority[i], Priority.High)
+	}
+
+	Low_Probe :: struct {
+		p:     ^Pool,
+		count: int,
+		tr:    Trace,
+	}
+	lp := Low_Probe{p = &p}
+	job := Job{
+		procedure = proc(data: rawptr) {
+			lp := (^Low_Probe)(data)
+			lp.count = lane_count(lp.p)
+			lanes(lp.p, 64, trace_lane, &lp.tr)
+		},
+		data = &lp,
+	}
+	spawn(&p, &job, .Low)
+	join(&job)
+	testing.expect_value(t, lp.count, low_count)
+	for i in 0 ..< low_count {
+		testing.expect_value(t, lp.tr.priority[i], Priority.Low)
+	}
+}
+
+// count == 1 runs lane 0 on the caller and wakes no worker.
+@(test)
+test_lanes_count_one_no_wake :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 3)) do return
+	defer pool_destroy(&p)
+	before, settled := settle_idle(&p)
+	if !testing.expect(t, settled, "the threads never went idle") do return
+
+	tr: Trace
+	lanes(&p, 1, trace_lane, &tr)
+	after, _ := idle_wakes(&p)
+	testing.expect_value(t, after, before)
+	testing.expect_value(t, tr.visits[0], 1)
+	testing.expect_value(t, tr.lanes[0], 1)
+	testing.expect_value(t, tr.thread[0], sync.current_thread_id())
+}
+
+// Wide tasks from four threads at once, 200 each, on one pool all finish whole.
+@(test)
+test_concurrent_lanes :: proc(t: ^testing.T) {
 	p: Pool
 	if !testing.expect(t, pool_init(&p, 3)) do return
 	defer pool_destroy(&p)
@@ -89,8 +209,9 @@ test_concurrent_maps :: proc(t: ^testing.T) {
 		p:      ^Pool,
 		visits: [500]i32,
 	}
-	add :: proc(data: rawptr, first, end: int) {
+	add :: proc(data: rawptr, lane, n_lanes: int) {
 		visits := (^[500]i32)(data)
+		first, end := lane_range(len(visits^), lane, n_lanes)
 		for i in first ..< end do sync.atomic_add(&visits[i], 1)
 	}
 	callers: [4]Caller
@@ -98,7 +219,7 @@ test_concurrent_maps :: proc(t: ^testing.T) {
 	for &c, i in callers {
 		c.p = &p
 		threads[i] = thread.create_and_start_with_poly_data(&c, proc(c: ^Caller) {
-			for _ in 0 ..< 200 do run(c.p, len(c.visits), add, &c.visits)
+			for _ in 0 ..< 200 do lanes(c.p, len(c.visits), add, &c.visits)
 		})
 	}
 	for th in threads {
@@ -106,43 +227,94 @@ test_concurrent_maps :: proc(t: ^testing.T) {
 		thread.destroy(th)
 	}
 	for &c in callers {
-		testing.expect(t, slice.all_of(c.visits[:], 200), "a concurrent map missed or repeated an index")
+		testing.expect(t, slice.all_of(c.visits[:], 200), "a concurrent wide task missed or repeated an index")
 	}
 }
 
-// A map whose ranges run maps of their own, on the caller and on workers
-// alike, finishes: each waiting thread runs its own map's chunks.
+// Nested wide tasks finish with free workers and when every other worker is
+// busy: each waiting thread runs its own nested lanes until none remain.
 @(test)
-test_nested_maps :: proc(t: ^testing.T) {
+test_nested_lanes :: proc(t: ^testing.T) {
+	for threads in ([]int{1, 3}) {
+		p: Pool
+		if !testing.expect(t, pool_init(&p, threads)) do return
+		Outer :: struct {
+			p:    ^Pool,
+			rows: [8]Trace,
+			n:    int,
+		}
+		o := Outer{p = &p, n = lane_count(&p)}
+		outer :: proc(data: rawptr, lane, n_lanes: int) {
+			o := (^Outer)(data)
+			first, end := lane_range(len(o.rows), lane, n_lanes)
+			for i in first ..< end do lanes(o.p, 64, trace_lane, &o.rows[i])
+		}
+		lanes(&p, len(o.rows), outer, &o)
+		for &row in o.rows {
+			for j in 0 ..< o.n {
+				testing.expect_value(t, row.visits[j], 1)
+				testing.expect_value(t, row.priority[j], Priority.High)
+			}
+		}
+		pool_destroy(&p)
+	}
+
+	// With every other Low worker busy, nested lanes inside a Low job completes
+	// on the job's thread alone.
 	p: Pool
 	if !testing.expect(t, pool_init(&p, 3)) do return
 	defer pool_destroy(&p)
-	Outer :: struct {
-		p:    ^Pool,
-		rows: [16]Trace,
+	low := len(p.sets[.Low].threads)
+	gate: Gate
+	blockers := make([]Job, low - 1)
+	defer delete(blockers)
+	for &b in blockers {
+		b = {procedure = block, data = &gate}
+		spawn(&p, &b, .Low)
 	}
-	outer :: proc(data: rawptr, first, end: int) {
-		o := (^Outer)(data)
-		for i in first ..< end do run(o.p, len(o.rows[i].visits), trace, &o.rows[i])
+	defer for &b in blockers do join(&b)
+	defer sync.atomic_store(&gate.open, 1)
+	if !testing.expect(t, reaches(&gate.started, low - 1), "the blockers never started") do return
+
+	Nested_Busy :: struct {
+		p:      ^Pool,
+		rows:   [4][16]i32,
+		ok:     bool,
 	}
-	o := Outer{p = &p}
-	run(&p, len(o.rows), outer, &o)
-	for &row in o.rows {
-		testing.expect(t, slice.all_of(row.visits[:], 1), "a nested map missed or repeated an index")
-		testing.expect(t, slice.all_of(row.priority[:], Priority.High), "a nested map from High work ran Low")
+	nb := Nested_Busy{p = &p}
+	job := Job{
+		procedure = proc(data: rawptr) {
+			nb := (^Nested_Busy)(data)
+			lanes(nb.p, 4, proc(data: rawptr, lane, n_lanes: int) {
+				nb := (^Nested_Busy)(data)
+				first, end := lane_range(len(nb.rows), lane, n_lanes)
+				for r in first ..< end {
+					lanes(nb.p, 8, proc(data: rawptr, lane, n_lanes: int) {
+						row := (^[16]i32)(data)
+						f, e := lane_range(len(row^), lane, n_lanes)
+						for k in f ..< e do sync.atomic_add(&row[k], 1)
+					}, &nb.rows[r])
+				}
+			}, nb)
+			nb.ok = true
+		},
+		data = &nb,
 	}
+	spawn(&p, &job, .Low)
+	join(&job)
+	testing.expect(t, nb.ok)
+	for &r in nb.rows do testing.expect(t, slice.all_of(r[:], 1))
 }
 
-// Ranges that ignore their bounds, take rows from a shared counter and spin
-// until the row above is done (as VP9's loop filter does) finish with any
-// number of threads, as each range runs to its end on a thread of its own.
+// Lanes claiming rows from a shared atomic counter and spinning until row - 1
+// finishes (as a loop filter does) complete on any thread count.
 @(test)
-test_spinning_ranges :: proc(t: ^testing.T) {
+test_spinning_lanes :: proc(t: ^testing.T) {
 	Rows :: struct {
 		next: int,
 		done: [256]i32,
 	}
-	spin :: proc(data: rawptr, first, end: int) {
+	spin :: proc(data: rawptr, lane, n_lanes: int) {
 		r := (^Rows)(data)
 		for {
 			row := sync.atomic_add(&r.next, 1)
@@ -155,31 +327,16 @@ test_spinning_ranges :: proc(t: ^testing.T) {
 		p: Pool
 		if !testing.expect(t, pool_init(&p, threads)) do return
 		rows: Rows
-		run(&p, 8, spin, &rows)
-		testing.expect(t, slice.all_of(rows.done[:], 1), "a spinning map left rows undone")
+		lanes(&p, 8, spin, &rows)
+		testing.expect(t, slice.all_of(rows.done[:], 1), "a spinning task left rows undone")
 		pool_destroy(&p)
 	}
 }
 
-// A map from a thread outside the pool runs High, on that thread and on the
-// High threads only.
+// A Low job running lanes while every other Low thread is busy finishes: the
+// job's thread runs every lane itself, at Low, and no High thread joins.
 @(test)
-test_map_outside_runs_high :: proc(t: ^testing.T) {
-	p: Pool
-	if !testing.expect(t, pool_init(&p, 3)) do return
-	defer pool_destroy(&p)
-	tr: Trace
-	run(&p, len(tr.visits), trace, &tr)
-	// Only the caller and High threads run with `current` High, so this also
-	// says no Low thread ran a chunk.
-	testing.expect(t, slice.all_of(tr.priority[:], Priority.High))
-}
-
-// A Low job that runs a map while every other Low thread is busy (as an
-// export splitting its rows does) finishes: the job's thread runs every
-// chunk itself, at Low, and no High thread takes one.
-@(test)
-test_low_job_map_with_busy_workers :: proc(t: ^testing.T) {
+test_low_job_lanes_with_busy_workers :: proc(t: ^testing.T) {
 	p: Pool
 	if !testing.expect(t, pool_init(&p, 3)) do return
 	defer pool_destroy(&p)
@@ -198,12 +355,14 @@ test_low_job_map_with_busy_workers :: proc(t: ^testing.T) {
 	Export :: struct {
 		p:      ^Pool,
 		thread: int,
+		n:      int,
 		tr:     Trace,
 	}
 	export :: proc(data: rawptr) {
 		e := (^Export)(data)
 		e.thread = sync.current_thread_id()
-		run(e.p, len(e.tr.visits), trace, &e.tr)
+		e.n = lane_count(e.p)
+		lanes(e.p, 64, trace_lane, &e.tr)
 	}
 	e := Export{p = &p}
 	never: bool
@@ -214,15 +373,17 @@ test_low_job_map_with_busy_workers :: proc(t: ^testing.T) {
 		if finished = is_done(&job); finished do break
 		time.sleep(time.Millisecond)
 	}
-	if !testing.expect(t, finished, "a Low job's map never finished while the other Low threads were busy") do return
-	testing.expect(t, slice.all_of(e.tr.visits[:], 1))
-	testing.expect(t, slice.all_of(e.tr.thread[:], e.thread), "a chunk of the Low job's map ran on another thread")
-	testing.expect(t, slice.all_of(e.tr.priority[:], Priority.Low), "a chunk of the Low job's map ran High")
-	testing.expect(t, slice.all_of(e.tr.stop[:], &never), "a chunk of the Low job's map didn't see its stop flag")
+	if !testing.expect(t, finished, "a Low job's wide task never finished while the other Low threads were busy") do return
+	for i in 0 ..< e.n {
+		testing.expect_value(t, e.tr.visits[i], 1)
+		testing.expect_value(t, e.tr.thread[i], e.thread)
+		testing.expect_value(t, e.tr.priority[i], Priority.Low)
+		testing.expect_value(t, e.tr.stop[i], &never)
+	}
 }
 
 // Joining a job no thread has taken runs it on the joining thread, at the
-// job's priority: its map goes to the job's set.
+// job's priority: its wide task goes to the job's set.
 @(test)
 test_join_runs_queued_job :: proc(t: ^testing.T) {
 	p: Pool
@@ -241,20 +402,24 @@ test_join_runs_queued_job :: proc(t: ^testing.T) {
 
 	Inner :: struct {
 		p:  ^Pool,
+		n:  int,
 		tr: Trace,
 	}
 	inner :: proc(data: rawptr) {
 		i := (^Inner)(data)
-		run(i.p, len(i.tr.visits), trace, &i.tr)
+		i.n = lane_count(i.p)
+		lanes(i.p, 64, trace_lane, &i.tr)
 	}
 	in_job := Inner{p = &p}
 	job := Job{procedure = inner, data = &in_job}
 	spawn(&p, &job, .Low)
 	join(&job)
 	testing.expect(t, is_done(&job))
-	testing.expect(t, slice.all_of(in_job.tr.visits[:], 1))
-	testing.expect(t, slice.all_of(in_job.tr.thread[:], sync.current_thread_id()), "the queued job didn't run on its joiner")
-	testing.expect(t, slice.all_of(in_job.tr.priority[:], Priority.Low), "the joined Low job's map ran High")
+	for i in 0 ..< in_job.n {
+		testing.expect_value(t, in_job.tr.visits[i], 1)
+		testing.expect_value(t, in_job.tr.thread[i], sync.current_thread_id())
+		testing.expect_value(t, in_job.tr.priority[i], Priority.Low)
+	}
 	testing.expect_value(t, current, Priority.High)
 }
 
@@ -279,37 +444,13 @@ test_job_reuse :: proc(t: ^testing.T) {
 }
 
 // Idle threads sleep until work is pushed: none wakes with nothing pushed,
-// at the start or once a map's threads are back asleep. A thread signalled
-// for a map may run after the map is done, find nothing and sleep again, so
-// the threads have settled once all are idle and none has woken for 50 ms.
+// at the start or once a wide task's threads are back asleep.
 @(test)
 test_idle_threads_sleep :: proc(t: ^testing.T) {
 	p: Pool
 	if !testing.expect(t, pool_init(&p, 3)) do return
 	defer pool_destroy(&p)
-	idle_wakes :: proc(p: ^Pool) -> (wakes: int, all_idle: bool) {
-		all_idle = true
-		for &s in p.sets {
-			sync.lock(&s.mutex)
-			wakes += s.wakes
-			all_idle &&= s.idle == len(s.threads)
-			sync.unlock(&s.mutex)
-		}
-		return
-	}
-	settle :: proc(p: ^Pool) -> (wakes: int, ok: bool) {
-		quiet, last := 0, -1
-		for _ in 0 ..< 10_000 {
-			all_idle: bool
-			wakes, all_idle = idle_wakes(p)
-			quiet = all_idle && wakes == last ? quiet + 1 : 0
-			last = wakes
-			if quiet == 50 do return wakes, true
-			time.sleep(time.Millisecond)
-		}
-		return
-	}
-	before, ok := settle(&p)
+	before, ok := settle_idle(&p)
 	if !testing.expect(t, ok, "the threads never went idle") do return
 	testing.expect_value(t, before, 0)
 	time.sleep(200 * time.Millisecond)
@@ -317,29 +458,29 @@ test_idle_threads_sleep :: proc(t: ^testing.T) {
 	testing.expect_value(t, after, before)
 
 	tr: Trace
-	run(&p, len(tr.visits), trace, &tr)
-	before, ok = settle(&p)
-	if !testing.expect(t, ok, "the threads never went idle after a map") do return
+	lanes(&p, 64, trace_lane, &tr)
+	before, ok = settle_idle(&p)
+	if !testing.expect(t, ok, "the threads never went idle after a wide task") do return
 	time.sleep(200 * time.Millisecond)
 	after, _ = idle_wakes(&p)
 	testing.expect_value(t, after, before)
 }
 
-// A map run from inside a job whose stop flag is set claims no chunks and
-// returns stopped, with threads or none; and once a range sets the flag, the
-// map claims no more chunks, the ranges already running finish whole, and a
-// map their ranges run sees the flag.
+// A wide task inside a job whose stop flag is set claims no lanes; setting the
+// flag mid-task stops unclaimed lanes; external stop is observed by stopped()
+// inside a running lane.
 @(test)
-test_stopped_job_map :: proc(t: ^testing.T) {
+test_stopped_job_lanes :: proc(t: ^testing.T) {
 	Stopped :: struct {
-		p:       ^Pool,
-		stop:    bool,
-		stopped: bool,
-		tr:      Trace,
+		p:          ^Pool,
+		stop:       bool,
+		saw_stopped: bool,
+		tr:         Trace,
 	}
 	at_once :: proc(data: rawptr) {
 		s := (^Stopped)(data)
-		s.stopped = run(s.p, len(s.tr.visits), trace, &s.tr)
+		s.saw_stopped = stopped()
+		lanes(s.p, 64, trace_lane, &s.tr)
 	}
 	for threads in ([]int{0, 3}) {
 		p: Pool
@@ -348,54 +489,185 @@ test_stopped_job_map :: proc(t: ^testing.T) {
 		job := Job{procedure = at_once, data = &s, stop = &s.stop}
 		spawn(&p, &job, .Low)
 		join(&job)
-		testing.expect(t, s.stopped, "a stopped job's map didn't return stopped")
-		testing.expect(t, slice.all_of(s.tr.visits[:], 0), "a stopped job's map claimed a chunk")
+		testing.expect(t, s.saw_stopped, "stopped() didn't report true inside a stopped job")
+		testing.expect(t, slice.all_of(s.tr.visits[:], 0), "a stopped job's task started a lane")
 		pool_destroy(&p)
 	}
 
-	Midway :: struct {
-		p:       ^Pool,
-		stop:    bool,
-		stopped: bool,
-		visits:  [64]i32,
-		nested:  [64]i32,
+	// With all Low workers occupied, join runs the job on the calling thread,
+	// lane 0 sets stop deterministically, and remaining lanes don't start.
+	{
+		p: Pool
+		if !testing.expect(t, pool_init(&p, 3)) do return
+		defer pool_destroy(&p)
+		low := len(p.sets[.Low].threads)
+		gate: Gate
+		blockers := make([]Job, low)
+		defer delete(blockers)
+		for &b in blockers {
+			b = {procedure = block, data = &gate}
+			spawn(&p, &b, .Low)
+		}
+		defer for &b in blockers do join(&b)
+		defer sync.atomic_store(&gate.open, 1)
+		if !testing.expect(t, reaches(&gate.started, low), "the blockers never started") do return
+
+		Midway :: struct {
+			p:           ^Pool,
+			stop:        bool,
+			before_stop: bool,
+			after_stop:  bool,
+			nested_ran:  i32,
+			ran_lanes:   i32,
+		}
+		m := Midway{p = &p}
+		job := Job{
+			procedure = proc(data: rawptr) {
+				m := (^Midway)(data)
+				lanes(m.p, 64, proc(data: rawptr, lane, n_lanes: int) {
+					m := (^Midway)(data)
+					sync.atomic_add(&m.ran_lanes, 1)
+					m.before_stop = !stopped()
+					sync.atomic_store(&m.stop, true)
+					m.after_stop = stopped()
+					lanes(m.p, 8, proc(data: rawptr, lane, n_lanes: int) {
+						sync.atomic_add((^i32)(data), 1)
+					}, &m.nested_ran)
+				}, m)
+			},
+			data = &m,
+			stop = &m.stop,
+		}
+		spawn(&p, &job, .Low)
+		join(&job)
+		testing.expect(t, m.before_stop)
+		testing.expect(t, m.after_stop)
+		testing.expect_value(t, m.nested_ran, 0)
+		testing.expect_value(t, m.ran_lanes, 1)
 	}
-	// The first range sets the flag, and the others claimed before it wait
-	// for it, so few run; each runs a map of its own, which returns stopped.
-	slow :: proc(data: rawptr, first, end: int) {
-		m := (^Midway)(data)
-		if first == 0 do sync.atomic_store(&m.stop, true)
-		for !sync.atomic_load(&m.stop) do time.sleep(100 * time.Microsecond)
-		for i in first ..< end {
-			sync.atomic_add(&m.visits[i], 1)
-			Nested :: struct {
-				n: ^i32,
+
+	// External stop reaches stopped() inside a running lane's claiming loop.
+	p2: Pool
+	if !testing.expect(t, pool_init(&p2, 2)) do return
+	defer pool_destroy(&p2)
+	Ext_Stop :: struct {
+		p:           ^Pool,
+		stop:        bool,
+		started:     int,
+		saw_stopped: i32,
+	}
+	es := Ext_Stop{p = &p2}
+	ejob := Job{
+		procedure = proc(data: rawptr) {
+			es := (^Ext_Stop)(data)
+			lanes(es.p, 2, proc(data: rawptr, lane, n_lanes: int) {
+				es := (^Ext_Stop)(data)
+				sync.atomic_add(&es.started, 1)
+				for !stopped() do time.sleep(time.Millisecond)
+				sync.atomic_add(&es.saw_stopped, 1)
+			}, es)
+		},
+		data = &es,
+		stop = &es.stop,
+	}
+	spawn(&p2, &ejob, .Low)
+	if !testing.expect(t, reaches(&es.started, 2), "external-stop lanes never started") do return
+	sync.atomic_store(&es.stop, true)
+	join(&ejob)
+	testing.expect_value(t, sync.atomic_load(&es.saw_stopped), i32(2))
+}
+
+// A nil pool behaves like a pool with no threads: lane_count(nil) == 1 and
+// lanes(nil, ...) runs lane 0 of 1 on the calling thread while respecting stop.
+@(test)
+test_lanes_nil_pool :: proc(t: ^testing.T) {
+	testing.expect_value(t, lane_count(nil), 1)
+
+	tr0: Trace
+	lanes(nil, 0, trace_lane, &tr0)
+	testing.expect(t, slice.all_of(tr0.visits[:], 0))
+
+	for count in ([]int{1, 64}) {
+		tr: Trace
+		lanes(nil, count, trace_lane, &tr)
+		testing.expect_value(t, tr.bad, 0)
+		testing.expect_value(t, tr.visits[0], 1)
+		testing.expect_value(t, tr.lanes[0], 1)
+		testing.expect_value(t, tr.thread[0], sync.current_thread_id())
+		testing.expect(t, slice.all_of(tr.visits[1:], 0))
+	}
+
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 1)) do return
+	defer pool_destroy(&p)
+	Stopped_Nil :: struct {
+		stop:        bool,
+		saw_stopped: bool,
+		tr:          Trace,
+	}
+	sn := Stopped_Nil{stop = true}
+	job := Job{
+		procedure = proc(data: rawptr) {
+			s := (^Stopped_Nil)(data)
+			s.saw_stopped = stopped()
+			lanes(nil, 8, trace_lane, &s.tr)
+		},
+		data = &sn,
+		stop = &sn.stop,
+	}
+	spawn(&p, &job, .Low)
+	join(&job)
+	testing.expect(t, sn.saw_stopped)
+	testing.expect(t, slice.all_of(sn.tr.visits[:], 0))
+}
+
+// lane_range covers 0 ..< count cleanly and uneven per-item claiming visits
+// every item once using lock-free per-lane scratch.
+@(test)
+test_lanes_claiming_and_range :: proc(t: ^testing.T) {
+	for count in ([]int{0, 1, 2, 7, 100}) {
+		for n_lanes in ([]int{1, 3, 4, 8}) {
+			covered := 0
+			for l in 0 ..< n_lanes {
+				first, end := lane_range(count, l, n_lanes)
+				testing.expect(t, first == covered, "lane_range gap or overlap")
+				testing.expect(t, first >= 0 && first <= end && end <= count)
+				covered = end
 			}
-			one :: proc(data: rawptr, first, end: int) {sync.atomic_add((^Nested)(data).n, 1)}
-			if !run(m.p, 2, one, &Nested{&m.nested[i]}) do sync.atomic_add(&m.nested[i], 100)
+			testing.expect_value(t, covered, count)
 		}
 	}
-	midway :: proc(data: rawptr) {
-		m := (^Midway)(data)
-		m.stopped = run(m.p, len(m.visits), slow, m)
-	}
+
 	p: Pool
 	if !testing.expect(t, pool_init(&p, 3)) do return
 	defer pool_destroy(&p)
-	m := Midway{p = &p}
-	job := Job{procedure = midway, data = &m, stop = &m.stop}
-	spawn(&p, &job, .Low)
-	join(&job)
-	testing.expect(t, m.stopped, "a map whose range set the stop flag didn't return stopped")
-	ran := 0
-	for v in m.visits do ran += int(v)
-	testing.expectf(t, ran > 0 && ran < len(m.visits), "%d of %d indices ran after the first range set the stop flag", ran, len(m.visits))
-	// The chunks are 4 indices each: a chunk that ran, ran whole.
-	for c in 0 ..< len(m.visits) / 4 {
-		chunk := m.visits[c * 4:][:4]
-		testing.expect(t, slice.all_of(chunk, 0) || slice.all_of(chunk, 1), "a chunk ran in part")
+	ITEMS :: 256
+	Claim :: struct {
+		next:     int,
+		visits:   [ITEMS]i32,
+		scratch:  [16]int,
+		saw_stop: i32,
 	}
-	testing.expect(t, slice.all_of(m.nested[:], 0), "a map run from a stopped job's range claimed a chunk")
+	cl: Claim
+	n := lane_count(&p)
+	testing.expect(t, n <= len(cl.scratch))
+	lanes(&p, ITEMS, proc(data: rawptr, lane, n_lanes: int) {
+		cl := (^Claim)(data)
+		for !stopped() {
+			i := sync.atomic_add(&cl.next, 1)
+			if i >= ITEMS do return
+			spins := i % 17 == 0 ? 5000 : 10
+			for _ in 0 ..< spins do sync.cpu_relax()
+			sync.atomic_add(&cl.visits[i], 1)
+			cl.scratch[lane] += 1
+		}
+		sync.atomic_add(&cl.saw_stop, 1)
+	}, &cl)
+	testing.expect_value(t, cl.saw_stop, 0)
+	testing.expect(t, slice.all_of(cl.visits[:], 1), "per-item claiming missed or repeated an item")
+	total := 0
+	for l in 0 ..< n do total += cl.scratch[l]
+	testing.expect_value(t, total, ITEMS)
 }
 
 // A thread's temp allocator is freed down to its first block once the thread

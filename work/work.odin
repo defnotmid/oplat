@@ -1,12 +1,12 @@
-// One pool of worker threads for an app and the libraries it runs: maps over
-// ranges, which the calling thread helps with, and jobs that run on their own.
+// One pool of worker threads for an app and the libraries it runs: wide
+// tasks divided into lanes, which the calling thread helps with, and jobs that
+// run on their own.
 //
 // The pool has two sets of threads, High and Low, each thread's OS priority
 // set once when it starts. Frame work and work the user waits to see run
-// High; prefetch and export run Low, which the OS preempts mid-chunk when
-// High work arrives. (A thread can't switch class per chunk instead: on
-// Linux, without privileges, it can lower its own priority but never raise
-// it again.)
+// High; prefetch and export run Low, which the OS preempts when High work
+// arrives. (A thread can't switch class per task instead: on Linux, without
+// privileges, it can lower its own priority but never raise it again.)
 //
 // The sets are sized from the CPU, for a quick frame over a quick export.
 // High has a thread for each logical CPU but the caller's. Low has one for
@@ -14,10 +14,10 @@
 // the OS runs low-priority work anyway, and otherwise one for each physical
 // core but the caller's, so High work starts on cores Low work doesn't hold.
 //
-// Priority comes from the calling thread: a map from a thread outside the
-// pool runs High, and a map from inside a job runs at the job's priority.
-// Only spawn names a priority. A job's stop flag reaches its maps the same
-// way: once it is set they claim no more chunks.
+// Priority comes from the calling thread: a wide task from a thread outside
+// the pool runs High, and one from inside a job runs at the job's priority.
+// Only spawn names a priority. A job's stop flag reaches its wide tasks the
+// same way: once it is set they claim no more lanes, and stopped() reports it.
 package work
 
 import "base:runtime"
@@ -32,15 +32,19 @@ Priority :: enum u8 {
 	Low,
 }
 
-// Called over a range first ..< end of a map. It may run long, or spin until
-// another range gets far enough: each range runs to its end on a thread of
-// its own.
+// Called once for each lane in 0 ..< lanes of a wide task. Lane indices are
+// unique within one `lanes` call: two calls running at once each have a
+// lane 0, so a scratch table indexed by lane belongs to one call at a time.
+// Each lane runs to its end on whichever thread claims it. A lane may wait on
+// items another lane has already claimed (claim in order from one counter),
+// but never on another lane by index: lanes not taken by free threads run one
+// after another on the caller, so waiting on a later lane deadlocks.
 //
-// Each thread has its own context.temp_allocator, which a range may scope
-// with runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD() for its scratch, nested
-// maps included. The pool frees a thread's temp allocator down to its first
+// Each thread has its own context.temp_allocator, which a lane may scope with
+// runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD() for its scratch, nested wide
+// tasks included. The pool frees a thread's temp allocator down to its first
 // block whenever the thread goes idle.
-Range_Proc :: #type proc(data: rawptr, first, end: int)
+Lane_Proc :: #type proc(data: rawptr, lane, lanes: int)
 
 // Made by the app and passed by pointer. It must not move after pool_init,
 // as its threads point into it.
@@ -49,21 +53,15 @@ Pool :: struct {
 	allocator: runtime.Allocator,
 }
 
-// A map is cut into about this many chunks per thread of its set, its caller
-// included, so a slow chunk leaves the rest to the others while each still
-// amortizes its own setup.
-@(private)
-CHUNKS_PER_THREAD :: 4
-
 @(private)
 Set :: struct {
 	mutex:    sync.Mutex,
-	// Idle workers wait here for a map or a job.
+	// Idle workers wait here for a wide task or a job.
 	work:     sync.Cond,
-	// A map's caller waits here for its workers to leave, a job's joiner for
-	// it to finish.
+	// A wide task's caller waits here for its workers to leave, a job's joiner
+	// for it to finish.
 	done:     sync.Cond,
-	// Open maps, oldest first, and queued jobs, oldest first.
+	// Open wide tasks, oldest first, and queued jobs, oldest first.
 	maps:     List(Map),
 	jobs:     List(Job),
 	idle:     int,
@@ -77,15 +75,14 @@ Set :: struct {
 
 @(private)
 Map :: struct {
-	task:    Range_Proc,
+	task:    Lane_Proc,
 	data:    rawptr,
-	count:   int,
-	chunks:  int,
-	// The stop flag of the job the map was run from, or nil.
+	lanes:   int,
+	// The stop flag of the job the wide task was started from, or nil.
 	stop:    ^bool,
-	// The next chunk to claim, atomic; past the last once all are claimed.
+	// The next lane to claim, atomic; past the last once all are claimed.
 	next:    int,
-	// Workers in the map, and whether its caller waits for them to leave
+	// Workers in the task, and whether its caller waits for them to leave
 	// (both under the set's mutex).
 	workers: int,
 	waiting: bool,
@@ -99,9 +96,9 @@ Map :: struct {
 Job :: struct {
 	procedure: proc(data: rawptr),
 	data:      rawptr,
-	// Optional. Once set (atomically), maps run from inside the job, and
-	// from inside their ranges, claim no more chunks and return true; ranges
-	// already running finish. The job's own code reads it too.
+	// Optional. Once set (atomically), wide tasks started from inside the job
+	// claim no more lanes, and stopped() returns true; lanes already running
+	// finish. The job's own code reads it too.
 	stop:      ^bool,
 	// The rest is the pool's.
 	set:       ^Set,
@@ -133,14 +130,14 @@ current: Priority
 current_stop: ^bool
 
 // One thread fewer than the logical cores, for the caller that helps with its
-// own maps.
+// own wide tasks.
 default_threads :: proc() -> int {
 	return max(os.get_processor_core_count() - 1, 0)
 }
 
 // Starts `threads` High threads, and Low threads as the CPU calls for (see
-// the package doc), at least one and at most `threads`. With none, maps and
-// jobs run on the calling thread. False, with nothing started, if the OS
+// the package doc), at least one and at most `threads`. With none, wide tasks
+// and jobs run on the calling thread. False, with nothing started, if the OS
 // made too few.
 pool_init :: proc(p: ^Pool, threads: int, allocator := context.allocator) -> bool {
 	assert(threads >= 0)
@@ -170,12 +167,12 @@ low_threads :: proc(threads: int) -> int {
 	return clamp(efficiency > 0 ? efficiency : physical - 1, min(threads, 1), threads)
 }
 
-// Stops the threads once the jobs they run return. No map may be open and no
-// job queued.
+// Stops the threads once the jobs they run return. No wide task may be open
+// and no job queued.
 pool_destroy :: proc(p: ^Pool) {
 	for &s in p.sets {
 		sync.lock(&s.mutex)
-		assert(s.maps.head == nil, "a map is open while its pool is destroyed")
+		assert(s.maps.head == nil, "a wide task is open while its pool is destroyed")
 		assert(s.jobs.head == nil, "a job is queued while its pool is destroyed")
 		s.stopping = true
 		sync.unlock(&s.mutex)
@@ -191,29 +188,56 @@ pool_destroy :: proc(p: ^Pool) {
 	p^ = {}
 }
 
-// Calls task over non-empty, disjoint, contiguous ranges covering
-// 0 ..< count, on the calling thread and on its priority's threads, and
-// returns when all have finished. Any thread may run maps at once, and a
-// range may run maps of its own: the caller runs its own map's chunks until
-// none are left, so a map finishes even when every worker is busy.
+// Returns the lanes a call from this thread can use: the calling thread's set
+// (High outside the pool, the job's priority inside a job, the task's set
+// inside a lane) plus the caller; 1 when `p` is nil or the set has no threads.
+// Because `low_threads` clamps Low to at most High, a scratch table sized from
+// outside the pool covers calls from either set.
+lane_count :: proc(p: ^Pool) -> int {
+	if p == nil do return 1
+	return len(p.sets[current].threads) + 1
+}
+
+// Returns the even contiguous subrange `first ..< end` of `0 ..< count` for
+// `lane` of `lanes`.
+lane_range :: proc(count, lane, lanes: int) -> (first, end: int) {
+	if count <= 0 || lanes <= 0 do return 0, 0
+	base, extra := count / lanes, count % lanes
+	first = lane * base + min(lane, extra)
+	end = first + base + (lane < extra ? 1 : 0)
+	return
+}
+
+// Whether the stop flag of the job running on this thread is set, for a lane
+// task's own item-claiming loop or checking after `lanes` returns.
+stopped :: proc() -> bool {
+	return is_stopped(current_stop)
+}
+
+// Calls `task(data, lane, n)` once for each lane in `0 ..< n`, where
+// `n = min(count, lane_count(p))`, on the calling thread and on whichever
+// threads of its priority are free, and returns once every lane has returned.
+// `count <= 0` does nothing; `p == nil`, zero workers, or `count == 1` runs
+// `task(data, 0, 1)` on the caller and wakes nobody. Any thread may start
+// wide tasks at once, and a lane may nest wide tasks of its own: the caller
+// claims its own task's lanes until none are left, so a task completes even
+// when every worker is busy.
 //
-// Run from inside a job whose stop flag is set, it claims no more chunks and
-// returns true once the ranges already running finish: what the ranges
-// write is then incomplete.
-run :: proc(p: ^Pool, count: int, task: Range_Proc, data: rawptr) -> (stopped: bool) {
-	if count <= 0 do return false
-	s := &p.sets[current]
-	if len(s.threads) == 0 || count == 1 {
-		if is_stopped(current_stop) do return true
-		task(data, 0, count)
-		return false
+// Run from inside a job whose stop flag is set, lanes not yet started don't run.
+lanes :: proc(p: ^Pool, count: int, task: Lane_Proc, data: rawptr) {
+	if count <= 0 do return
+	if p == nil || len(p.sets[current].threads) == 0 || count == 1 {
+		if !is_stopped(current_stop) do task(data, 0, 1)
+		return
 	}
-	m := Map{task = task, data = data, count = count, chunks = min(count, CHUNKS_PER_THREAD * (len(s.threads) + 1)), stop = current_stop}
+	s := &p.sets[current]
+	n := min(count, len(s.threads) + 1)
+	m := Map{task = task, data = data, lanes = n, stop = current_stop}
 	sync.lock(&s.mutex)
-	// The map lives on this stack: it leaves the list below, before run
+	// The map lives on this stack: it leaves the list below, before lanes
 	// returns.
 	push(&s.maps, (^Map)(rawptr(&m)))
-	wake := min(m.chunks - 1, s.idle)
+	wake := min(n - 1, s.idle)
 	sync.unlock(&s.mutex)
 	for _ in 0 ..< wake do sync.cond_signal(&s.work)
 
@@ -227,9 +251,6 @@ run :: proc(p: ^Pool, count: int, task: Range_Proc, data: rawptr) -> (stopped: b
 	m.waiting = true
 	for m.workers > 0 do sync.cond_wait(&s.done, &s.mutex)
 	sync.unlock(&s.mutex)
-	// Every claim that found a chunk ran it, and only a stop leaves one
-	// unclaimed.
-	return sync.atomic_load(&m.next) < m.chunks
 }
 
 // Queues the job on the priority's threads, or runs it here when that set has
@@ -290,19 +311,17 @@ run_job :: proc(job: ^Job, priority: Priority) {
 	sync.atomic_store_explicit(&job.state, .Done, .Release)
 }
 
-// Runs the map's chunks until none are left or its stop flag is set, with
-// that flag as this thread's for maps the ranges run.
+// Runs the task's lanes until none are left or its stop flag is set, with
+// that flag as this thread's for nested wide tasks.
 @(private)
 drain :: proc(m: ^Map) {
 	was_stop := current_stop
 	current_stop = m.stop
 	defer current_stop = was_stop
-	base, extra := m.count / m.chunks, m.count % m.chunks
 	for !is_stopped(m.stop) {
-		i := sync.atomic_add(&m.next, 1)
-		if i >= m.chunks do return
-		first := i * base + min(i, extra)
-		m.task(m.data, first, first + base + (i < extra ? 1 : 0))
+		lane := sync.atomic_add(&m.next, 1)
+		if lane >= m.lanes do return
+		m.task(m.data, lane, m.lanes)
 	}
 }
 
@@ -347,11 +366,11 @@ worker :: proc(s: ^Set) {
 	sync.unlock(&s.mutex)
 }
 
-// The oldest open map with chunks left to claim.
+// The oldest open wide task with lanes left to claim.
 @(private)
 open_map :: proc(s: ^Set) -> ^Map {
 	for m := s.maps.head; m != nil; m = m.link {
-		if sync.atomic_load(&m.next) < m.chunks do return m
+		if sync.atomic_load(&m.next) < m.lanes do return m
 	}
 	return nil
 }
