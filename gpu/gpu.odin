@@ -1390,9 +1390,19 @@ acquire :: proc(r: ^Recorder, s: Surface, width, height: u32) -> (Texture, bool)
 	return row.texture, true
 }
 
-// Waits until `t` is done, or the timeout passes; false on timeout.
+// Waits until `t` is done, or the timeout passes; false on timeout, and
+// false at once on a lost device, whose work is never done.
 wait :: proc(d: ^Device, t: Timeline, timeout: Maybe(time.Duration) = nil) -> bool {
-	return t == 0 || _wait(d, u64(t), wait_ns(timeout))
+	return t == 0 || (!_lost(d) && _wait(d, u64(t), wait_ns(timeout)) && !_lost(d))
+}
+
+// Whether the device has failed: the GPU faulted or hung on submitted work
+// (Metal runs none of that queue's work after), or the driver lost the
+// device (Vulkan). No point submitted is done from then on, so wait and done
+// return false, and a wait that was blocked returns. Destroy the device;
+// what it made can't be used.
+lost :: proc(d: ^Device) -> bool {
+	return _lost(d)
 }
 
 // A wait as the backends' own calls take it: nanoseconds, and the largest
@@ -1404,7 +1414,7 @@ wait_ns :: proc(timeout: Maybe(time.Duration)) -> u64 {
 }
 
 done :: proc(d: ^Device, t: Timeline) -> bool {
-	return t == 0 || _completed(d) >= u64(t)
+	return t == 0 || (!_lost(d) && _completed(d) >= u64(t))
 }
 
 texture_size :: proc(d: ^Device, t: Texture) -> (width, height: u32) {

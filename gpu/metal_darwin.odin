@@ -47,6 +47,8 @@ Device_Backend :: struct {
 	mtl:          ^MTL.Device,
 	queue:        ^MTL.CommandQueue,
 	event:        ^MTL.SharedEvent,
+	// Every command buffer's completed handler, which notes one that failed.
+	completed:    ^Completed,
 	residency:    ^MTL.ResidencySet,
 	ids:          ^MTL.Buffer, // an MTLResourceID per texture slot
 	tables:       ^MTL.Buffer, // the Tables header: ten pointers to ids
@@ -218,6 +220,55 @@ presented_descriptor := Block_Descriptor {
 	size = size_of(Presented),
 }
 
+// The block every command buffer calls when it completes. One that ended
+// in an error (a GPU fault or hang) never signals its point, and Metal runs
+// none of the queue's work after it: the block marks the device lost and
+// raises the event past every point, so whoever waits on one returns. It
+// holds the event itself, as a command buffer can complete after the device
+// is destroyed.
+@(private)
+Completed :: struct {
+	isa:        ^intrinsics.objc_class,
+	flags:      i32,
+	reserved:   i32,
+	invoke:     proc "c" (self: ^Completed, cmd: ^MTL.CommandBuffer),
+	descriptor: ^Completed_Descriptor,
+	event:      ^MTL.SharedEvent,
+	lost:       bool, // atomic
+}
+
+@(private)
+Completed_Descriptor :: struct {
+	reserved, size: uint,
+	copy:           proc "c" (dst, src: ^Completed),
+	dispose:        proc "c" (block: ^Completed),
+}
+
+// The block has copy and dispose helpers (BLOCK_HAS_COPY_DISPOSE).
+@(private = "file")
+BLOCK_HAS_HELPERS :: i32(1 << 25)
+
+@(private = "file")
+completed_descriptor := Completed_Descriptor {
+	size = size_of(Completed),
+	copy = proc "c" (dst, src: ^Completed) {
+		dst.event->retain()
+	},
+	dispose = proc "c" (block: ^Completed) {
+		block.event->release()
+	},
+}
+
+@(private)
+completed_fail :: proc "c" (self: ^Completed) {
+	intrinsics.atomic_store(&self.lost, true)
+	self.event->setSignaledValue(max(u64))
+}
+
+_lost :: proc(d: ^Device) -> bool {
+	return d.completed != nil && intrinsics.atomic_load(&d.completed.lost)
+}
+
 _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
 	pool := NS.scoped_autoreleasepool()
 	_ = pool
@@ -242,6 +293,17 @@ _device_init :: proc(d: ^Device, desc: Device_Desc) -> Error {
 	d.queue = d.mtl->newCommandQueue()
 	d.queue->addResidencySet(d.residency)
 	d.event = d.mtl->newSharedEvent()
+	stack := Completed {
+		isa = &NS._NSConcreteStackBlock,
+		flags = BLOCK_HAS_HELPERS,
+		invoke = proc "c" (self: ^Completed, cmd: ^MTL.CommandBuffer) {
+			if cmd->status() == .Error do completed_fail(self)
+		},
+		descriptor = &completed_descriptor,
+		event = d.event,
+	}
+	d.completed = (^Completed)(intrinsics.objc_send(^NS.Object, (^NS.Object)(&stack), "copy"))
+	if d.completed == nil do return .Out_Of_Memory
 	d.present_wait = true
 	// Timestamps at a pass's stage boundaries, after Apple's "Converting GPU
 	// timestamps into CPU time": the CPU's clock counts nanoseconds, and
@@ -346,6 +408,7 @@ _device_destroy :: proc(d: ^Device) {
 	if d.timestamps != nil do d.timestamps->release()
 	for t in d.tails do t.fence->release()
 	delete(d.tails)
+	if d.completed != nil do (^NS.Object)(d.completed)->release()
 	if d.event != nil do d.event->release()
 	if d.queue != nil do d.queue->release()
 	if d.residency != nil do d.residency->release()
@@ -918,6 +981,7 @@ _submit :: proc(r: ^Recorder, point: u64) {
 		MTL.CommandBuffer_presentDrawable_(r.cmd, row.drawable)
 	}
 	r.cmd->encodeSignalEvent((^MTL.Event)(d.event), point)
+	r.cmd->addCompletedHandler((MTL.CommandBufferHandler)(d.completed))
 	r.cmd->commit()
 	r.cmd->release()
 	r.cmd = nil

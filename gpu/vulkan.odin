@@ -42,6 +42,8 @@ Device_Backend :: struct {
 	queue:        vk.Queue,
 	family:       u32,
 	semaphore:    vk.Semaphore,
+	// The driver reported the device lost (atomic).
+	lost:         bool,
 	layout:       vk.PipelineLayout,
 	// The shaders' tables (GPU_LAYOUT.md): set 0, its textures at binding 0,
 	// its storage images at binding 1 and its samplers at binding 2.
@@ -1533,6 +1535,11 @@ _submit :: proc(r: ^Recorder, point: u64) {
 		pSignalSemaphoreInfos    = &signals[0],
 	}
 	err := check(vk.QueueSubmit2(d.queue, 1, &si, 0))
+	// A lost device takes no work: the point is never done (see `lost`).
+	if err == .Device_Lost {
+		intrinsics.atomic_store(&d.lost, true)
+		return
+	}
 	assert(err == .None, "vkQueueSubmit2 failed")
 	if n == 0 do return
 	results: [MAX_ACQUIRED]vk.Result
@@ -1579,13 +1586,21 @@ _wait :: proc(d: ^Device, point: u64, timeout_ns: u64) -> bool {
 		pSemaphores    = &d.semaphore,
 		pValues        = &value,
 	}
-	return vk.WaitSemaphores(d.vk_device, &wi, timeout_ns) == .SUCCESS
+	res := vk.WaitSemaphores(d.vk_device, &wi, timeout_ns)
+	if res == .ERROR_DEVICE_LOST do intrinsics.atomic_store(&d.lost, true)
+	return res == .SUCCESS
 }
 
 _completed :: proc(d: ^Device) -> u64 {
 	value: u64
-	vk.GetSemaphoreCounterValue(d.vk_device, d.semaphore, &value)
+	if vk.GetSemaphoreCounterValue(d.vk_device, d.semaphore, &value) == .ERROR_DEVICE_LOST {
+		intrinsics.atomic_store(&d.lost, true)
+	}
 	return value
+}
+
+_lost :: proc(d: ^Device) -> bool {
+	return intrinsics.atomic_load(&d.lost)
 }
 
 // A surface image's layout change, ordered after `src` and before `dst`.

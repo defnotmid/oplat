@@ -1,6 +1,8 @@
 package gpu
 
+import "base:intrinsics"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 // A recorder that waits for one submit's tail fence, and then, after
@@ -131,4 +133,43 @@ test_metal_compute_barrier_ends_encoder :: proc(t: ^testing.T) {
 	dispatch(&r, fill, &push, W / 8 + 1, H / 8 + 1)
 	testing.expect(t, wait(&d, submit(&r), 10 * time.Second), "wait timed out")
 	testing.expect(t, wait(&d, first, 10 * time.Second), "wait timed out")
+}
+
+// A command buffer that fails never signals its point: the device is lost
+// from then on, a wait blocked on any point returns false, and nothing
+// submitted is done.
+@(test)
+test_metal_failed_submit_loses_device :: proc(t: ^testing.T) {
+	d: Device
+	if !testing.expect_value(t, device_init(&d, {debug = true}), Error.None) do return
+	defer device_destroy(&d)
+	testing.expect(t, !lost(&d))
+
+	Waiter :: struct {
+		d:        ^Device,
+		returned: bool, // atomic
+		result:   bool,
+	}
+	w := Waiter{d = &d}
+	th := thread.create_and_start_with_poly_data(&w, proc(w: ^Waiter) {
+		// A point nothing has submitted: only a lost device ends this wait.
+		w.result = wait(w.d, Timeline(w.d.timeline + 100))
+		intrinsics.atomic_store(&w.returned, true)
+	})
+	time.sleep(20 * time.Millisecond)
+	testing.expect(t, !intrinsics.atomic_load(&w.returned))
+
+	completed_fail(d.completed)
+	for _ in 0 ..< 5_000 {
+		if intrinsics.atomic_load(&w.returned) do break
+		time.sleep(time.Millisecond)
+	}
+	testing.expect(t, intrinsics.atomic_load(&w.returned), "a wait stayed blocked on a lost device")
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect(t, !w.result)
+	testing.expect(t, lost(&d))
+	testing.expect(t, !done(&d, Timeline(1)))
+	testing.expect(t, !wait(&d, Timeline(1), time.Duration(0)))
+	testing.expect(t, done(&d, 0))
 }
