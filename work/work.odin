@@ -188,14 +188,14 @@ pool_destroy :: proc(p: ^Pool) {
 	p^ = {}
 }
 
-// Returns the lanes a call from this thread can use: the calling thread's set
-// (High outside the pool, the job's priority inside a job, the task's set
-// inside a lane) plus the caller; 1 when `p` is nil or the set has no threads.
-// Because `low_threads` clamps Low to at most High, a scratch table sized from
-// outside the pool covers calls from either set.
+// Returns the most lanes a wide task on this pool runs, whatever thread asks:
+// its High threads plus the caller, and 1 when `p` is nil or has no threads.
+// A scratch table of that many rows covers every call. A call from a Low job
+// may run fewer, as Low has at most as many threads as High; its task sees
+// how many as `lanes`.
 lane_count :: proc(p: ^Pool) -> int {
 	if p == nil do return 1
-	return len(p.sets[current].threads) + 1
+	return len(p.sets[.High].threads) + 1
 }
 
 // Returns the even contiguous subrange `first ..< end` of `0 ..< count` for
@@ -214,10 +214,11 @@ stopped :: proc() -> bool {
 	return is_stopped(current_stop)
 }
 
-// Calls `task(data, lane, n)` once for each lane in `0 ..< n`, where
-// `n = min(count, lane_count(p))`, on the calling thread and on whichever
-// threads of its priority are free, and returns once every lane has returned.
-// `count <= 0` does nothing; `p == nil`, zero workers, or `count == 1` runs
+// Calls `task(data, lane, n)` once for each lane in `0 ..< n`, on the calling
+// thread and on whichever threads of its priority are free, and returns once
+// every lane has returned. `n` is `count`, at most the calling thread's set
+// plus the caller: High outside the pool, the job's set inside a job, so never
+// more than `lane_count(p)`. `count <= 0` does nothing; `p == nil`, zero workers, or `count == 1` runs
 // `task(data, 0, 1)` on the caller and wakes nobody. Any thread may start
 // wide tasks at once, and a lane may nest wide tasks of its own: the caller
 // claims its own task's lanes until none are left, so a task completes even
@@ -366,11 +367,13 @@ worker :: proc(s: ^Set) {
 	sync.unlock(&s.mutex)
 }
 
-// The oldest open wide task with lanes left to claim.
+// The oldest open wide task with lanes left to claim and no stop set. A stopped
+// task stays open until its caller's lane returns; skipping it lets a worker
+// take other work instead of retaking it in a loop.
 @(private)
 open_map :: proc(s: ^Set) -> ^Map {
 	for m := s.maps.head; m != nil; m = m.link {
-		if sync.atomic_load(&m.next) < m.lanes do return m
+		if sync.atomic_load(&m.next) < m.lanes && !is_stopped(m.stop) do return m
 	}
 	return nil
 }

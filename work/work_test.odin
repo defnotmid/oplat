@@ -136,8 +136,9 @@ test_lanes_exclusive :: proc(t: ^testing.T) {
 	}
 }
 
-// lane_count and priority match the calling set: High outside the pool, Low
-// inside a Low job (<= High), and 1 with no threads.
+// lane_count is the pool's High threads plus the caller from any thread, and 1
+// with no threads; a Low job's wide task runs at Low on at most Low's threads
+// plus its caller, which its task sees as `lanes`.
 @(test)
 test_lanes_count_and_priority :: proc(t: ^testing.T) {
 	p0: Pool
@@ -175,10 +176,13 @@ test_lanes_count_and_priority :: proc(t: ^testing.T) {
 	}
 	spawn(&p, &job, .Low)
 	join(&job)
-	testing.expect_value(t, lp.count, low_count)
+	testing.expect_value(t, lp.count, high_count)
 	for i in 0 ..< low_count {
+		testing.expect_value(t, lp.tr.visits[i], 1)
+		testing.expect_value(t, lp.tr.lanes[i], low_count)
 		testing.expect_value(t, lp.tr.priority[i], Priority.Low)
 	}
+	testing.expect_value(t, lp.tr.visits[low_count], 0)
 }
 
 // count == 1 runs lane 0 on the caller and wakes no worker.
@@ -361,7 +365,7 @@ test_low_job_lanes_with_busy_workers :: proc(t: ^testing.T) {
 	export :: proc(data: rawptr) {
 		e := (^Export)(data)
 		e.thread = sync.current_thread_id()
-		e.n = lane_count(e.p)
+		e.n = len(e.p.sets[.Low].threads) + 1
 		lanes(e.p, 64, trace_lane, &e.tr)
 	}
 	e := Export{p = &p}
@@ -407,7 +411,7 @@ test_join_runs_queued_job :: proc(t: ^testing.T) {
 	}
 	inner :: proc(data: rawptr) {
 		i := (^Inner)(data)
-		i.n = lane_count(i.p)
+		i.n = len(i.p.sets[.Low].threads) + 1
 		lanes(i.p, 64, trace_lane, &i.tr)
 	}
 	in_job := Inner{p = &p}
@@ -575,6 +579,62 @@ test_stopped_job_lanes :: proc(t: ^testing.T) {
 	sync.atomic_store(&es.stop, true)
 	join(&ejob)
 	testing.expect_value(t, sync.atomic_load(&es.saw_stopped), i32(2))
+}
+
+// A wide task whose job stops stays open until its caller's lane returns. A
+// free worker skips it and takes the set's next job, rather than retaking the
+// stopped task in a loop until it closes.
+@(test)
+test_stopped_lanes_free_workers :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 3)) do return
+	defer pool_destroy(&p)
+	// The stopped job's thread and one free Low worker; the rest are blocked.
+	low := len(p.sets[.Low].threads)
+	if low < 2 do return
+	gate: Gate
+	blockers := make([]Job, low - 2)
+	defer delete(blockers)
+	for &b in blockers {
+		b = {procedure = block, data = &gate}
+		spawn(&p, &b, .Low)
+	}
+	defer for &b in blockers do join(&b)
+	defer sync.atomic_store(&gate.open, 1)
+	if !testing.expect(t, reaches(&gate.started, low - 2), "the blockers never started") do return
+
+	Stopping :: struct {
+		p:        ^Pool,
+		stop:     bool,
+		first:    int,
+		next:     Job,
+		ran:      int,
+		ran_open: bool,
+	}
+	// The first lane to start stops the job, so at most it and the free
+	// workers' lanes are claimed of the Low set's low + 1, then queues the
+	// next job and waits for a free worker to run it.
+	first_lane :: proc(data: rawptr, lane, n_lanes: int) {
+		s := (^Stopping)(data)
+		if sync.atomic_add(&s.first, 1) != 0 do return
+		sync.atomic_store(&s.stop, true)
+		spawn(s.p, &s.next, .Low)
+		s.ran_open = reaches(&s.ran, 1)
+	}
+	s := Stopping{p = &p}
+	s.next = {procedure = proc(data: rawptr) {sync.atomic_store(&(^Stopping)(data).ran, 1)}, data = &s}
+	job := Job{
+		procedure = proc(data: rawptr) {
+			s := (^Stopping)(data)
+			lanes(s.p, 64, first_lane, s)
+		},
+		data = &s,
+		stop = &s.stop,
+	}
+	spawn(&p, &job, .Low)
+	join(&job)
+	join(&s.next)
+	testing.expect(t, s.ran_open, "a free worker retook a stopped wide task instead of the queued job")
 }
 
 // A nil pool behaves like a pool with no threads: lane_count(nil) == 1 and
