@@ -49,6 +49,9 @@ CoreAudio_State :: struct {
 	paused:           bool,
 	closing:          bool,
 	suppress_enqueue: bool,
+	// The queue refused a buffer, so it plays nothing more: pushes fail and
+	// waiters are let go, as with a lost device on the other backends.
+	failed:           bool,
 }
 
 @(private)
@@ -126,7 +129,21 @@ coreaudio_output_cb :: proc "c" (inUserData: rawptr, inAQ: AT.QueueRef, inBuffer
 	sync.mutex_unlock(&state.mu)
 
 	inBuffer.mAudioDataByteSize = period_bytes
-	_ = AT.QueueEnqueueBuffer(inAQ, inBuffer, 0, nil)
+	if AT.QueueEnqueueBuffer(inAQ, inBuffer, 0, nil) != 0 {
+		sync.mutex_lock(&state.mu)
+		state.in_flight_frames = max(state.in_flight_frames - taken, 0)
+		inBuffer.mUserData = nil
+		coreaudio_fail(state)
+		sync.mutex_unlock(&state.mu)
+	}
+}
+
+// Under the state's mutex.
+@(private)
+coreaudio_fail :: proc(state: ^CoreAudio_State) {
+	state.failed = true
+	sync.cond_broadcast(&state.space_cond)
+	sync.cond_broadcast(&state.drain_cond)
 }
 
 @(private)
@@ -226,6 +243,9 @@ backend_push :: proc(b: ^Backend_Stream, ch: u32, samples: []f32) -> (int, Error
 	if state.closing {
 		return 0, .Invalid_Stream
 	}
+	if state.failed {
+		return 0, .Write_Failed
+	}
 
 	free_frames := state.cap_frames - state.ring_frames
 	to_write := min(in_frames, free_frames)
@@ -253,7 +273,7 @@ backend_wait :: proc(b: ^Backend_Stream, timeout_ms: i32) -> bool {
 	sync.mutex_lock(&state.mu)
 	defer sync.mutex_unlock(&state.mu)
 
-	if state.closing {
+	if state.closing || state.failed {
 		return false
 	}
 	if state.cap_frames - state.ring_frames > 0 {
@@ -263,22 +283,22 @@ backend_wait :: proc(b: ^Backend_Stream, timeout_ms: i32) -> bool {
 		return false
 	}
 	if timeout_ms < 0 {
-		for !state.closing && state.cap_frames - state.ring_frames <= 0 {
+		for !state.closing && !state.failed && state.cap_frames - state.ring_frames <= 0 {
 			sync.cond_wait(&state.space_cond, &state.mu)
 		}
-		return !state.closing && (state.cap_frames - state.ring_frames > 0)
+		return !state.closing && !state.failed && (state.cap_frames - state.ring_frames > 0)
 	}
 
 	start := time.tick_now()
 	limit := time.Duration(timeout_ms) * time.Millisecond
-	for !state.closing && state.cap_frames - state.ring_frames <= 0 {
+	for !state.closing && !state.failed && state.cap_frames - state.ring_frames <= 0 {
 		elapsed := time.tick_since(start)
 		if elapsed >= limit {
 			break
 		}
 		_ = sync.cond_wait_with_timeout(&state.space_cond, &state.mu, limit - elapsed)
 	}
-	return !state.closing && (state.cap_frames - state.ring_frames > 0)
+	return !state.closing && !state.failed && (state.cap_frames - state.ring_frames > 0)
 }
 
 @(private)
@@ -328,20 +348,16 @@ current_output_device :: proc(queue: AT.QueueRef) -> AT.DeviceID {
 	uid_sz := CF.UInt32(size_of(uid))
 	if AT.QueueGetProperty(queue, AT.kQueueProperty_CurrentDevice, &uid, &uid_sz) == 0 && uid != nil {
 		defer CF.Release(CF.TypeRef(uid))
+		// The UID goes in as the property's qualifier, the device comes
+		// back as its data.
 		dev_id: AT.DeviceID
-		tr := AT.ValueTranslation{
-			mInputData      = &uid,
-			mInputDataSize  = CF.UInt32(size_of(uid)),
-			mOutputData     = &dev_id,
-			mOutputDataSize = CF.UInt32(size_of(dev_id)),
-		}
 		addr := AT.ObjectPropertyAddress{
 			mSelector = AT.kHardwarePropertyTranslateUIDToDevice,
 			mScope    = AT.kObjectPropertyScopeGlobal,
 			mElement  = AT.kObjectPropertyElementMain,
 		}
-		tr_sz := CF.UInt32(size_of(tr))
-		if AudioObjectGetPropertyData(AT.kObjectSystemObject, &addr, 0, nil, &tr_sz, &tr) == 0 && dev_id != 0 {
+		dev_sz := CF.UInt32(size_of(dev_id))
+		if AudioObjectGetPropertyData(AT.kObjectSystemObject, &addr, CF.UInt32(size_of(uid)), &uid, &dev_sz, &dev_id) == 0 && dev_id != 0 {
 			return dev_id
 		}
 	}
@@ -444,7 +460,11 @@ backend_clear :: proc(b: ^Backend_Stream) {
 		mem.zero(buf.mAudioData, int(period_bytes))
 		buf.mAudioDataByteSize = period_bytes
 		buf.mUserData = nil
-		_ = AT.QueueEnqueueBuffer(state.queue, buf, 0, nil)
+		if AT.QueueEnqueueBuffer(state.queue, buf, 0, nil) != 0 {
+			sync.mutex_lock(&state.mu)
+			coreaudio_fail(state)
+			sync.mutex_unlock(&state.mu)
+		}
 	}
 	if !was_paused {
 		_ = AT.QueueStart(state.queue, nil)
@@ -461,13 +481,13 @@ backend_drain :: proc(b: ^Backend_Stream) {
 	defer sync.mutex_unlock(&state.mu)
 
 	queued := state.ring_frames + state.in_flight_frames
-	if queued <= 0 || state.paused || state.closing {
+	if queued <= 0 || state.paused || state.closing || state.failed {
 		return
 	}
 	queued_ms := i64(queued) * 1000 / max(i64(state.sample_rate), 1)
 	max_wait := time.Duration(max(queued_ms * 2 + 500, 2000)) * time.Millisecond
 	start := time.tick_now()
-	for !state.closing && !state.paused && (state.ring_frames > 0 || state.in_flight_frames > 0) {
+	for !state.closing && !state.failed && !state.paused && (state.ring_frames > 0 || state.in_flight_frames > 0) {
 		if time.tick_since(start) >= max_wait {
 			break
 		}

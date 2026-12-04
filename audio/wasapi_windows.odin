@@ -482,6 +482,7 @@ wasapi_thread_proc :: proc(data: rawptr) {
 			sync.mutex_unlock(&state.mu)
 
 			want := min(avail, ring_avail)
+			more := false
 			if want > 0 {
 				data_ptr: [^]u8
 				if render->GetBuffer(u32(want), &data_ptr) < 0 || data_ptr == nil {
@@ -495,6 +496,11 @@ wasapi_thread_proc :: proc(data: rawptr) {
 				}
 				sync.mutex_lock(&state.mu)
 				taken := wasapi_fill_buffer(state, ([^]f32)(data_ptr), want)
+				// Pushed while this fill ran, with room left in the device:
+				// a push wakes the thread only for an empty ring, so this
+				// goes round again instead of waiting a period, as when a
+				// stream starts on a few small pushes.
+				more = state.ring_frames > 0 && want < avail
 				if taken > 0 {
 					had_fill = true
 					state.in_flight_frames += taken
@@ -516,6 +522,9 @@ wasapi_thread_proc :: proc(data: rawptr) {
 					break
 				}
 				prev_padding = int(padding) + want
+				if more {
+					continue
+				}
 			} else {
 				prev_padding = int(padding)
 				sync.mutex_lock(&state.mu)
