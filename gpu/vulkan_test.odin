@@ -84,7 +84,7 @@ test_vulkan_init_rides_barrier :: proc(t: ^testing.T) {
 			testing.expectf(t, b.dstStageMask == target_stages, "case %d: the layout change is before %v, not a target's stages", k, b.dstStageMask)
 		}
 	}
-	testing.expect(t, wait(&d, point, WAIT_NS), "wait timed out")
+	testing.expect(t, wait(&d, point, WAIT_LIMIT), "wait timed out")
 
 	// A created texture's fresh bytes: its layout change, at the submit,
 	// is after nothing and before a sampled texture's stages alone.
@@ -93,7 +93,7 @@ test_vulkan_init_rides_barrier :: proc(t: ^testing.T) {
 	defer texture_destroy(&d, sampled)
 	begin(&r)
 	texture_init(&r, sampled)
-	testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out")
+	testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out")
 	if testing.expect_value(t, len(r.init_barriers), 1) {
 		b := r.init_barriers[0]
 		testing.expectf(t, b.srcStageMask == {}, "a created texture's layout change waits for %v", b.srcStageMask)

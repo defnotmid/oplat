@@ -120,7 +120,7 @@ basic_destroy :: proc(ctx: rawptr, v: Test_Val) {
 }
 
 @(private = "file")
-basic_cfg :: proc(st: ^Test_State, evict_after: time.Duration = 0, evict_ticks: u64 = 0) -> Cache_Config(int, Test_Val) {
+basic_cfg :: proc(st: ^Test_State, evict_after: Maybe(time.Duration) = nil, evict_ticks: Maybe(u64) = nil) -> Cache_Config(int, Test_Val) {
 	return {
 		make        = basic_make,
 		destroy     = basic_destroy,
@@ -682,6 +682,31 @@ test_cache_pool_sweeps :: proc(t: ^testing.T) {
 	time.sleep(10 * time.Millisecond)
 	frame(&p)
 	testing.expect_value(t, sync.atomic_load(&st.destroys), 4)
+}
+
+// With evict_after and evict_ticks both 0, an unused entry goes at the next
+// sweep with no tick counted: nil is the default, 0 is none.
+@(test)
+test_cache_evicts_without_ticks :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 2)) do return
+	defer pool_destroy(&p)
+
+	st := Test_State{}
+	now, _ := cache_create(&p, basic_cfg(&st, evict_after = time.Duration(0), evict_ticks = u64(0)))
+	kept, _ := cache_create(&p, basic_cfg(&st))
+	_, ok := cache_wait(&p, now, nil, 1, 1)
+	testing.expect(t, ok)
+	_, ok = cache_wait(&p, kept, nil, 1, 1)
+	testing.expect(t, ok)
+	testing.expect(t, wait_idle(&p, now) && wait_idle(&p, kept))
+
+	pool_sweep(&p)
+	testing.expect_value(t, st.destroy_calls, 1)
+	_, has := cache_peek(&p, now, nil, 1)
+	testing.expect(t, !has, "an entry with no eviction delay outlived a sweep")
+	_, has = cache_peek(&p, kept, nil, 1)
+	testing.expect(t, has, "an entry with the default delay was evicted at once")
 }
 
 // A cache is a row of its pool's: a destroyed cache's row goes to the next

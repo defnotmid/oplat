@@ -2,6 +2,7 @@ package main
 
 import "core:fmt"
 import "core:math"
+import "core:time"
 import audio "../../audio"
 
 main :: proc() {
@@ -50,7 +51,7 @@ main :: proc() {
 			}
 			written += n
 			if written < chunk {
-				audio.wait(stream, 20)
+				audio.wait(stream, 20 * time.Millisecond)
 			}
 		}
 		frame_idx += chunk

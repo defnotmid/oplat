@@ -3,6 +3,7 @@ package audio
 import "core:log"
 import "core:math"
 import "core:testing"
+import "core:time"
 
 @(test)
 test_handle_packing_and_validation :: proc(t: ^testing.T) {
@@ -45,7 +46,7 @@ test_invalid_params_and_handles :: proc(t: ^testing.T) {
 	n, perr := push(0, buf[:])
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, perr, Error.Invalid_Stream)
-	testing.expect(t, !wait(0, 0), "wait on invalid stream must return false")
+	testing.expect(t, !wait(0, time.Duration(0)), "wait on invalid stream must return false")
 	testing.expect_value(t, queued_frames(0), 0)
 	testing.expect_value(t, latency_frames(0), 0)
 	testing.expect(t, !set_paused(0, true), "set_paused on invalid stream must return false")
@@ -89,7 +90,7 @@ test_audio_smoke :: proc(t: ^testing.T) {
 		testing.expect_value(t, perr, Error.None)
 		testing.expect(t, n >= 0 && n <= 256, "frames written should be within slice bounds")
 		testing.expect(t, queued_frames(s) >= 0, "queued_frames must be non-negative")
-		testing.expect(t, wait(s, 100), "wait should report room on buffered stream")
+		testing.expect(t, wait(s, 100 * time.Millisecond), "wait should report room on buffered stream")
 
 		_ = set_paused(s, true)
 		_ = set_paused(s, false)
@@ -266,7 +267,7 @@ test_wasapi_steady_tone_underruns :: proc(t: ^testing.T) {
 				}
 				done += took
 				if done < n {
-					wait(s, 100)
+					wait(s, 100 * time.Millisecond)
 				}
 			}
 			at += n

@@ -116,11 +116,11 @@ main :: proc() {
 		if latency > 0 {
 			// Two refreshes, then give up: a hidden window shows nothing.
 			refresh := max(win.refresh_hz(w), 30)
-			if !gpu.surface_wait(&d, surface, u64(2e9 / f64(refresh))) do timeouts += 1
+			if !gpu.surface_wait(&d, surface, time.Duration(2e9 / f64(refresh))) do timeouts += 1
 			append(&reads, time.duration_seconds(time.tick_since(start)))
 			for work := time.tick_now(); time.duration_seconds(time.tick_since(work)) * 1000 < work_ms; {}
 		}
-		for &ev in (win.poll(events[:]) if latency > 0 else win.wait(events[:], 100)) {
+		for &ev in (win.poll(events[:]) if latency > 0 else win.wait(events[:], 100 * time.Millisecond)) {
 			#partial switch ev.kind {
 			case .Close:
 				running = false

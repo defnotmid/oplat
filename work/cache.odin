@@ -54,8 +54,12 @@ Cache_Config :: struct($K, $V: typeid) {
 	// cache_destroy's caller.
 	destroy:     proc(ctx: rawptr, val: V),
 	ctx:         rawptr,
-	evict_after: time.Duration, // 0 keeps DEFAULT_EVICT_AFTER; negative disables time delay.
-	evict_ticks: u64,           // 0 keeps DEFAULT_EVICT_TICKS.
+	// An entry expires once it has gone unused for this long and for this
+	// many of the pool's ticks. nil is the default (DEFAULT_EVICT_AFTER,
+	// DEFAULT_EVICT_TICKS); 0 doesn't wait, so with both 0 an unused entry
+	// goes at the next sweep, ticks or none.
+	evict_after: Maybe(time.Duration),
+	evict_ticks: Maybe(u64),
 }
 
 // Scoped borrow guard tracking cached values handed out on the current thread
@@ -249,9 +253,10 @@ is_expired :: #force_inline proc(pt: ^Access_Point, evict_ns, now: i64, tick, ev
 }
 
 @(private = "file")
-resolve_evict_ns :: #force_inline proc(d: time.Duration, fallback: i64) -> i64 {
-	if d > 0 do return i64(d)
-	return d < 0 ? 0 : fallback
+resolve_evict_ns :: #force_inline proc(d: Maybe(time.Duration), fallback: i64) -> i64 {
+	after, set := d.?
+	assert(after >= 0, "an eviction delay is nil for the default, or not negative")
+	return i64(after) if set else fallback
 }
 
 @(private)
@@ -439,7 +444,7 @@ cache_create :: proc(pool: ^Pool, cfg: Cache_Config($K, $V)) -> (cache: Cache(K,
 		stripes     = stripes,
 		epoch       = time.tick_now(),
 		evict_ns    = resolve_evict_ns(cfg.evict_after, i64(DEFAULT_EVICT_AFTER)),
-		evict_ticks = cfg.evict_ticks > 0 ? cfg.evict_ticks : DEFAULT_EVICT_TICKS,
+		evict_ticks = cfg.evict_ticks.? or_else DEFAULT_EVICT_TICKS,
 	}
 	n_stripes := u64(stripe_count)
 	for &s, i in c.stripes {
@@ -514,7 +519,7 @@ table_destroy :: proc(c: ^Cache_Table($K, $V)) {
 // On a pool with no threads at `priority` the build runs inside this call,
 // which then returns what it built; a key some scope still holds keeps its
 // old value until a call finds it let go.
-cache_get :: proc(p: ^Pool, cache: Cache($K, $V), access: ^Access, key: K, gen: u64, priority := Priority.High, evict_after: time.Duration = 0) -> (val: V, state: Cache_State) {
+cache_get :: proc(p: ^Pool, cache: Cache($K, $V), access: ^Access, key: K, gen: u64, priority := Priority.High, evict_after: Maybe(time.Duration) = nil) -> (val: V, state: Cache_State) {
 	c := cache_table(p, cache)
 	slot_idx, stripe_idx := slot_and_stripe(c, key)
 	s, slot := &c.stripes[stripe_idx], &c.slots[slot_idx]

@@ -1893,7 +1893,8 @@ backend_poll :: proc() {
 }
 
 @(private)
-backend_wait :: proc(timeout_ms: i32) -> bool {
+backend_wait :: proc(timeout: Maybe(time.Duration)) -> bool {
+	timeout_ms := os_wait_ms(timeout)
 	service_key_repeat()
 	if g_events.count > 0 {
 		return true

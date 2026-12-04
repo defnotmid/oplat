@@ -9,6 +9,7 @@ package gpu
 
 import "base:runtime"
 import "core:sync"
+import "core:time"
 
 // What one draw or dispatch's push block may hold (GPU_LAYOUT.md).
 PUSH_SIZE :: 128
@@ -1334,7 +1335,7 @@ surface_free :: proc(d: ^Device, slot: int) {
 }
 
 // Waits until at most the surface's `latency` frames are still waiting to be
-// shown, or `timeout_ns` passes: false on timeout. A frame drawn after it
+// shown, or `timeout` passes (nil for no limit): false on timeout. A frame drawn after it
 // starts no more than that many frames behind the display, so call it before
 // reading the input the frame shows: at full rate that input is shown about
 // latency + 1 refreshes later, those frames' and its own. A hidden, minimized or occluded window
@@ -1345,7 +1346,7 @@ surface_free :: proc(d: ^Device, slot: int) {
 // (VK_KHR_present_wait) it waits for nothing, and FIFO paces alone. Don't
 // call it while another thread acquires from or destroys the same surface:
 // either can replace what it waits on.
-surface_wait :: proc(d: ^Device, s: Surface, timeout_ns: u64) -> bool {
+surface_wait :: proc(d: ^Device, s: Surface, timeout: Maybe(time.Duration)) -> bool {
 	row: ^Surface_Row
 	frame: u64
 	{
@@ -1354,7 +1355,7 @@ surface_wait :: proc(d: ^Device, s: Surface, timeout_ns: u64) -> bool {
 		if row.frames <= u64(row.latency) do return true
 		frame = row.frames - u64(row.latency)
 	}
-	return _surface_wait(d, row, frame, timeout_ns)
+	return _surface_wait(d, row, frame, wait_ns(timeout))
 }
 
 // The format of the surface's images, for the pipelines that draw to them.
@@ -1390,8 +1391,16 @@ acquire :: proc(r: ^Recorder, s: Surface, width, height: u32) -> (Texture, bool)
 }
 
 // Waits until `t` is done, or the timeout passes; false on timeout.
-wait :: proc(d: ^Device, t: Timeline, timeout_ns: u64 = max(u64)) -> bool {
-	return t == 0 || _wait(d, u64(t), timeout_ns)
+wait :: proc(d: ^Device, t: Timeline, timeout: Maybe(time.Duration) = nil) -> bool {
+	return t == 0 || _wait(d, u64(t), wait_ns(timeout))
+}
+
+// A wait as the backends' own calls take it: nanoseconds, and the largest
+// count for no limit.
+@(private)
+wait_ns :: proc(timeout: Maybe(time.Duration)) -> u64 {
+	limit, timed := timeout.?
+	return u64(max(limit, 0)) if timed else max(u64)
 }
 
 done :: proc(d: ^Device, t: Timeline) -> bool {

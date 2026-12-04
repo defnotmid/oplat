@@ -13,7 +13,7 @@ import "core:time"
 // .In_Use: read the first failure.
 
 // A wait that fails a test instead of hanging it.
-WAIT_NS :: 10_000_000_000
+WAIT_LIMIT :: 10 * time.Second
 
 @(private = "file")
 CORNER :: Shader {
@@ -361,7 +361,7 @@ test_submit_chain :: proc(t: ^testing.T) {
 	from, into := a, b
 	for i in 1 ..= 32 {
 		r := &recs[i % len(recs)]
-		if !testing.expect(t, wait(&d, r.point, WAIT_NS), "wait timed out") do return
+		if !testing.expect(t, wait(&d, r.point, WAIT_LIMIT), "wait timed out") do return
 		begin(r)
 		barrier(r, {.Copy}, {.Copy})
 		copy_buffer_to_buffer(r, slab_gpu(&d, from), slab_gpu(&d, into), SIZE)
@@ -369,13 +369,13 @@ test_submit_chain :: proc(t: ^testing.T) {
 		from, into = into, from
 	}
 	r := &recs[33 % len(recs)]
-	if !testing.expect(t, wait(&d, r.point, WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, r.point, WAIT_LIMIT), "wait timed out") do return
 	begin(r)
 	barrier(r, {.Copy}, {.Copy})
 	copy_buffer_to_buffer(r, slab_gpu(&d, from), slab_gpu(&d, back), SIZE)
 	barrier(r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(r), WAIT_NS), "wait timed out") do return
-	for &q in recs do if !testing.expect(t, wait(&d, q.point, WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(r), WAIT_LIMIT), "wait timed out") do return
+	for &q in recs do if !testing.expect(t, wait(&d, q.point, WAIT_LIMIT), "wait timed out") do return
 	// The pattern again, not read back from src: a Cpu_Write slab is
 	// write-combined on a discrete GPU, slow for the CPU to read.
 	got := slab_cpu(&d, back)
@@ -461,7 +461,7 @@ test_slabs :: proc(t: ^testing.T) {
 		at += sizes[i]
 	}
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	got := slab_cpu(&d, back)
 	at = 0
 	wrong := 0
@@ -482,7 +482,7 @@ test_slabs :: proc(t: ^testing.T) {
 		begin(&r)
 		copy_buffer_to_buffer(&r, slab_gpu(&d, slabs[0]), slab_gpu(&d, slabs[1]), n)
 		barrier(&r, {.Copy}, {.Host})
-		if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+		if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 		into := slab_cpu(&d, slabs[1])
 		same := 0
 		for k in 0 ..< n do if into[k] == u8(k * 7) do same += 1
@@ -648,7 +648,7 @@ init_fresh :: proc(d: ^Device, texs: ..Texture) {
 	defer recorder_destroy(&r)
 	begin(&r)
 	for tex in texs do texture_init(&r, tex)
-	wait(d, submit(&r), WAIT_NS)
+	wait(d, submit(&r), WAIT_LIMIT)
 }
 
 @(private = "file")
@@ -676,7 +676,7 @@ render :: proc(t: ^testing.T, d: ^Device, clear: [4]f32, pipeline: Graphics_Pipe
 	copy_texture_to_buffer(&r, target, slab_gpu(d, slab))
 	barrier(&r, {.Copy}, {.Host})
 	point := submit(&r)
-	testing.expect(t, wait(d, point, WAIT_NS), "wait timed out") or_return
+	testing.expect(t, wait(d, point, WAIT_LIMIT), "wait timed out") or_return
 	testing.expect(t, done(d, point)) or_return
 	copy(([^]u8)(&pixels[0])[:size_of(pixels)], slab_cpu(d, slab))
 	return pixels, true
@@ -728,11 +728,11 @@ test_timeline :: proc(t: ^testing.T) {
 	defer recorder_destroy(&r)
 	begin(&r)
 	a := submit(&r)
-	testing.expect(t, wait(&d, a, WAIT_NS))
+	testing.expect(t, wait(&d, a, WAIT_LIMIT))
 	begin(&r)
 	b := submit(&r)
 	testing.expect(t, b > a)
-	testing.expect(t, wait(&d, b, WAIT_NS))
+	testing.expect(t, wait(&d, b, WAIT_LIMIT))
 	testing.expect(t, done(&d, a) && done(&d, b))
 	testing.expect(t, done(&d, 0))
 
@@ -740,7 +740,7 @@ test_timeline :: proc(t: ^testing.T) {
 	// its point still moves past what a library saw while recording into it.
 	begin(&r)
 	was := r.point
-	testing.expect(t, wait(&d, submit(&r), WAIT_NS))
+	testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT))
 	recorder_destroy(&r)
 	if !testing.expect_value(t, recorder_init(&d, &r), Error.None) do return
 	testing.expectf(t, r.point > was && r.point == submitted(&d), "a remade recorder's point is %d, after %d (newest %d)", r.point, was, submitted(&d))
@@ -803,10 +803,10 @@ test_texture_setup :: proc(t: ^testing.T) {
 	begin(&next)
 	texture_init(&next, late)
 	alone := submit(&next)
-	if !testing.expect(t, wait(&d, first, WAIT_NS)) do return
+	if !testing.expect(t, wait(&d, first, WAIT_LIMIT)) do return
 	begin(&r)
 	clear_and_read(&r, &d, late, {0, 1, 0, 1}, slab_gpu(&d, slab) + W * H * 4)
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS)) do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT)) do return
 	testing.expect(t, done(&d, alone))
 
 	pixels := ([^][4]u8)(raw_data(slab_cpu(&d, slab)))[:2 * W * H]
@@ -896,7 +896,7 @@ test_texture_memory :: proc(t: ^testing.T) {
 		}
 		copy_texture_to_buffer(r, tex, slab_gpu(d, read))
 		barrier(r, {.Copy}, {.Host})
-		if !testing.expect(t, wait(d, submit(r), WAIT_NS)) do return W * H
+		if !testing.expect(t, wait(d, submit(r), WAIT_LIMIT)) do return W * H
 		pixels: [W * H][4]u8
 		copy(([^]u8)(&pixels[0])[:size_of(pixels)], slab_cpu(d, read))
 		n := 0
@@ -1025,7 +1025,7 @@ test_texture_place :: proc(t: ^testing.T) {
 	barrier(&r, {.Color_Output}, {.Copy})
 	copy_texture_to_buffer(&r, c, slab_gpu(&d, read) + 2 * ONE)
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 
 	got := slab_cpu(&d, read)
 	for want, k in ([3][4]u8{{255, 0, 0, 255}, {0, 0, 255, 255}, {0, 255, 0, 255}}) {
@@ -1108,7 +1108,7 @@ test_pass_ticks :: proc(t: ^testing.T) {
 		pass_begin(&r, pass)
 		draw(&r, pipeline, &tri, 3, 100)
 		pass_end(&r)
-		if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+		if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 		ticks: [3][2]u64
 		if !testing.expect_value(t, pass_ticks(&r, ticks[:]), 2) do return
 		clear_ns := f64(ticks[0][1] - ticks[0][0]) * d.tick_ns
@@ -1127,7 +1127,7 @@ test_pass_ticks :: proc(t: ^testing.T) {
 	begin(&r)
 	ticks: [2][2]u64
 	testing.expect_value(t, pass_ticks(&r, ticks[:]), 0)
-	testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out")
+	testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out")
 	testing.expect_value(t, d.validation_errors, 0)
 }
 
@@ -1212,7 +1212,7 @@ test_surface_headless :: proc(t: ^testing.T) {
 		for frame in 0 ..< 3 {
 			// The frame before this one is shown, or the wait gives up.
 			waited += 1
-			if surface_wait(&d, s, 500_000_000) do shown += 1
+			if surface_wait(&d, s, 500 * time.Millisecond) do shown += 1
 			begin(&r)
 			tex, ok := acquire(&r, s, size.x, size.y)
 			if !testing.expectf(t, ok, "%dx%d frame %d: no image", size.x, size.y, frame) do return
@@ -1231,7 +1231,7 @@ test_surface_headless :: proc(t: ^testing.T) {
 			copy_texture_to_buffer(&r, tex, slab_gpu(&d, slab))
 			barrier(&r, {.Copy}, {.Host})
 			point := submit(&r)
-			if !testing.expect(t, wait(&d, point, WAIT_NS), "wait timed out") do return
+			if !testing.expect(t, wait(&d, point, WAIT_LIMIT), "wait timed out") do return
 			px := ([^][4]u8)(raw_data(slab_cpu(&d, slab)))[:w * h]
 			at :: proc(px: [][4]u8, w, h: u32, cx, cy: f32) -> [4]u8 {
 				return px[u32((1 - cy) / 2 * f32(h)) * w + u32((cx + 1) / 2 * f32(w))]
@@ -1267,7 +1267,7 @@ test_surface_headless :: proc(t: ^testing.T) {
 	barrier(&r, {.Color_Output}, {.Copy})
 	copy_texture_to_buffer(&r, tex, slab_gpu(&d, slab))
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, slab)))[:w * h]
 	at :: proc(px: [][4]u8, w, h: u32, cx, cy: f32) -> [4]u8 {
 		return px[u32((1 - cy) / 2 * f32(h)) * w + u32((cx + 1) / 2 * f32(w))]
@@ -1359,7 +1359,7 @@ test_indexed_depth :: proc(t: ^testing.T) {
 		copy_texture_to_buffer(&r, color, slab_gpu(&d, readback))
 		barrier(&r, {.Copy}, {.Host})
 		point := submit(&r)
-		if !testing.expect(t, wait(&d, point, WAIT_NS), "wait timed out") do return
+		if !testing.expect(t, wait(&d, point, WAIT_LIMIT), "wait timed out") do return
 		px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
 		testing.expectf(t, at(px, 0, 0) == RED, "order %d: the overlap is %v, want the near quad", order, at(px, 0, 0))
 		testing.expectf(t, at(px, -0.6, 0) == RED, "order %d: the near quad alone is %v", order, at(px, -0.6, 0))
@@ -1457,7 +1457,7 @@ test_vertex_pointer :: proc(t: ^testing.T) {
 	copy_texture_to_buffer(&r, color, slab_gpu(&d, readback))
 	barrier(&r, {.Copy}, {.Host})
 	point := submit(&r)
-	if !testing.expect(t, wait(&d, point, WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, point, WAIT_LIMIT), "wait timed out") do return
 
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
 	at :: proc(px: [][4]u8, cx, cy: f32) -> [4]u8 {
@@ -1546,7 +1546,7 @@ test_upload :: proc(t: ^testing.T) {
 		barrier(r, {.Copy}, {.Copy})
 		copy_texture_to_buffer(r, tex, slab_gpu(&d, down))
 		barrier(r, {.Copy}, {.Host})
-		if !testing.expect(t, wait(&d, submit(r), WAIT_NS), "wait timed out") do return
+		if !testing.expect(t, wait(&d, submit(r), WAIT_LIMIT), "wait timed out") do return
 		mismatch := -1
 		for p, i in got do if p != texels[i] {
 			mismatch = i
@@ -1759,7 +1759,7 @@ test_nv12 :: proc(t: ^testing.T) {
 	copy_texture_to_buffer(&r, frame, slab_gpu(&d, pixels))
 	dispatch(&r, nv12, &push, (STRIDE / 8 + 7) / 8, (FH / 2 + 7) / 8)
 	barrier(&r, {.Compute, .Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, pixels)))[:FW * FH]
 	texel :: proc(px: [][4]u8, x, y: int) -> [3]i32 {
@@ -1838,7 +1838,7 @@ test_storage_image :: proc(t: ^testing.T) {
 	sprite := Sprite{verts = slab_gpu(&d, verts), tex = image, smp = sampler({filter = .Nearest})}
 	drawn, ok := render(t, &d, {0, 0, 1, 1}, sprites, push = ([^]u8)(&sprite)[:size_of(sprite)], written = {.Compute})
 	if !ok do return
-	if !testing.expect(t, wait(&d, filled, WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, filled, WAIT_LIMIT), "wait timed out") do return
 
 	copied := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
 	wrong, first := 0, -1
@@ -1923,7 +1923,7 @@ test_storage_levels :: proc(t: ^testing.T) {
 	for l in 0 ..< 3 do copy_texture_to_buffer(&r, image, slab_gpu(&d, readback) + Gpu_Ptr(l * ONE), {level = u32(l)})
 	copy_texture_to_buffer(&r, only, slab_gpu(&d, readback) + 3 * ONE, {level = 1})
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	got := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:4 * W * H]
 	texel := proc(got: [][4]u8, l, x, y: int) -> [4]u8 {
 		return got[l * W * H + y * (W >> u32(l)) + x]
@@ -1966,7 +1966,7 @@ test_storage_levels :: proc(t: ^testing.T) {
 	barrier(&r, {.Compute}, {.Copy})
 	for l in ([2]u32{0, 2}) do copy_texture_to_buffer(&r, half, slab_gpu(&d, readback) + Gpu_Ptr(l * ONE), {level = l})
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	halves := ([^][4]f16)(raw_data(slab_cpu(&d, readback)))
 	for l in ([2]u32{0, 2}) {
 		w, h := int(W >> l), int(H >> l)
@@ -2040,7 +2040,7 @@ test_blend :: proc(t: ^testing.T) {
 	barrier(&r, {.Color_Output}, {.Copy})
 	for tex, i in targets do copy_texture_to_buffer(&r, tex, slab_gpu(&d, readback) + Gpu_Ptr(i * W * H * 4))
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:2 * W * H]
 	first, second := px[:W * H], px[W * H:]
 
@@ -2110,7 +2110,7 @@ test_scissor :: proc(t: ^testing.T) {
 	barrier(&r, {.Color_Output}, {.Copy})
 	copy_texture_to_buffer(&r, target, slab_gpu(&d, readback) + W * H * 4)
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:2 * W * H]
 	GREEN_PX :: [4]u8{0, 255, 0, 255}
 	BLUE_PX :: [4]u8{0, 0, 255, 255}
@@ -2197,7 +2197,7 @@ test_formats :: proc(t: ^testing.T) {
 		barrier(&r, {.Color_Output}, {.Copy})
 		copy_texture_to_buffer(&r, view, slab_gpu(&d, readback) + W * H * 8)
 		barrier(&r, {.Copy}, {.Host})
-		if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+		if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 
 		bytes := slab_cpu(&d, readback)
 		viewed := ([^][4]u8)(&bytes[W * H * 8])[:W * H]
@@ -2300,7 +2300,7 @@ test_mips :: proc(t: ^testing.T) {
 	barrier(&r, {.Color_Output}, {.Copy})
 	copy_texture_to_buffer(&r, view, slab_gpu(&d, down) + VIEW_AT)
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 
 	bytes := slab_cpu(&d, down)
 	// What level l holds at (x, y).
@@ -2396,7 +2396,7 @@ test_msaa :: proc(t: ^testing.T) {
 	barrier(&r, {.Color_Output}, {.Copy})
 	copy_texture_to_buffer(&r, resolved, slab_gpu(&d, readback))
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
 	RED :: [4]u8{255, 0, 0, 255}
 	GREEN_PX :: [4]u8{0, 255, 0, 255}
@@ -2454,7 +2454,7 @@ test_sample_mask :: proc(t: ^testing.T) {
 		copy_texture_to_buffer(&r, resolved, slab_gpu(&d, readback) + Gpu_Ptr(i * W * H * 4))
 	}
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:2 * W * H]
 	for want, i in ([2]f32{0.25, 0.5}) {
 		wrong, first := 0, -1
@@ -2502,7 +2502,7 @@ test_viewport :: proc(t: ^testing.T) {
 	barrier(&r, {.Color_Output}, {.Copy})
 	copy_texture_to_buffer(&r, target, slab_gpu(&d, readback))
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
 	GREEN_PX :: [4]u8{0, 255, 0, 255}
 	BLUE_PX :: [4]u8{0, 0, 255, 255}
@@ -2629,7 +2629,7 @@ test_arrays :: proc(t: ^testing.T) {
 	copy_texture_to_buffer(&r, views[0], slab_gpu(&d, down) + VIEWS_AT)
 	copy_texture_to_buffer(&r, views[1], slab_gpu(&d, down) + VIEWS_AT + TW * TH * 4)
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 
 	bytes := slab_cpu(&d, down)
 	want :: proc(level, layer, x, y: int, colors: [4][4]f32, region: [][4]u8) -> [4]u8 {
@@ -2716,7 +2716,7 @@ test_texture_view :: proc(t: ^testing.T) {
 	}
 	for l in 0 ..< 3 do copy_texture_to_buffer(&r, tex, slab_gpu(&d, down) + Gpu_Ptr(offsets[l]), {level = u32(l)})
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 
 	bytes := slab_cpu(&d, down)
 	for l in 1 ..< 3 {
@@ -2869,7 +2869,7 @@ test_copies :: proc(t: ^testing.T) {
 	for tex, i in targets do copy_texture_to_buffer(&r, tex, slab_gpu(&d, dst) + Gpu_Ptr(i * TW * TH * 4))
 	copy_buffer_to_buffer(&r, slab_gpu(&d, dst) + 2 * TW * TH * 4 + 12, slab_gpu(&d, dst) + 2 * TW * TH * 4 + 128, 16)
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 
 	got := ([^][4]u8)(raw_data(slab_cpu(&d, dst)))[:2 * TW * TH]
 	wrong := 0
@@ -2930,7 +2930,7 @@ test_abandoned_recording :: proc(t: ^testing.T) {
 	barrier(&r, {.Color_Output}, {.Copy})
 	copy_texture_to_buffer(&r, tex, slab_gpu(&d, slab))
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), WAIT_NS), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), WAIT_LIMIT), "wait timed out") do return
 	px := ([^][4]u8)(raw_data(slab_cpu(&d, slab)))[:W * H]
 	testing.expectf(t, px[0] == {0, 0, 255, 255}, "the frame after the dropped ones cleared to %v", px[0])
 	testing.expect_value(t, d.validation_errors, 0)

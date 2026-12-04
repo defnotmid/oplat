@@ -26,6 +26,7 @@ package window
 import "base:runtime"
 import "core:math"
 import "core:mem"
+import "core:time"
 import win "core:sys/windows"
 import "core:unicode/utf8"
 
@@ -1123,7 +1124,8 @@ backend_poll :: proc() {
 }
 
 @(private)
-backend_wait :: proc(timeout_ms: i32) -> bool {
+backend_wait :: proc(timeout: Maybe(time.Duration)) -> bool {
+	timeout_ms := os_wait_ms(timeout)
 	pump_messages()
 	if g_events.count > 0 {
 		return true

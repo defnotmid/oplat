@@ -266,7 +266,7 @@ backend_push :: proc(b: ^Backend_Stream, ch: u32, samples: []f32) -> (int, Error
 }
 
 @(private)
-backend_wait :: proc(b: ^Backend_Stream, timeout_ms: i32) -> bool {
+backend_wait :: proc(b: ^Backend_Stream, timeout: Maybe(time.Duration)) -> bool {
 	if b.state == nil {
 		return false
 	}
@@ -280,10 +280,11 @@ backend_wait :: proc(b: ^Backend_Stream, timeout_ms: i32) -> bool {
 	if state.cap_frames - state.ring_frames > 0 {
 		return true
 	}
-	if timeout_ms == 0 {
+	limit, timed := timeout.?
+	if timed && limit <= 0 {
 		return false
 	}
-	if timeout_ms < 0 {
+	if !timed {
 		for !state.closing && !state.failed && state.cap_frames - state.ring_frames <= 0 {
 			sync.cond_wait(&state.space_cond, &state.mu)
 		}
@@ -291,7 +292,6 @@ backend_wait :: proc(b: ^Backend_Stream, timeout_ms: i32) -> bool {
 	}
 
 	start := time.tick_now()
-	limit := time.Duration(timeout_ms) * time.Millisecond
 	for !state.closing && !state.failed && state.cap_frames - state.ring_frames <= 0 {
 		elapsed := time.tick_since(start)
 		if elapsed >= limit {

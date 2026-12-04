@@ -1,6 +1,7 @@
 package gpu
 
 import "core:testing"
+import "core:time"
 
 // A recorder that waits for one submit's tail fence, and then, after
 // another submit, for a newer one, keeps both from reuse until its own
@@ -28,7 +29,7 @@ test_metal_tails_kept :: proc(t: ^testing.T) {
 	begin(&b)
 	barrier(&b, {.Copy}, {.Copy})
 	copy_one(&b, &d, s)
-	if !testing.expect(t, wait(&d, first, 10_000_000_000)) do return
+	if !testing.expect(t, wait(&d, first, 10 * time.Second)) do return
 	begin(&a)
 	copy_one(&a, &d, s)
 	submit(&a)
@@ -42,8 +43,8 @@ test_metal_tails_kept :: proc(t: ^testing.T) {
 		for tf in d.tails do if tf.fence == f do busy = tf.busy
 		testing.expectf(t, busy >= u64(point), "a tail the recorder waited for is busy to %d, before its point %d", busy, point)
 	}
-	testing.expect(t, wait(&d, point, 10_000_000_000))
-	testing.expect(t, wait(&d, a.point, 10_000_000_000))
+	testing.expect(t, wait(&d, point, 10 * time.Second))
+	testing.expect(t, wait(&d, a.point, 10 * time.Second))
 }
 
 // A Compute -> Compute barrier with the compute encoder the only one since
@@ -81,7 +82,7 @@ test_metal_compute_barrier_in_encoder :: proc(t: ^testing.T) {
 	barrier(&r, {.Compute}, {.Copy})
 	copy_texture_to_buffer(&r, image, slab_gpu(&d, readback))
 	barrier(&r, {.Copy}, {.Host})
-	if !testing.expect(t, wait(&d, submit(&r), 10_000_000_000), "wait timed out") do return
+	if !testing.expect(t, wait(&d, submit(&r), 10 * time.Second), "wait timed out") do return
 	texels := ([^][4]u8)(raw_data(slab_cpu(&d, readback)))[:W * H]
 	reds := 0
 	for p in texels do if p.r != 0 do reds += 1
@@ -128,6 +129,6 @@ test_metal_compute_barrier_ends_encoder :: proc(t: ^testing.T) {
 	barrier(&r, {.Compute}, {.Compute})
 	testing.expect(t, r.compute == nil, "a compute -> compute barrier after another submit kept the compute encoder")
 	dispatch(&r, fill, &push, W / 8 + 1, H / 8 + 1)
-	testing.expect(t, wait(&d, submit(&r), 10_000_000_000), "wait timed out")
-	testing.expect(t, wait(&d, first, 10_000_000_000), "wait timed out")
+	testing.expect(t, wait(&d, submit(&r), 10 * time.Second), "wait timed out")
+	testing.expect(t, wait(&d, first, 10 * time.Second), "wait timed out")
 }

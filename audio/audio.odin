@@ -1,6 +1,7 @@
 package audio
 
 import "core:mem"
+import "core:time"
 
 @(private)
 VOLUME_RAMP_MS :: 5
@@ -138,13 +139,14 @@ push :: proc(s: Stream, samples: []f32) -> (frames_written: int, err: Error) {
 	return backend_push(&slot.backend, slot.channels, samples)
 }
 
-// wait blocks up to timeout_ms until the stream can accept more frames.
-wait :: proc(s: Stream, timeout_ms: i32) -> bool {
+// wait blocks until the stream can accept more frames or `timeout` passes
+// (nil waits with no limit, 0 doesn't wait).
+wait :: proc(s: Stream, timeout: Maybe(time.Duration) = nil) -> bool {
 	slot := resolve_slot(s)
 	if slot == nil {
 		return false
 	}
-	return backend_wait(&slot.backend, timeout_ms)
+	return backend_wait(&slot.backend, timeout)
 }
 
 // queued_frames returns the approximate number of caller-pushed frames still

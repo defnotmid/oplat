@@ -1001,43 +1001,51 @@ has_event_source :: proc() -> bool {
 }
 
 @(private)
-wait_with :: proc(out: []Event, timeout_ms: i32, step: proc(rem_ms: i32) -> bool) -> []Event {
+wait_with :: proc(out: []Event, timeout: Maybe(time.Duration), step: proc(rem: Maybe(time.Duration)) -> bool) -> []Event {
 	if g_events.queued_drops == 0 {
 		drop_store_reset(&g_drops)
 	}
 	if g_events.count > 0 {
 		return ring_drain(&g_events, out)
 	}
-	if timeout_ms == 0 || !has_event_source() {
+	limit, timed := timeout.?
+	if (timed && limit <= 0) || !has_event_source() {
 		backend_poll()
 		return ring_drain(&g_events, out)
 	}
-	infinite := timeout_ms < 0
-	deadline := time.tick_now()
-	if !infinite {
-		deadline = time.tick_add(deadline, time.Duration(timeout_ms) * time.Millisecond)
-	}
+	deadline := time.tick_add(time.tick_now(), limit)
 	for g_events.count == 0 && has_event_source() {
-		rem_ms := i32(-1)
-		if !infinite {
-			rem := time.tick_diff(time.tick_now(), deadline)
-			if rem <= 0 {
+		rem: Maybe(time.Duration)
+		if timed {
+			left := time.tick_diff(time.tick_now(), deadline)
+			if left <= 0 {
 				break
 			}
-			rem_ms = i32((rem + time.Millisecond - 1) / time.Millisecond)
+			rem = left
 		}
-		if !step(rem_ms) {
+		if !step(rem) {
 			break
 		}
 	}
 	return ring_drain(&g_events, out)
 }
 
-// wait returns queued events or waits up to timeout_ms (-1 = indefinitely) until
-// at least one event is queued, the timeout expires, or no window/tray event
-// source is active.
-wait :: proc(out: []Event, timeout_ms: i32 = -1) -> []Event {
-	return wait_with(out, timeout_ms, backend_wait)
+// wait returns queued events, or waits until at least one event is queued,
+// `timeout` passes (nil waits with no limit, 0 doesn't wait), or no window
+// or tray is left to send one.
+wait :: proc(out: []Event, timeout: Maybe(time.Duration) = nil) -> []Event {
+	return wait_with(out, timeout, backend_wait)
+}
+
+// A wait as the OS calls take it: whole milliseconds, rounded up, and -1 for
+// no limit.
+@(private)
+os_wait_ms :: proc(timeout: Maybe(time.Duration)) -> i32 {
+	limit, timed := timeout.?
+	if !timed {
+		return -1
+	}
+	return i32(clamp((limit + time.Millisecond - 1) / time.Millisecond, 0, time.Duration(max(i32))))
 }
 
 size :: proc(w: Window) -> (width, height: i32) {

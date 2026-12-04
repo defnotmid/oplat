@@ -904,7 +904,7 @@ test_wait_push_on_call: int
 test_wait_step_ok: bool
 
 @(private = "file")
-test_wait_step_stub :: proc(rem_ms: i32) -> bool {
+test_wait_step_stub :: proc(rem: Maybe(time.Duration)) -> bool {
 	test_wait_step_calls += 1
 	if !test_wait_step_ok {
 		return false
@@ -913,7 +913,7 @@ test_wait_step_stub :: proc(rem_ms: i32) -> bool {
 		push_event(Event{kind = .Frame})
 		return true
 	}
-	time.sleep(min(10 * time.Millisecond, time.Duration(max(rem_ms, i32(1))) * time.Millisecond))
+	time.sleep(min(10 * time.Millisecond, max(rem.? or_else 10 * time.Millisecond, time.Millisecond)))
 	return true
 }
 
@@ -933,7 +933,7 @@ test_wait_deadline_loop :: proc(t: ^testing.T) {
 	test_wait_push_on_call = 0
 	test_wait_step_ok = true
 	t0 := time.tick_now()
-	got := wait_with(evs[:], 50, test_wait_step_stub)
+	got := wait_with(evs[:], 50 * time.Millisecond, test_wait_step_stub)
 	dt := time.tick_since(t0)
 	testing.expect_value(t, len(got), 0)
 	testing.expect(t, test_wait_step_calls >= 3, "wait must keep looping across empty wakeups")
@@ -944,7 +944,7 @@ test_wait_deadline_loop :: proc(t: ^testing.T) {
 	test_wait_push_on_call = 3
 	test_wait_step_ok = true
 	t1 := time.tick_now()
-	got = wait_with(evs[:], 500, test_wait_step_stub)
+	got = wait_with(evs[:], 500 * time.Millisecond, test_wait_step_stub)
 	dt = time.tick_since(t1)
 	testing.expect_value(t, len(got), 1)
 	if len(got) == 1 {
@@ -958,7 +958,7 @@ test_wait_deadline_loop :: proc(t: ^testing.T) {
 	test_wait_push_on_call = 0
 	test_wait_step_ok = false
 	t2 := time.tick_now()
-	got = wait_with(evs[:], -1, test_wait_step_stub)
+	got = wait_with(evs[:], nil, test_wait_step_stub)
 	dt = time.tick_since(t2)
 	testing.expect_value(t, len(got), 0)
 	testing.expect_value(t, test_wait_step_calls, 1)
@@ -968,7 +968,7 @@ test_wait_deadline_loop :: proc(t: ^testing.T) {
 	test_wait_step_calls = 0
 	test_wait_step_ok = true
 	push_event(Event{kind = .Close})
-	got = wait_with(evs[:], -1, test_wait_step_stub)
+	got = wait_with(evs[:], nil, test_wait_step_stub)
 	testing.expect_value(t, len(got), 1)
 	if len(got) == 1 {
 		testing.expect_value(t, got[0].kind, Event_Kind.Close)

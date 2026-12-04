@@ -20,6 +20,7 @@ import "base:runtime"
 import "core:c"
 import "core:math"
 import "core:mem"
+import "core:time"
 import CF "core:sys/darwin/CoreFoundation"
 import CG "core:sys/darwin/CoreGraphics"
 import NS "core:sys/darwin/Foundation"
@@ -1796,7 +1797,8 @@ backend_poll :: proc() {
 }
 
 @(private)
-backend_wait :: proc(timeout_ms: i32) -> bool {
+backend_wait :: proc(timeout: Maybe(time.Duration)) -> bool {
+	timeout_ms := os_wait_ms(timeout)
 	NS.scoped_autoreleasepool()
 	pump_events()
 	if g_events.count > 0 {
