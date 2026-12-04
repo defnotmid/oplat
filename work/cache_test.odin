@@ -1,5 +1,6 @@
 package work
 
+import "base:runtime"
 import "core:mem"
 import "core:mem/virtual"
 import "core:sync"
@@ -1406,4 +1407,89 @@ test_lane_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, st.inside, LANES)
 	testing.expect_value(t, st.after, LANES)
 	testing.expect_value(t, st.sum, LANES * (LANES + 1) / 2)
+}
+
+@(test)
+test_worker_temp_allocator_idle_release :: proc(t: ^testing.T) {
+	LANES :: 4
+	Temp_State :: struct {
+		seen:       [LANES]bool,
+		used_match: [LANES]bool,
+		cap_before: [LANES]uint,
+		cap_after:  [LANES]uint,
+	}
+	st: Temp_State
+
+	a: Async
+	if !testing.expect(t, async_init(&a, LANES)) do return
+	defer async_destroy(&a)
+
+	cache, cache_ok := cache_create(&a, Cache_Config(int, Temp_State){
+		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (Temp_State, Cache_Status) {
+			_ = key
+			_ = gen
+			_ = stop
+			lane, _ := lane_here()
+			ta := (^runtime.Default_Temp_Allocator)(context.temp_allocator.data)
+			cap_before := ta.arena.total_capacity
+			used_match := true
+			{
+				runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+				used0 := ta.arena.total_used
+				buf := make([]byte, 1024, context.temp_allocator)
+				buf[0] = 1
+				if ta.arena.total_used <= used0 {
+					used_match = false
+				}
+			}
+			used_match &&= ta.arena.total_used == 0
+			cap_after := ta.arena.total_capacity
+
+			st := (^Temp_State)(ctx)
+			st.seen[lane] = true
+			st.used_match[lane] = used_match
+			st.cap_before[lane] = cap_before
+			st.cap_after[lane] = cap_after
+			lane_sync()
+			out: Temp_State
+			if lane == 0 do out = st^
+			lane_sync()
+			return out, .Ok
+		},
+		ctx         = &st,
+		wide        = true,
+		evict_after = 0,
+		evict_ticks = 0,
+	})
+	if !testing.expect(t, cache_ok) do return
+
+	access := access_open()
+	defer access_destroy(&access)
+
+	// Key 1: warm the lanes' temp allocators and check guarded rewind.
+	s1, ok1 := cache_wait(&a, cache, &access, 1, 1)
+	testing.expect(t, ok1)
+	for lane in 0 ..< LANES {
+		testing.expect(t, s1.seen[lane])
+		testing.expect(t, s1.used_match[lane], "DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD must work on Async lanes")
+		testing.expect(t, s1.cap_after[lane] > 0)
+	}
+
+	// Key 2: next busy tick keeps scratch warm across lanes.
+	s2, ok2 := cache_wait(&a, cache, &access, 2, 1)
+	testing.expect(t, ok2)
+	for lane in 0 ..< LANES {
+		testing.expect(t, s2.cap_before[lane] > 0, "busy ticks must keep worker temp allocator warm")
+	}
+
+	// Idle tick (no builds): releases every lane's temp allocator.
+	testing.expect(t, async_settle(&a))
+
+	// Key 3: starts at 0 capacity on every lane, then lazily allocates again.
+	s3, ok3 := cache_wait(&a, cache, &access, 3, 1)
+	testing.expect(t, ok3)
+	for lane in 0 ..< LANES {
+		testing.expect_value(t, s3.cap_before[lane], uint(0))
+		testing.expect(t, s3.cap_after[lane] > 0)
+	}
 }

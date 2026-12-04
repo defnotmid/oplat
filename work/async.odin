@@ -471,11 +471,18 @@ async_lane :: proc(start: ^Async_Start) {
 		}
 		lane_sync()
 
-		async_run_tick(a)
-		free_all(context.temp_allocator)
+		did_work := async_run_tick(a)
+		if !did_work && context.temp_allocator.procedure == runtime.default_temp_allocator_proc {
+			runtime.default_temp_allocator_destroy(auto_cast context.temp_allocator.data)
+		} else {
+			free_all(context.temp_allocator)
+		}
 
 		lane_sync()
-		if lane == 0 do a.leaving = sync.atomic_load(&a.exit)
+		if lane == 0 {
+			sync.atomic_add(&a.ended, 1)
+			a.leaving = sync.atomic_load(&a.exit)
+		}
 		lane_sync()
 		if a.leaving do break
 	}
@@ -493,7 +500,7 @@ requeue :: proc(a: ^Async, priority: Priority, wide, thin: []Request) {
 
 // One tick, run by every lane.
 @(private)
-async_run_tick :: proc(a: ^Async) {
+async_run_tick :: proc(a: ^Async) -> (did_work: bool) {
 	lane, _ := lane_here()
 
 	// The cancel thread may look from here to the end of the tick.
@@ -526,6 +533,13 @@ async_run_tick :: proc(a: ^Async) {
 		}
 	}
 	lane_sync()
+
+	for &t in a.tasks {
+		if len(t.wide) > 0 || len(t.thin) > 0 {
+			did_work = true
+			break
+		}
+	}
 
 	in_build = true
 	for &t, priority in a.tasks {
@@ -587,8 +601,8 @@ async_run_tick :: proc(a: ^Async) {
 		}
 		if asked == 0 do sync.atomic_add(&a.request_gen, 1)
 		sync.sema_wait(&a.cancel_sema)
-		sync.atomic_add(&a.ended, 1)
 	}
+	return
 }
 
 @(private)
