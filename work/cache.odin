@@ -696,7 +696,7 @@ cache_wait :: proc(a: ^Async, cache: Cache($K, $V), access: ^Access, key: K, gen
 			pin_access(access, &n.access)
 			return n.val, true
 		}
-		if in_async do return {}, false
+		if worker != nil do return {}, false
 		assert(!access_holds(access, &n.access), "cache_wait for a key its own access scope holds; close the scope first")
 		if !timed {
 			wait_stripe_locked(s)

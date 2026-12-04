@@ -155,10 +155,10 @@ Lane_Ctx :: struct {
 
 @(private, thread_local)
 lane_ctx: Lane_Ctx
-// Whether this is one of an Async's threads, and whether it is inside the
-// builds of a tick.
+// This thread's place among its Async's threads (nil on any other thread),
+// and whether it is inside the builds of a tick.
 @(private, thread_local)
-in_async: bool
+worker: Maybe(int)
 @(private, thread_local)
 in_build: bool
 
@@ -173,7 +173,11 @@ default_threads :: proc() -> int {
 }
 
 // Whether the build or the run_lanes call this thread is in has been told to
-// stop: for a lane's own loop over its items.
+// stop: for a lane's own loop over its items. Lanes read it at different
+// moments and may get different answers, so where the answer decides
+// whether a lane reaches a sync point, lane 0 reads it and broadcasts it
+// (lane_broadcast): a lane that skips a sync point the others wait at
+// leaves them waiting.
 stopped :: proc() -> bool {
 	return is_stopped(current_stop)
 }
@@ -197,6 +201,15 @@ lane_range :: proc(count, lane, lanes: int) -> (first, end: int) {
 // that is no lane. Pass it on to lane_range for this lane's share.
 lane_here :: proc() -> (lane, lanes: int) {
 	return lane_ctx.lane, max(lane_ctx.lanes, 1)
+}
+
+// Which of its Async's threads the calling thread is, 0 ..< the thread
+// count (async_init's `threads`, at least 1), and nil on any other thread.
+// It is the same in a wide build and a thin one, where lane_here says lane
+// 0 on every thread: it indexes what each thread keeps for itself across
+// builds, such as a recorder for its uploads.
+worker_idx :: proc() -> Maybe(int) {
+	return worker
 }
 
 // Returns once every lane has reached it.
@@ -392,7 +405,7 @@ async_lane :: proc(start: ^Async_Start) {
 	for sync.atomic_load(&a.start) == 0 do sync.futex_wait(&a.start, 0)
 	if sync.atomic_load(&a.start) == 2 do return
 	lane_ctx = {lane, len(a.threads), &a.barrier, &a.broadcast}
-	in_async = true
+	worker = lane
 	seen := u32(0)
 	for {
 		if lane == 0 {

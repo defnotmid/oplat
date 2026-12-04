@@ -1326,3 +1326,48 @@ test_run_lanes :: proc(t: ^testing.T) {
 	testing.expect_value(t, st.stopped, 3)
 	testing.expect(t, !stopped())
 }
+
+// worker_idx names the Async thread a build runs on, thin or wide, and no
+// other thread: each of the Async's threads gets its own index.
+@(test)
+test_worker_idx :: proc(t: ^testing.T) {
+	THREADS :: 4
+	a: Async
+	if !testing.expect(t, async_init(&a, THREADS)) do return
+	defer async_destroy(&a)
+	_, here := worker_idx().?
+	testing.expect(t, !here, "a thread outside the Async has a worker index")
+
+	Idx_State :: struct {
+		seen: [THREADS]int, // atomic: builds run on each thread
+		bad:  int,          // atomic: builds with no index or one out of range
+	}
+	idx_make :: proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+		st := (^Idx_State)(ctx)
+		if i, ok := worker_idx().?; ok && i >= 0 && i < THREADS {
+			sync.atomic_add(&st.seen[i], 1)
+		} else {
+			sync.atomic_add(&st.bad, 1)
+		}
+		time.sleep(200 * time.Microsecond)
+		return key, .Ok
+	}
+	thin_st, wide_st: Idx_State
+	thin, _ := cache_create(&a, Cache_Config(int, int){make = idx_make, ctx = &thin_st})
+	wide, _ := cache_create(&a, Cache_Config(int, int){make = idx_make, ctx = &wide_st, wide = true})
+
+	for key in 0 ..< 64 do _, _ = cache_get(&a, thin, nil, key, 1)
+	for key in 0 ..< 64 {
+		_, ok := cache_wait(&a, thin, nil, key, 1)
+		testing.expect(t, ok)
+	}
+	_, ok := cache_wait(&a, wide, nil, 1, 1)
+	testing.expect(t, ok)
+
+	testing.expect_value(t, thin_st.bad + wide_st.bad, 0)
+	total := 0
+	for n in thin_st.seen do total += n
+	testing.expect_value(t, total, 64)
+	// A wide build runs once on every thread, each under its own index.
+	for n in wide_st.seen do testing.expect_value(t, n, 1)
+}
