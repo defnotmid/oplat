@@ -1341,6 +1341,11 @@ test_indexed_depth :: proc(t: ^testing.T) {
 		pass.colors[0] = {texture = color, load = .Clear, clear = {0, 0, 1, 1}}
 		pass.depth = {texture = depth, load = .Clear, clear = 0}
 		pass_begin(&r, pass)
+		// Zero counts draw nothing on either backend, with no index data
+		// behind them.
+		draw_indexed(&r, pipeline, &near, Gpu_Ptr(0), .U16, 0)
+		draw_indexed(&r, pipeline, &near, u16_at, .U16, 6, instance_count = 0)
+		draw(&r, pipeline, &near, 0)
 		if order == 0 {
 			draw_indexed(&r, pipeline, &near, u16_at, .U16, 6)
 			draw_indexed(&r, pipeline, &far, u32_at, .U32, 6)

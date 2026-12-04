@@ -1706,10 +1706,10 @@ swapchain_release :: proc(d: ^Device, row: ^Surface_Row) {
 
 // Makes the swapchain at width x height, or the size the surface sets, waiting
 // for the device first so no image of the old one is in use. False when the
-// surface has no area (a minimized window).
+// surface has no area (a minimized window), which waits for nothing: acquire
+// asks again every frame until the window is back.
 @(private = "file")
 swapchain_build :: proc(d: ^Device, row: ^Surface_Row, width, height: u32) -> bool {
-	vk.DeviceWaitIdle(d.vk_device)
 	caps: vk.SurfaceCapabilitiesKHR
 	if vk.GetPhysicalDeviceSurfaceCapabilitiesKHR(d.physical, row.vk_surface, &caps) != .SUCCESS do return false
 	extent := caps.currentExtent
@@ -1720,6 +1720,9 @@ swapchain_build :: proc(d: ^Device, row: ^Surface_Row, width, height: u32) -> bo
 		}
 	}
 	if extent.width == 0 || extent.height == 0 do return false
+	// The whole device, not the timeline points of the old images: a present
+	// waits on its image's semaphore after its submit's point has passed.
+	vk.DeviceWaitIdle(d.vk_device)
 	count := caps.minImageCount + 1
 	if caps.maxImageCount > 0 do count = min(count, caps.maxImageCount)
 	count = min(count, MAX_SWAPCHAIN_IMAGES)
@@ -1728,7 +1731,7 @@ swapchain_build :: proc(d: ^Device, row: ^Surface_Row, width, height: u32) -> bo
 	// whatever a copy source would cost.
 	if row.headless && .TRANSFER_SRC in caps.supportedUsageFlags do usage += {.TRANSFER_SRC}
 	alpha := vk.CompositeAlphaFlagsKHR{.OPAQUE}
-	if alpha > caps.supportedCompositeAlpha || caps.supportedCompositeAlpha == {} {
+	if .OPAQUE not_in caps.supportedCompositeAlpha {
 		for a in vk.CompositeAlphaFlagKHR do if a in caps.supportedCompositeAlpha {
 			alpha = {a}
 			break

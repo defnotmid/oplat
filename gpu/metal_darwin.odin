@@ -184,6 +184,7 @@ Surface_Backend :: struct {
 	view:          ^NS.Object, // the NSView it sits on; nil when headless
 	drawable:      ^CA.MetalDrawable, // this frame's, retained until submit
 	width, height: u32,
+	scale:         f64, // the layer's contentsScale, its window's backing scale
 	presented:     ^Presented, // the surface's reference
 }
 
@@ -200,9 +201,11 @@ Presented :: struct {
 	reserved:     i32,
 	invoke:       proc "c" (self: ^Presented, drawable: ^MTL.Drawable),
 	descriptor:   ^Block_Descriptor,
-	// Drawables shown, counted by invoke, which posts `shown`.
+	// Drawables shown, counted by invoke, which then wakes whoever waits on
+	// `shown`: a sequence number, so a wake nobody waited for leaves nothing
+	// behind.
 	shown_frames: u64,
-	shown:        sync.Sema,
+	shown:        sync.Futex,
 }
 
 @(private)
@@ -959,7 +962,8 @@ _surface_create :: proc(d: ^Device, row: ^Surface_Row, desc: Surface_Desc) -> Er
 	row.layer = layer
 	on_presented :: proc "c" (self: ^Presented, drawable: ^MTL.Drawable) {
 		intrinsics.atomic_add(&self.shown_frames, 1)
-		sync.sema_post(&self.shown)
+		intrinsics.atomic_add(&self.shown, 1)
+		sync.futex_broadcast(&self.shown)
 	}
 	stack := Presented {
 		isa        = &NS._NSConcreteStackBlock,
@@ -994,8 +998,29 @@ _surface_create :: proc(d: ^Device, row: ^Surface_Row, desc: Surface_Desc) -> Er
 		intrinsics.objc_send(nil, view, "setLayer:", layer)
 		intrinsics.objc_send(nil, view, "setWantsLayer:", NS.BOOL(true))
 	}
+	surface_scale(row)
 	row.format = .BGRA8_Unorm
 	return .None
+}
+
+// Keeps the layer's contentsScale at its window's backing scale. AppKit sets
+// it for a layer the view makes, not for one the view is given (setLayer:
+// before setWantsLayer:), and at the default of 1 the top-left gravity would
+// show a 2x display's drawable at twice its size. Asked again at each acquire,
+// as the window moves between displays; set in its own transaction, as the
+// acquiring thread may have no run loop to commit an implicit one.
+@(private = "file")
+surface_scale :: proc(row: ^Surface_Row) {
+	if row.view == nil do return
+	window := intrinsics.objc_send(^NS.Object, row.view, "window")
+	if window == nil do return
+	scale := f64(intrinsics.objc_send(CG.Float, window, "backingScaleFactor"))
+	if scale <= 0 || scale == row.scale do return
+	CA.Transaction.begin()
+	CA.Transaction.setDisableActions(true)
+	(^CA.Layer)(row.layer)->setContentsScale(CG.Float(scale))
+	CA.Transaction.commit()
+	row.scale = scale
 }
 
 _surface_destroy :: proc(d: ^Device, row: ^Surface_Row) {
@@ -1015,11 +1040,13 @@ _surface_wait :: proc(d: ^Device, row: ^Surface_Row, frame: u64, timeout_ns: u64
 	p := row.presented
 	start := time.tick_now()
 	limit := time.Duration(min(timeout_ns, u64(max(i64))))
-	for intrinsics.atomic_load(&p.shown_frames) < frame {
+	for {
+		seq := intrinsics.atomic_load(&p.shown)
+		if intrinsics.atomic_load(&p.shown_frames) >= frame do return true
 		left := limit - time.tick_since(start)
-		if left <= 0 || !sync.sema_wait_with_timeout(&p.shown, left) do return intrinsics.atomic_load(&p.shown_frames) >= frame
+		if left <= 0 do return false
+		sync.futex_wait_with_timeout(&p.shown, u32(seq), left)
 	}
-	return true
 }
 
 _acquire :: proc(r: ^Recorder, row: ^Surface_Row, tex: ^Texture_Row, width, height: u32) -> (u32, bool) {
@@ -1029,6 +1056,7 @@ _acquire :: proc(r: ^Recorder, row: ^Surface_Row, tex: ^Texture_Row, width, heig
 		row.layer->setDrawableSize(CG.Size{CG.Float(width), CG.Float(height)})
 		row.width, row.height = width, height
 	}
+	surface_scale(row)
 	// acquire holds the device's lock; nextDrawable can wait a refresh, or
 	// a second for a hidden window, so other threads go on meanwhile. Only
 	// this thread uses the surface (acquire), and its row doesn't move.

@@ -779,6 +779,7 @@ texture_destroy :: proc(d: ^Device, t: Texture) {
 	sync.guard(&d.mutex)
 	slot := slots_check(&d.texture_slots, u32(t))
 	row := &d.textures[slot]
+	assert(row.surface == .None, "a surface's image is freed with its surface")
 	if row.usage & {.Sampled, .Storage} != {} do _table_set(d, slot, &d.textures[0])
 	_texture_destroy(d, row)
 	if row.span > 0 do block_give(d, row.block, row.range, row.span)
@@ -1094,7 +1095,8 @@ pass_end :: proc(r: ^Recorder) {
 }
 
 // Draws with `args` as the push block: the caller's struct, which the
-// shaders declare field for field.
+// shaders declare field for field. A zero vertex, index or instance count
+// draws nothing, as Vulkan's does (Metal's validation rejects it).
 draw :: proc(r: ^Recorder, p: Graphics_Pipeline, args: ^$T, vertex_count: u32, instance_count: u32 = 1, first_vertex: u32 = 0, first_instance: u32 = 0) where size_of(T) <= PUSH_SIZE {
 	draw_bytes(r, p, ([^]u8)(args)[:size_of(T)], vertex_count, instance_count, first_vertex, first_instance)
 }
@@ -1104,7 +1106,7 @@ draw_bytes :: proc(r: ^Recorder, p: Graphics_Pipeline, push: []u8, vertex_count:
 	d := r.device
 	row := &d.pipelines[slots_check(&d.pipeline_slots, u32(p))]
 	assert(row.samples == r.pass_samples, "the pipeline's samples aren't the pass's")
-	if r.scissor_empty do return
+	if r.scissor_empty || vertex_count == 0 || instance_count == 0 do return
 	_draw(r, row, p != r.bound, push, vertex_count, instance_count, first_vertex, first_instance)
 	r.bound = p
 }
@@ -1121,6 +1123,7 @@ draw_indexed_bytes :: proc(r: ^Recorder, p: Graphics_Pipeline, push: []u8, index
 	d := r.device
 	row := &d.pipelines[slots_check(&d.pipeline_slots, u32(p))]
 	assert(row.samples == r.pass_samples, "the pipeline's samples aren't the pass's")
+	if index_count == 0 || instance_count == 0 do return
 	slab, offset := slab_of(d, index)
 	assert(offset % int(INDEX_SIZE[index_type]) == 0, "index data must be aligned to the index size")
 	assert(offset + int(index_count) * int(INDEX_SIZE[index_type]) <= slab.size, "index data runs past its slab")
