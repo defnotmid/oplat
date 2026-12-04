@@ -24,7 +24,11 @@ stay in them.
   sets are sized from the CPU for a quick frame over a quick export: High
   has a thread per logical CPU, Low one per efficiency core, or per physical
   core where all are one kind, each leaving the caller's. Priority comes from
-  the calling thread; only a spawned job names one.
+  the calling thread; only a spawned job names one. Also `Cache(K, V)`, over the
+  pool: one value per key, checked by a generation hash and sharded by core.
+  Lookups never block and return the previous value while a new generation
+  builds; a per-frame tick publishes finished results, stops expired jobs and
+  evicts unused entries once nothing holds them.
 
 The packages import nothing of each other (`make check`). Each OS's backend
 is picked by file name (`_linux.odin`, `_darwin.odin`, `_windows.odin`), with

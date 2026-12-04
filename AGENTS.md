@@ -15,8 +15,9 @@ nothing beside it. It has four packages that don't know about each other: `windo
   run time with `core:dynlib`, so a missing one is an error the caller sees,
   not a failed start.
 - `window`, `gpu`, `audio` and `work` import nothing of each other, as `make
-  check` enforces, and `work` imports only `core:` and `base:`, as libraries
-  with no window or GPU (ovg's software backend, oicut's codecs) build on it.
+  check` enforces, and `work` (holding the worker pool and cache) imports only
+  `core:` and `base:`, as libraries with no window or GPU (ovg's software
+  backend, oicut's codecs) build on it.
   `gpu` defines the surface it draws to from native handles; the caller
   copies those from its window, so headless users never build window code.
 - At each tag it holds only what one of its users calls. A user's own policy
