@@ -25,11 +25,13 @@ stay in them.
   export: High has a thread per logical CPU, Low one per efficiency core, or
   per physical core where all are one kind, each leaving the caller's.
   Priority comes from the calling thread; only a spawned job names one. Also
-  `Cache(K, V)`, over the pool: one value per key, checked by a generation
-  hash and sharded by core. Lookups never block and return the previous
-  value while a new generation builds; a per-frame tick publishes finished
-  results, stops expired jobs and evicts unused entries once nothing holds
-  them.
+  `Cache(K, V)`, a handle to a cache the pool holds: one value per key,
+  checked by a generation hash and sharded by core. Lookups never block
+  and return the previous value while a new generation builds; a job
+  publishes its value as soon as it is built, waiting only for whoever
+  still holds the old one. The app counts its frames with one `pool_tick`
+  for every cache; the pool evicts unused entries on its own threads and
+  stops their builds.
 
 The packages import nothing of each other (`make check`). Each OS's backend
 is picked by file name (`_linux.odin`, `_darwin.odin`, `_windows.odin`), with

@@ -19,10 +19,8 @@ Test_State :: struct {
 	mutex:         sync.Mutex,
 	cond:          sync.Cond,
 	make_calls:    int,
-	publish_calls: int,
 	destroy_calls: int,
 	live_seqs:     [512]bool,
-	publish_tid:   int,
 	gate_on:       bool,
 	gate_entered:  int,
 	seen_stop:     bool,
@@ -53,12 +51,32 @@ wait_entered :: proc(st: ^Test_State, n: int) -> bool {
 	return true
 }
 
+// One frame: the tick, then a sweep run here instead of waited for.
 @(private = "file")
-wait_pending :: proc(c: ^Cache($K, $V), min_pending := 1) -> bool {
+frame :: proc(p: ^Pool) {
+	pool_tick(p)
+	pool_sweep(p)
+}
+
+// Waits until no build is in flight and the pool is through with every job:
+// each has published its value and destroyed the one it replaced, and the
+// next cache_get for a new generation builds.
+@(private = "file")
+wait_idle :: proc(p: ^Pool, cache: Cache($K, $V)) -> bool {
+	c := cache_table(p, cache)
 	for _ in 0 ..< 5_000 {
-		total := 0
-		for &s in c.stripes do total += sync.atomic_load_explicit(&s.pending_publish, .Relaxed)
-		if total >= min_pending do return true
+		busy := 0
+		for &s in c.stripes {
+			sync.rw_mutex_shared_lock(&s.rw)
+			busy += sync.atomic_load(&s.in_flight)
+			for slot_idx in s.slot_first ..< s.slot_end {
+				for n := c.slots[slot_idx].head; n != nil; n = n.link {
+					if !job_settled(&n.job) do busy += 1
+				}
+			}
+			sync.rw_mutex_shared_unlock(&s.rw)
+		}
+		if busy == 0 do return true
 		time.sleep(time.Millisecond)
 	}
 	return false
@@ -93,15 +111,6 @@ basic_make :: proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (Test_Val, 
 }
 
 @(private = "file")
-basic_publish :: proc(ctx: rawptr, v: ^Test_Val) {
-	st := (^Test_State)(ctx)
-	sync.mutex_lock(&st.mutex)
-	st.publish_calls += 1
-	st.publish_tid = sync.current_thread_id()
-	sync.mutex_unlock(&st.mutex)
-}
-
-@(private = "file")
 basic_destroy :: proc(ctx: rawptr, v: Test_Val) {
 	st := (^Test_State)(ctx)
 	sync.mutex_lock(&st.mutex)
@@ -114,7 +123,6 @@ basic_destroy :: proc(ctx: rawptr, v: Test_Val) {
 basic_cfg :: proc(st: ^Test_State, evict_after: time.Duration = 0, evict_ticks: u64 = 0) -> Cache_Config(int, Test_Val) {
 	return {
 		make        = basic_make,
-		publish     = basic_publish,
 		destroy     = basic_destroy,
 		ctx         = st,
 		evict_after = evict_after,
@@ -129,19 +137,18 @@ test_cache_hit_miss_stale :: proc(t: ^testing.T) {
 	defer pool_destroy(&p)
 
 	st := Test_State{gate_on = true}
-	c: Cache(int, Test_Val)
-	cache_init(&c, &p, basic_cfg(&st))
-	defer cache_destroy(&c)
+	c, _ := cache_create(&p, basic_cfg(&st))
+	defer cache_destroy(&p, c)
 
 	// Miss spawns one job; concurrent get with different gen/priority while
 	// running requests nothing.
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v0, s0 := cache_get(&c, &acc, 7, 1, .High)
+		v0, s0 := cache_get(&p, c, &acc, 7, 1, .High)
 		testing.expect_value(t, s0, Cache_State.Pending)
 		testing.expect_value(t, v0.seq, 0)
-		v1, s1 := cache_get(&c, &acc, 7, 2, .Low)
+		v1, s1 := cache_get(&p, c, &acc, 7, 2, .Low)
 		testing.expect_value(t, s1, Cache_State.Pending)
 		testing.expect_value(t, v1.seq, 0)
 	}
@@ -151,22 +158,21 @@ test_cache_hit_miss_stale :: proc(t: ^testing.T) {
 	sync.cond_broadcast(&st.cond)
 	sync.mutex_unlock(&st.mutex)
 
-	testing.expect(t, wait_pending(&c), "gen 1 never finished")
-	cache_tick(&c)
+	testing.expect(t, wait_idle(&p, c), "gen 1 never finished")
+	frame(&p)
 	testing.expect_value(t, st.make_calls, 1)
-	testing.expect_value(t, st.publish_calls, 1)
 
 	// Hit on gen 1 + peek without spawning.
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v, state := cache_get(&c, &acc, 7, 1)
+		v, state := cache_get(&p, c, &acc, 7, 1)
 		testing.expect_value(t, state, Cache_State.Ready)
 		testing.expect_value(t, v.gen, u64(1))
-		pv, pok := cache_peek(&c, &acc, 7)
+		pv, pok := cache_peek(&p, c, &acc, 7)
 		testing.expect(t, pok, "peek missed live key")
 		testing.expect_value(t, pv.gen, u64(1))
-		_, miss_peek := cache_peek(&c, &acc, 99)
+		_, miss_peek := cache_peek(&p, c, &acc, 99)
 		testing.expect(t, !miss_peek, "peek found unrequested key")
 	}
 
@@ -180,10 +186,10 @@ test_cache_hit_miss_stale :: proc(t: ^testing.T) {
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v2, s2 := cache_get(&c, &acc, 7, 2, .Low)
+		v2, s2 := cache_get(&p, c, &acc, 7, 2, .Low)
 		testing.expect_value(t, s2, Cache_State.Stale)
 		testing.expect_value(t, v2.gen, u64(1))
-		v3, s3 := cache_get(&c, &acc, 7, 3, .High)
+		v3, s3 := cache_get(&p, c, &acc, 7, 3, .High)
 		testing.expect_value(t, s3, Cache_State.Stale)
 		testing.expect_value(t, v3.gen, u64(1))
 	}
@@ -193,8 +199,8 @@ test_cache_hit_miss_stale :: proc(t: ^testing.T) {
 	sync.cond_broadcast(&st.cond)
 	sync.mutex_unlock(&st.mutex)
 
-	testing.expect(t, wait_pending(&c), "gen 2 never finished")
-	cache_tick(&c)
+	testing.expect(t, wait_idle(&p, c), "gen 2 never finished")
+	frame(&p)
 	testing.expect_value(t, st.make_calls, 2)
 	testing.expect_value(t, st.destroy_calls, 1)
 
@@ -202,17 +208,17 @@ test_cache_hit_miss_stale :: proc(t: ^testing.T) {
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v, state := cache_get(&c, &acc, 7, 3)
+		v, state := cache_get(&p, c, &acc, 7, 3)
 		testing.expect_value(t, state, Cache_State.Stale)
 		testing.expect_value(t, v.gen, u64(2))
 	}
-	testing.expect(t, wait_pending(&c), "gen 3 never finished")
-	cache_tick(&c)
+	testing.expect(t, wait_idle(&p, c), "gen 3 never finished")
+	frame(&p)
 	testing.expect_value(t, st.make_calls, 3)
 
 	acc := access_open()
 	defer access_destroy(&acc)
-	v_final, s_final := cache_get(&c, &acc, 7, 3)
+	v_final, s_final := cache_get(&p, c, &acc, 7, 3)
 	testing.expect_value(t, s_final, Cache_State.Ready)
 	testing.expect_value(t, v_final.gen, u64(3))
 }
@@ -236,8 +242,7 @@ test_cache_gen_and_struct_keys :: proc(t: ^testing.T) {
 		gate_entered: int,
 	}
 	st := State{override_gen = 2}
-	c: Cache(Key, u64)
-	cache_init(&c, &p, Cache_Config(Key, u64){
+	c, _ := cache_create(&p, Cache_Config(Key, u64){
 		make = proc(ctx: rawptr, key: Key, gen: ^u64, stop: ^bool) -> (u64, Cache_Status) {
 			s := (^State)(ctx)
 			sync.mutex_lock(&s.mutex)
@@ -254,25 +259,25 @@ test_cache_gen_and_struct_keys :: proc(t: ^testing.T) {
 		},
 		ctx = &st,
 	})
-	defer cache_destroy(&c)
+	defer cache_destroy(&p, c)
 
 	acc := access_open()
 	defer access_destroy(&acc)
 
 	// Ask for gen 1; make reports it built gen 2. Next cache_get(gen=2) hits
 	// without re-rendering.
-	_, pending := cache_get(&c, &acc, Key{tag = 3, id = 42}, 1)
+	_, pending := cache_get(&p, c, &acc, Key{tag = 3, id = 42}, 1)
 	testing.expect_value(t, pending, Cache_State.Pending)
-	testing.expect(t, wait_pending(&c))
-	cache_tick(&c)
-	hit, state := cache_get(&c, &acc, Key{tag = 3, id = 42}, 2)
+	testing.expect(t, wait_idle(&p, c))
+	frame(&p)
+	hit, state := cache_get(&p, c, &acc, Key{tag = 3, id = 42}, 2)
 	testing.expect_value(t, state, Cache_State.Ready)
 	testing.expect_value(t, hit, u64(62))
 	testing.expect_value(t, st.calls, 1)
 	access_close(&acc)
 
 	// Numerically smaller gen triggers rebuild because gen is equality-only.
-	val2, ok2 := cache_wait(&c, &acc, Key{tag = 3, id = 42}, 7)
+	val2, ok2 := cache_wait(&p, c, &acc, Key{tag = 3, id = 42}, 7)
 	testing.expect(t, ok2)
 	testing.expect_value(t, val2, u64(112))
 	testing.expect_value(t, st.calls, 2)
@@ -284,7 +289,7 @@ test_cache_gen_and_struct_keys :: proc(t: ^testing.T) {
 	st.gate_on = true
 	st.gate_entered = 0
 	sync.mutex_unlock(&st.mutex)
-	_, pend2 := cache_get(&c, &acc, Key{tag = 4, id = 5}, 1)
+	_, pend2 := cache_get(&p, c, &acc, Key{tag = 4, id = 5}, 1)
 	testing.expect_value(t, pend2, Cache_State.Pending)
 	sync.mutex_lock(&st.mutex)
 	for st.gate_entered == 0 do sync.cond_wait(&st.cond, &st.mutex)
@@ -292,7 +297,7 @@ test_cache_gen_and_struct_keys :: proc(t: ^testing.T) {
 	sync.cond_broadcast(&st.cond)
 	sync.mutex_unlock(&st.mutex)
 
-	wval, wok := cache_wait(&c, &acc, Key{tag = 4, id = 5}, 2)
+	wval, wok := cache_wait(&p, c, &acc, Key{tag = 4, id = 5}, 2)
 	testing.expect(t, wok)
 	testing.expect_value(t, wval, u64(25))
 	testing.expect_value(t, st.calls, 3)
@@ -305,31 +310,30 @@ test_cache_failed_vs_cancelled :: proc(t: ^testing.T) {
 	defer pool_destroy(&p)
 
 	st := Test_State{fail_gen = 1, cancel_gen = 3}
-	c: Cache(int, Test_Val)
-	cache_init(&c, &p, basic_cfg(&st))
-	defer cache_destroy(&c)
+	c, _ := cache_create(&p, basic_cfg(&st))
+	defer cache_destroy(&p, c)
 
 	// Failed with no prior value returns zero and is terminal for its gen.
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		_, s := cache_get(&c, &acc, 1, 1)
+		_, s := cache_get(&p, c, &acc, 1, 1)
 		testing.expect_value(t, s, Cache_State.Pending)
 	}
-	testing.expect(t, wait_pending(&c))
-	cache_tick(&c)
+	testing.expect(t, wait_idle(&p, c))
+	frame(&p)
 	testing.expect_value(t, st.make_calls, 1)
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v1, s1 := cache_get(&c, &acc, 1, 1)
+		v1, s1 := cache_get(&p, c, &acc, 1, 1)
 		testing.expect_value(t, s1, Cache_State.Failed)
 		testing.expect_value(t, v1.seq, 0)
-		_, s2 := cache_get(&c, &acc, 1, 1)
+		_, s2 := cache_get(&p, c, &acc, 1, 1)
 		testing.expect_value(t, s2, Cache_State.Failed)
 		testing.expect_value(t, st.make_calls, 1)
 
-		_, wok := cache_wait(&c, &acc, 2, 1)
+		_, wok := cache_wait(&p, c, &acc, 2, 1)
 		testing.expect(t, !wok, "cache_wait didn't return false on Failed")
 	}
 
@@ -337,7 +341,7 @@ test_cache_failed_vs_cancelled :: proc(t: ^testing.T) {
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v, ok := cache_wait(&c, &acc, 1, 2)
+		v, ok := cache_wait(&p, c, &acc, 1, 2)
 		testing.expect(t, ok)
 		testing.expect_value(t, v.gen, u64(2))
 	}
@@ -346,29 +350,29 @@ test_cache_failed_vs_cancelled :: proc(t: ^testing.T) {
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v, state := cache_get(&c, &acc, 1, 3)
+		v, state := cache_get(&p, c, &acc, 1, 3)
 		testing.expect_value(t, state, Cache_State.Stale)
 		testing.expect_value(t, v.gen, u64(2))
 	}
-	testing.expect(t, wait_pending(&c))
+	testing.expect(t, wait_idle(&p, c))
 	destroy_before := st.destroy_calls
-	cache_tick(&c)
+	frame(&p)
 	testing.expect_value(t, st.destroy_calls, destroy_before)
 
 	st.cancel_gen = 0
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v, state := cache_get(&c, &acc, 1, 3)
+		v, state := cache_get(&p, c, &acc, 1, 3)
 		testing.expect_value(t, state, Cache_State.Stale)
 		testing.expect_value(t, v.gen, u64(2))
 	}
-	testing.expect(t, wait_pending(&c))
-	cache_tick(&c)
+	testing.expect(t, wait_idle(&p, c))
+	frame(&p)
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		v, state := cache_get(&c, &acc, 1, 3)
+		v, state := cache_get(&p, c, &acc, 1, 3)
 		testing.expect_value(t, state, Cache_State.Ready)
 		testing.expect_value(t, v.gen, u64(3))
 	}
@@ -381,34 +385,36 @@ test_cache_failed_vs_cancelled :: proc(t: ^testing.T) {
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		_, wok := cache_wait(&c, &acc, 1, 4)
+		_, wok := cache_wait(&p, c, &acc, 1, 4)
 		testing.expect(t, !wok, "cache_wait returned ok on failed gen 4")
 		testing.expect_value(t, st.destroy_calls, destroy_before)
 
-		gv, gs := cache_get(&c, &acc, 1, 4)
+		gv, gs := cache_get(&p, c, &acc, 1, 4)
 		testing.expect_value(t, gs, Cache_State.Failed)
 		testing.expect_value(t, gv.gen, u64(3))
 
-		pv, pok := cache_peek(&c, &acc, 1)
+		pv, pok := cache_peek(&p, c, &acc, 1)
 		testing.expect(t, pok)
 		testing.expect_value(t, pv.gen, u64(3))
 	}
 
-	// Subsequent gen 5 succeeds and replaces preserved gen 3 value.
+	// Subsequent gen 5 succeeds and replaces preserved gen 3 value. A lookup
+	// only builds once the pool is through with the last job.
+	testing.expect(t, wait_idle(&p, c))
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		sv, ss := cache_get(&c, &acc, 1, 5)
+		sv, ss := cache_get(&p, c, &acc, 1, 5)
 		testing.expect_value(t, ss, Cache_State.Stale)
 		testing.expect_value(t, sv.gen, u64(3))
 	}
-	testing.expect(t, wait_pending(&c))
-	cache_tick(&c)
+	testing.expect(t, wait_idle(&p, c))
+	frame(&p)
 	testing.expect_value(t, st.destroy_calls, destroy_before + 1)
 	{
 		acc := access_open()
 		defer access_destroy(&acc)
-		rv, rs := cache_get(&c, &acc, 1, 5)
+		rv, rs := cache_get(&p, c, &acc, 1, 5)
 		testing.expect_value(t, rs, Cache_State.Ready)
 		testing.expect_value(t, rv.gen, u64(5))
 	}
@@ -422,22 +428,37 @@ test_cache_headless_sequences :: proc(t: ^testing.T) {
 		if !testing.expect(t, pool_init(&p0, 0)) do return
 		defer pool_destroy(&p0)
 		st0 := Test_State{}
-		c0: Cache(int, Test_Val)
-		cache_init(&c0, &p0, basic_cfg(&st0))
-		defer cache_destroy(&c0)
+		c0, _ := cache_create(&p0, basic_cfg(&st0))
+		defer cache_destroy(&p0, c0)
 
 		acc := access_open()
 		defer access_destroy(&acc)
-		_, s := cache_get(&c0, &acc, 1, 1)
-		testing.expect_value(t, s, Cache_State.Pending)
+		// With no threads the lookup builds the value itself and returns it.
+		first, s := cache_get(&p0, c0, &acc, 1, 1)
+		testing.expect_value(t, s, Cache_State.Ready)
+		testing.expect_value(t, first.gen, u64(1))
 		access_close(&acc)
-		cache_tick(&c0)
-		v, s2 := cache_get(&c0, &acc, 1, 1)
+		frame(&p0)
+		v, s2 := cache_get(&p0, c0, &acc, 1, 1)
 		testing.expect_value(t, s2, Cache_State.Ready)
 		testing.expect_value(t, v.gen, u64(1))
+
+		// A new gen for a key this scope holds isn't built under it, where
+		// the build would wait on the scope: the old value comes back.
+		held, s3 := cache_get(&p0, c0, &acc, 1, 2)
+		testing.expect_value(t, s3, Cache_State.Stale)
+		testing.expect_value(t, held.gen, u64(1))
+		testing.expect_value(t, st0.make_calls, 1)
 		access_close(&acc)
 
-		v2, ok2 := cache_wait(&c0, &acc, 2, 5)
+		// With the scope closed it is built here, and returned at once.
+		fresh, s4 := cache_get(&p0, c0, &acc, 1, 2)
+		testing.expect_value(t, s4, Cache_State.Ready)
+		testing.expect_value(t, fresh.gen, u64(2))
+		testing.expect_value(t, st0.destroy_calls, 1)
+		access_close(&acc)
+
+		v2, ok2 := cache_wait(&p0, c0, &acc, 2, 5)
 		testing.expect(t, ok2)
 		testing.expect_value(t, v2.gen, u64(5))
 	}
@@ -447,9 +468,8 @@ test_cache_headless_sequences :: proc(t: ^testing.T) {
 	defer pool_destroy(&p)
 
 	st := Test_State{}
-	c: Cache(int, Test_Val)
-	cache_init(&c, &p, basic_cfg(&st))
-	defer cache_destroy(&c)
+	c, _ := cache_create(&p, basic_cfg(&st))
+	defer cache_destroy(&p, c)
 
 	release_worker :: proc(s: ^Test_State) {
 		time.sleep(5 * time.Millisecond)
@@ -463,9 +483,10 @@ test_cache_headless_sequences :: proc(t: ^testing.T) {
 	// while older gen is in flight.
 	acc := access_open()
 	defer access_destroy(&acc)
-	v1, ok1 := cache_wait(&c, &acc, 10, 1)
+	v1, ok1 := cache_wait(&p, c, &acc, 10, 1)
 	testing.expect(t, ok1 && v1.gen == 1)
 	access_close(&acc)
+	testing.expect(t, wait_idle(&p, c))
 
 	sync.mutex_lock(&st.mutex)
 	st.gate_on = true
@@ -474,18 +495,20 @@ test_cache_headless_sequences :: proc(t: ^testing.T) {
 	{
 		sacc := access_open()
 		defer access_destroy(&sacc)
-		stale_v, sstate := cache_get(&c, &sacc, 10, 2)
+		stale_v, sstate := cache_get(&p, c, &sacc, 10, 2)
 		testing.expect_value(t, sstate, Cache_State.Stale)
 		testing.expect_value(t, stale_v.gen, u64(1))
 	}
 	testing.expect(t, wait_entered(&st, 1))
 
 	rel := thread.create_and_start_with_poly_data(&st, release_worker)
-	v_rot, ok_rot := cache_wait(&c, &acc, 10, 3)
+	v_rot, ok_rot := cache_wait(&p, c, &acc, 10, 3)
 	thread.join(rel)
 	thread.destroy(rel)
 	testing.expect(t, ok_rot)
 	testing.expect_value(t, v_rot.gen, u64(3))
+	// The waiter is woken as gen 3 is published, before gen 2 is destroyed.
+	testing.expect(t, wait_idle(&p, c))
 	testing.expect_value(t, st.make_calls, 3)
 	testing.expect_value(t, st.destroy_calls, 2)
 	access_close(&acc)
@@ -498,12 +521,12 @@ test_cache_headless_sequences :: proc(t: ^testing.T) {
 	{
 		sacc := access_open()
 		defer access_destroy(&sacc)
-		_, sstate := cache_get(&c, &sacc, 20, 11)
+		_, sstate := cache_get(&p, c, &sacc, 20, 11)
 		testing.expect_value(t, sstate, Cache_State.Pending)
 	}
 	testing.expect(t, wait_entered(&st, 1))
 	rel2 := thread.create_and_start_with_poly_data(&st, release_worker)
-	v_hid, ok_hid := cache_wait(&c, &acc, 20, 12)
+	v_hid, ok_hid := cache_wait(&p, c, &acc, 20, 12)
 	thread.join(rel2)
 	thread.destroy(rel2)
 	testing.expect(t, ok_hid)
@@ -517,32 +540,30 @@ test_cache_expiry_and_stop :: proc(t: ^testing.T) {
 	defer pool_destroy(&p)
 
 	st := Test_State{}
-	c: Cache(int, Test_Val)
-	cache_init(&c, &p, basic_cfg(&st, evict_after = 30 * time.Millisecond, evict_ticks = 2))
-	defer cache_destroy(&c)
+	c, _ := cache_create(&p, basic_cfg(&st, evict_after = 30 * time.Millisecond, evict_ticks = 2))
+	defer cache_destroy(&p, c)
 
 	acc := access_open()
 	defer access_destroy(&acc)
-	v, ok := cache_wait(&c, &acc, 1, 1)
+	v, ok := cache_wait(&p, c, &acc, 1, 1)
 	testing.expect(t, ok && v.gen == 1)
 
 	// Pinned by `acc`: survives 3 ticks and past threshold.
 	time.sleep(50 * time.Millisecond)
-	cache_tick(&c)
-	cache_tick(&c)
-	cache_tick(&c)
+	frame(&p)
+	frame(&p)
+	frame(&p)
 	testing.expect_value(t, st.destroy_calls, 0)
 
-	main_tid := sync.current_thread_id()
-	_, pok := cache_peek(&c, nil, 1)
+	_, pok := cache_peek(&p, c, nil, 1)
 	testing.expect(t, pok)
 	access_close(&acc)
 
 	// Untouched past threshold, tick 1 keeps it alive, tick 2 evicts.
 	time.sleep(50 * time.Millisecond)
-	cache_tick(&c)
+	frame(&p)
 	testing.expect_value(t, st.destroy_calls, 0)
-	cache_tick(&c)
+	frame(&p)
 	testing.expect_value(t, st.destroy_calls, 1)
 
 	// Expired in-flight job receives stop and aborts nested lanes task.
@@ -554,8 +575,7 @@ test_cache_expiry_and_stop :: proc(t: ^testing.T) {
 		stopped_rv: bool,
 	}
 	sj := Stop_Job_Ctx{pool = &p}
-	c2: Cache(int, int)
-	cache_init(&c2, &p, Cache_Config(int, int){
+	c2, _ := cache_create(&p, Cache_Config(int, int){
 		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
 			s := (^Stop_Job_Ctx)(ctx)
 			sync.atomic_add(&s.started, 1)
@@ -571,28 +591,264 @@ test_cache_expiry_and_stop :: proc(t: ^testing.T) {
 		evict_after = 20 * time.Millisecond,
 		evict_ticks = 2,
 	})
-	defer cache_destroy(&c2)
+	defer cache_destroy(&p, c2)
 
-	_, s := cache_get(&c2, nil, 5, 1)
+	_, s := cache_get(&p, c2, nil, 5, 1)
 	testing.expect_value(t, s, Cache_State.Pending)
 	for _ in 0 ..< 5_000 {
 		if sync.atomic_load(&sj.started) > 0 do break
 		time.sleep(time.Millisecond)
 	}
 	time.sleep(35 * time.Millisecond)
-	cache_tick(&c2) // tick 1
-	cache_tick(&c2) // tick 2 -> sets stop = true on in-flight node
-	testing.expect(t, wait_pending(&c2), "stopped job never finished")
-	cache_tick(&c2) // tick 3 -> finishes Cancelled and evicts expired node
+	// Two frames past its threshold the entry has expired, and the pool's
+	// cancel thread stops its build within its next look.
+	frame(&p)
+	frame(&p)
+	testing.expect(t, wait_idle(&p, c2), "stopped job never finished")
+	frame(&p) // evicts the expired, cancelled node
 	testing.expect(t, sj.saw_stop)
 	testing.expect(t, sj.stopped_rv)
 	testing.expect_value(t, sj.ran_lanes, 0)
+}
 
-	// Confirm publish runs on cache_tick caller thread.
-	_, _ = cache_get(&c, nil, 2, 1)
-	testing.expect(t, wait_pending(&c))
-	cache_tick(&c)
-	testing.expect_value(t, st.publish_tid, main_tid)
+// The pool evicts on its own: a build request sets it sweeping once per tick,
+// and pool_tick does once a second has passed. The evicted value is destroyed
+// on a pool thread, and a cache that leaves the pool leaves the others be.
+@(test)
+test_cache_pool_sweeps :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 2)) do return
+	defer pool_destroy(&p)
+
+	Sweep_State :: struct {
+		destroys:    int,
+		destroy_tid: int,
+	}
+	st: Sweep_State
+	cfg := Cache_Config(int, int) {
+		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+			return key, .Ok
+		},
+		destroy = proc(ctx: rawptr, val: int) {
+			s := (^Sweep_State)(ctx)
+			sync.atomic_store(&s.destroy_tid, sync.current_thread_id())
+			sync.atomic_add(&s.destroys, 1)
+		},
+		ctx = &st,
+		evict_after = 5 * time.Millisecond,
+		evict_ticks = 1,
+	}
+	c, c_ok := cache_create(&p, cfg)
+	if !testing.expect(t, c_ok) do return
+	defer cache_destroy(&p, c)
+	other, other_ok := cache_create(&p, cfg)
+	if !testing.expect(t, other_ok) do return
+
+	destroyed :: proc(s: ^Sweep_State, n: int) -> bool {
+		for _ in 0 ..< 5_000 {
+			if sync.atomic_load(&s.destroys) >= n do return true
+			time.sleep(time.Millisecond)
+		}
+		return false
+	}
+
+	// Key 1 expires; asking for key 2 is what sets the pool sweeping.
+	_, ok := cache_wait(&p, c, nil, 1, 1)
+	testing.expect(t, ok)
+	time.sleep(10 * time.Millisecond)
+	pool_tick(&p)
+	_, _ = cache_get(&p, c, nil, 2, 1)
+	testing.expect(t, destroyed(&st, 1), "a build request never set the pool sweeping")
+	testing.expect(t, sync.atomic_load(&st.destroy_tid) != sync.current_thread_id(), "an evicted value was destroyed on the caller's thread")
+
+	// Key 2 expires with nothing asked for; a tick a second after the last
+	// sweep is what sets the pool sweeping.
+	testing.expect(t, wait_idle(&p, c))
+	time.sleep(10 * time.Millisecond)
+	pool_tick(&p)
+	testing.expect_value(t, sync.atomic_load(&st.destroys), 1)
+	sync.atomic_store(&p.caches.swept_ns, i64(time.tick_since(p.epoch)) - i64(SWEEP_EVERY))
+	pool_tick(&p)
+	testing.expect(t, destroyed(&st, 2), "a tick a second after the last sweep never set the pool sweeping")
+
+	// With `other` gone the pool sweeps on.
+	_, ok = cache_wait(&p, other, nil, 9, 1)
+	testing.expect(t, ok)
+	cache_destroy(&p, other)
+	testing.expect_value(t, sync.atomic_load(&st.destroys), 3)
+	_, ok = cache_wait(&p, c, nil, 3, 1)
+	testing.expect(t, ok)
+	testing.expect(t, wait_idle(&p, c))
+	time.sleep(10 * time.Millisecond)
+	frame(&p)
+	testing.expect_value(t, sync.atomic_load(&st.destroys), 4)
+}
+
+// A cache is a row of its pool's: a destroyed cache's row goes to the next
+// under a handle the old one doesn't match, and the pool destroys the caches
+// left on it, values and all.
+@(test)
+test_cache_handles :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 2)) do return
+
+	st := Test_State{}
+	zero: Cache(int, Test_Val)
+	cache_destroy(&p, zero)
+
+	a, a_ok := cache_create(&p, basic_cfg(&st))
+	b, b_ok := cache_create(&p, basic_cfg(&st))
+	if !testing.expect(t, a_ok && b_ok) do return
+	testing.expect(t, a.handle != 0 && b.handle != 0 && a.handle != b.handle)
+	cache_destroy(&p, a)
+	again, again_ok := cache_create(&p, basic_cfg(&st))
+	if !testing.expect(t, again_ok) do return
+	testing.expect_value(t, again.handle & 0xffff, a.handle & 0xffff)
+	testing.expect(t, again.handle != a.handle, "a destroyed cache's handle still matches its row")
+
+	// More than the pool holds: the table fills and says so, and frees.
+	extra: [MAX_CACHES]Cache(int, Test_Val)
+	made := 0
+	for &c in extra {
+		ok: bool
+		if c, ok = cache_create(&p, basic_cfg(&st)); !ok do break
+		made += 1
+	}
+	testing.expect_value(t, made, MAX_CACHES - 3)
+	for c in extra[:made] do cache_destroy(&p, c)
+
+	_, ok := cache_wait(&p, b, nil, 1, 1)
+	testing.expect(t, ok)
+	_, ok = cache_wait(&p, again, nil, 2, 1)
+	testing.expect(t, ok)
+	pool_destroy(&p)
+	testing.expect_value(t, st.destroy_calls, 2)
+	for v in st.live_seqs do testing.expect(t, !v, "the pool left a value alive")
+}
+
+// A value is visible as soon as its job has built it, with no tick.
+@(test)
+test_cache_publishes_without_tick :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 2)) do return
+	defer pool_destroy(&p)
+	st := Test_State{}
+	c, _ := cache_create(&p, basic_cfg(&st))
+	defer cache_destroy(&p, c)
+
+	_, s := cache_get(&p, c, nil, 1, 1)
+	testing.expect_value(t, s, Cache_State.Pending)
+	testing.expect(t, wait_idle(&p, c))
+	v, s2 := cache_get(&p, c, nil, 1, 1)
+	testing.expect_value(t, s2, Cache_State.Ready)
+	testing.expect_value(t, v.gen, u64(1))
+}
+
+// A job with a newer value waits for the scope holding the old one, on the
+// same thread or another, and destroys the old one only then.
+@(test)
+test_cache_replacement_waits_for_scope :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 2)) do return
+	defer pool_destroy(&p)
+	st := Test_State{}
+	c, _ := cache_create(&p, basic_cfg(&st))
+	defer cache_destroy(&p, c)
+
+	acc := access_open()
+	defer access_destroy(&acc)
+	_, ok := cache_wait(&p, c, &acc, 1, 1)
+	testing.expect(t, ok)
+	testing.expect(t, wait_idle(&p, c))
+	// Still held by `acc`; gen 2 builds and then waits.
+	old, s := cache_get(&p, c, &acc, 1, 2)
+	testing.expect_value(t, s, Cache_State.Stale)
+	for _ in 0 ..< 5_000 {
+		sync.mutex_lock(&st.mutex)
+		built := st.make_calls == 2
+		sync.mutex_unlock(&st.mutex)
+		if built do break
+		time.sleep(time.Millisecond)
+	}
+	time.sleep(20 * time.Millisecond)
+	still, s2 := cache_get(&p, c, &acc, 1, 2)
+	testing.expect_value(t, s2, Cache_State.Stale)
+	testing.expect_value(t, still.seq, old.seq)
+	testing.expect_value(t, st.destroy_calls, 0)
+
+	// A waiter on another thread gets gen 2 once the scope closes.
+	Waiter :: struct {
+		p:   ^Pool,
+		c:   Cache(int, Test_Val),
+		gen: u64,
+		ok:  bool,
+	}
+	w := Waiter{p = &p, c = c}
+	th := thread.create_and_start_with_poly_data(&w, proc(w: ^Waiter) {
+		v, ok := cache_wait(w.p, w.c, nil, 1, 2)
+		w.gen, w.ok = v.gen, ok
+	})
+	time.sleep(20 * time.Millisecond)
+	testing.expect_value(t, st.destroy_calls, 0)
+	access_close(&acc)
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect(t, w.ok)
+	testing.expect_value(t, w.gen, u64(2))
+	testing.expect(t, wait_idle(&p, c))
+	testing.expect_value(t, st.destroy_calls, 1)
+}
+
+// A build a cache_wait is blocked on outlives evict_after while the main loop
+// ticks: it is neither stopped nor is its node evicted.
+@(test)
+test_cache_wait_outlives_expiry :: proc(t: ^testing.T) {
+	p: Pool
+	if !testing.expect(t, pool_init(&p, 2)) do return
+	defer pool_destroy(&p)
+
+	Slow :: struct {
+		p:      ^Pool,
+		c:      Cache(int, int),
+		makes:  int,
+		stops:  int,
+		result: int,
+		ok:     bool,
+	}
+	sl: Slow
+	c, _ := cache_create(&p, Cache_Config(int, int){
+		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (int, Cache_Status) {
+			s := (^Slow)(ctx)
+			sync.atomic_add(&s.makes, 1)
+			for _ in 0 ..< 100 {
+				if sync.atomic_load(stop) {
+					sync.atomic_add(&s.stops, 1)
+					return 0, .Cancelled
+				}
+				time.sleep(time.Millisecond)
+			}
+			return 7, .Ok
+		},
+		ctx         = &sl,
+		evict_after = 10 * time.Millisecond,
+		evict_ticks = 1,
+	})
+	defer cache_destroy(&p, c)
+	sl.p, sl.c = &p, c
+
+	th := thread.create_and_start_with_poly_data(&sl, proc(s: ^Slow) {
+		s.result, s.ok = cache_wait(s.p, s.c, nil, 3, 1)
+	})
+	for _ in 0 ..< 60 {
+		frame(&p)
+		time.sleep(5 * time.Millisecond)
+	}
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect(t, sl.ok)
+	testing.expect_value(t, sl.result, 7)
+	testing.expect_value(t, sync.atomic_load(&sl.makes), 1)
+	testing.expect_value(t, sync.atomic_load(&sl.stops), 0)
 }
 
 @(test)
@@ -601,15 +857,14 @@ test_cache_stripe_contention :: proc(t: ^testing.T) {
 	if !testing.expect(t, pool_init(&p, 4)) do return
 	defer pool_destroy(&p)
 
-	c: Cache(int, u64)
-	cache_init(&c, &p, Cache_Config(int, u64){
+	c, _ := cache_create(&p, Cache_Config(int, u64){
 		make = proc(ctx: rawptr, key: int, gen: ^u64, stop: ^bool) -> (u64, Cache_Status) {
 			return u64(key) * 1000 + gen^, .Ok
 		},
 	})
-	defer cache_destroy(&c)
+	defer cache_destroy(&p, c)
 
-	for &s in c.stripes {
+	for &s in cache_table(&p, c).stripes {
 		testing.expect(t, uintptr(&s) % 128 == 0, "stripe not aligned to 128 bytes")
 	}
 
@@ -617,7 +872,7 @@ test_cache_stripe_contention :: proc(t: ^testing.T) {
 	stripe_keys: [16]int
 	found := 0
 	for k := 0; found < len(stripe_keys); k += 1 {
-		_, si := slot_and_stripe(&c, k)
+		_, si := slot_and_stripe(cache_table(&p, c), k)
 		if si == 0 {
 			stripe_keys[found] = k
 			found += 1
@@ -626,7 +881,8 @@ test_cache_stripe_contention :: proc(t: ^testing.T) {
 
 	// Phase 1: concurrent builds, waits, and ticks on stripe 0 across changing gens.
 	Worker_Ctx :: struct {
-		c:      ^Cache(int, u64),
+		p:      ^Pool,
+		c:      Cache(int, u64),
 		keys:   ^[16]int,
 		id:     int,
 		pinned: bool,
@@ -635,19 +891,19 @@ test_cache_stripe_contention :: proc(t: ^testing.T) {
 	wctx: [8]Worker_Ctx
 	threads: [8]^thread.Thread
 	for i in 0 ..< len(threads) {
-		wctx[i] = {c = &c, keys = &stripe_keys, id = i}
+		wctx[i] = {p = &p, c = c, keys = &stripe_keys, id = i}
 		threads[i] = thread.create_and_start_with_poly_data(&wctx[i], proc(w: ^Worker_Ctx) {
 			for iter in 0 ..< 200 {
 				k := w.keys[(iter + w.id) % len(w.keys)]
 				gen := u64(iter % 3 + 1)
 				if iter % 10 == 0 {
-					v, ok := cache_wait(w.c, nil, k, gen)
+					v, ok := cache_wait(w.p, w.c, nil, k, gen)
 					if !ok || v != u64(k) * 1000 + gen do sync.atomic_add(&w.bad, 1)
 				} else if iter % 5 == 0 {
-					v, ok := cache_peek(w.c, nil, k)
+					v, ok := cache_peek(w.p, w.c, nil, k)
 					if ok && v % 1000 == 0 do sync.atomic_add(&w.bad, 1)
 				} else {
-					v, state := cache_get(w.c, nil, k, gen)
+					v, state := cache_get(w.p, w.c, nil, k, gen)
 					if state == .Ready && v != u64(k) * 1000 + gen do sync.atomic_add(&w.bad, 1)
 					if state == .Stale && v / 1000 != u64(k) do sync.atomic_add(&w.bad, 1)
 				}
@@ -655,7 +911,7 @@ test_cache_stripe_contention :: proc(t: ^testing.T) {
 		})
 	}
 	for _ in 0 ..< 20 {
-		cache_tick(&c)
+		frame(&p)
 		time.sleep(time.Millisecond)
 	}
 	for th in threads {
@@ -667,21 +923,21 @@ test_cache_stripe_contention :: proc(t: ^testing.T) {
 	// Phase 2: settle all 16 stripe-0 keys at gen 3, then hammer pinned reads
 	// concurrently under Access scopes.
 	for k in stripe_keys {
-		v, ok := cache_wait(&c, nil, k, 3)
+		v, ok := cache_wait(&p, c, nil, k, 3)
 		testing.expect(t, ok && v == u64(k) * 1000 + 3)
 	}
 	for i in 0 ..< len(threads) {
-		wctx[i] = {c = &c, keys = &stripe_keys, id = i, pinned = true}
+		wctx[i] = {p = &p, c = c, keys = &stripe_keys, id = i, pinned = true}
 		threads[i] = thread.create_and_start_with_poly_data(&wctx[i], proc(w: ^Worker_Ctx) {
 			acc := access_open()
 			defer access_destroy(&acc)
 			for iter in 0 ..< 200 {
 				k := w.keys[(iter + w.id) % len(w.keys)]
 				if iter % 4 == 0 {
-					v, ok := cache_peek(w.c, &acc, k)
+					v, ok := cache_peek(w.p, w.c, &acc, k)
 					if !ok || v != u64(k) * 1000 + 3 do sync.atomic_add(&w.bad, 1)
 				} else {
-					v, state := cache_get(w.c, &acc, k, 3)
+					v, state := cache_get(w.p, w.c, &acc, k, 3)
 					if state != .Ready || v != u64(k) * 1000 + 3 do sync.atomic_add(&w.bad, 1)
 				}
 				access_close(&acc)
@@ -693,7 +949,7 @@ test_cache_stripe_contention :: proc(t: ^testing.T) {
 		thread.destroy(th)
 	}
 	for w in wctx do testing.expect_value(t, w.bad, 0)
-	cache_tick(&c)
+	frame(&p)
 }
 
 @(test)
@@ -712,8 +968,7 @@ test_cache_arena_leaks_and_reuse :: proc(t: ^testing.T) {
 	defer pool_destroy(&p)
 
 	st := Test_State{}
-	c: Cache(int, Test_Val)
-	cache_init(&c, &p, basic_cfg(&st, evict_after = 10 * time.Millisecond, evict_ticks = 2), alloc)
+	c, _ := cache_create(&p, basic_cfg(&st, evict_after = 10 * time.Millisecond, evict_ticks = 2))
 
 	// Single Access reused across frames allocates overflow storage once for > 64 pins.
 	acc := access_open(alloc)
@@ -721,13 +976,13 @@ test_cache_arena_leaks_and_reuse :: proc(t: ^testing.T) {
 	allocs_after_r0: i64
 	for round in 0 ..< 3 {
 		for k in 0 ..< 160 {
-			v, ok := cache_wait(&c, &acc, k, u64(round + 1))
+			v, ok := cache_wait(&p, c, &acc, k, u64(round + 1))
 			testing.expect(t, ok && v.gen == u64(round + 1))
 		}
 		access_close(&acc)
 
 		used := uint(0)
-		for &s in c.stripes do used += virtual.arena_total_used(&s.arena)
+		for &s in cache_table(&p, c).stripes do used += virtual.arena_total_used(&s.arena)
 		if round == 0 {
 			round1_used = used
 			allocs_after_r0 = track.total_allocation_count
@@ -738,22 +993,22 @@ test_cache_arena_leaks_and_reuse :: proc(t: ^testing.T) {
 		}
 
 		time.sleep(20 * time.Millisecond)
-		cache_tick(&c)
-		cache_tick(&c)
-		for &s in c.stripes do testing.expect_value(t, sync.atomic_load_explicit(&s.node_count, .Relaxed), 0)
+		frame(&p)
+		frame(&p)
+		for &s in cache_table(&p, c).stripes do testing.expect_value(t, sync.atomic_load_explicit(&s.node_count, .Relaxed), 0)
 	}
 
-	// Verify cache_destroy cleans up live values AND unpublished Finished values.
-	_, ok := cache_wait(&c, &acc, 1, 10)
+	// Verify cache_destroy cleans up every live value.
+	_, ok := cache_wait(&p, c, &acc, 1, 10)
 	testing.expect(t, ok)
 	access_close(&acc)
 
-	_, st2 := cache_get(&c, &acc, 2, 10)
+	_, st2 := cache_get(&p, c, &acc, 2, 10)
 	testing.expect_value(t, st2, Cache_State.Pending)
 	access_destroy(&acc)
-	testing.expect(t, wait_pending(&c))
+	testing.expect(t, wait_idle(&p, c))
 
-	cache_destroy(&c)
+	cache_destroy(&p, c)
 
 	for v in st.live_seqs do testing.expect(t, !v, "value leaked without destroy")
 }

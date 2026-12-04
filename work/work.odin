@@ -24,6 +24,7 @@ import "base:runtime"
 import "core:os"
 import "core:sync"
 import "core:thread"
+import "core:time"
 
 Priority :: enum u8 {
 	// Frame work, and work the user waits to see.
@@ -51,7 +52,64 @@ Lane_Proc :: #type proc(data: rawptr, lane, lanes: int)
 Pool :: struct {
 	sets:      [Priority]Set,
 	allocator: runtime.Allocator,
+	// The app's frames, counted by pool_tick. A cache entry expires only once
+	// frames have passed since its last use, so a stalled app evicts nothing.
+	tick:      u64,
+	epoch:     time.Tick,
+	caches:    Pool_Caches,
 }
+
+// The caches on a pool, and the two things the pool does for them all. A
+// sweep job on the Low set evicts their expired entries, so `destroy` runs
+// on pool threads, as `make` does. A cancel thread stops builds whose entry
+// has expired: every pool thread may be inside a build, so none of them can
+// be the one to notice. It runs none of a cache's own code, and is blocked
+// whenever no build is in flight.
+@(private)
+Pool_Caches :: struct {
+	mutex:      sync.Mutex,
+	// A cache waits here to leave while the sweep job is inside it.
+	left:       sync.Cond,
+	// Row 0 is never handed out, so a zero handle names no cache. Rows never
+	// move: a lookup reads its own row without the mutex.
+	rows:       [MAX_CACHES]Pool_Cache,
+	used:       int, // rows handed out so far, counting row 0
+	count:      int, // atomic, for pool_tick
+	// One sweep at a time, and at most one per tick unless a second has passed.
+	sweep:      Job,
+	sweeping:   bool, // atomic
+	swept_tick: u64, // atomic
+	swept_ns:   i64, // atomic, since the pool's epoch
+	// Started with the first cache; none on a pool with no threads.
+	canceller:  ^thread.Thread,
+	building:   sync.Futex, // builds in flight, which the cancel thread sleeps on at zero
+	stop:       sync.Futex,
+}
+
+// A cache's row in its pool's table: where a handle finds the cache, and how
+// the pool reaches it knowing nothing of its types. A free row has no table.
+@(private)
+Pool_Cache :: struct {
+	table:   rawptr,
+	evict:   proc(table: rawptr),
+	cancel:  proc(table: rawptr),
+	destroy: proc(table: rawptr),
+	// Bumped when the cache is destroyed, so its handles stop matching.
+	gen:     u16,
+	// The sweep job is inside `evict`, under the table's mutex.
+	busy:    bool,
+}
+
+// The most caches a pool holds at once.
+MAX_CACHES :: 256
+
+// The sweep job runs when a build is asked for, once per tick, and when a
+// second has passed since the last; the cancel thread looks every 50 ms
+// while builds run.
+@(private)
+SWEEP_EVERY :: time.Second
+@(private)
+CANCEL_EVERY :: 50 * time.Millisecond
 
 @(private)
 Set :: struct {
@@ -128,6 +186,9 @@ List :: struct($T: typeid) {
 current: Priority
 @(private, thread_local)
 current_stop: ^bool
+// Whether this is one of a pool's threads.
+@(private, thread_local)
+in_worker: bool
 
 // One thread fewer than the logical cores, for the caller that helps with its
 // own wide tasks.
@@ -141,14 +202,19 @@ default_threads :: proc() -> int {
 // made too few.
 pool_init :: proc(p: ^Pool, threads: int, allocator := context.allocator) -> bool {
 	assert(threads >= 0)
-	p^ = {allocator = allocator}
+	p^ = {allocator = allocator, epoch = time.tick_now()}
 	names := [Priority]string{.High = "work high", .Low = "work low"}
 	counts := [Priority]int{.High = threads, .Low = low_threads(threads)}
+	// Each thread gets its own default temp allocator (core:thread gives the
+	// default one per-thread state), whatever the caller's context holds, so
+	// the pool can free it and no two threads share one.
+	ctx := context
+	ctx.temp_allocator.procedure = runtime.default_temp_allocator_proc
 	for &s, priority in p.sets {
 		s.priority = priority
 		s.threads = make([]^thread.Thread, counts[priority], allocator)
 		for &t in s.threads {
-			t = thread.create_and_start_with_poly_data(&s, worker, init_context = context, name = names[priority])
+			t = thread.create_and_start_with_poly_data(&s, worker, init_context = ctx, name = names[priority])
 			if t == nil {
 				pool_destroy(p)
 				return false
@@ -167,9 +233,26 @@ low_threads :: proc(threads: int) -> int {
 	return clamp(efficiency > 0 ? efficiency : physical - 1, min(threads, 1), threads)
 }
 
-// Stops the threads once the jobs they run return. No wide task may be open
-// and no job queued.
+// Destroys the caches left on the pool, as cache_destroy does, then stops the
+// threads once the jobs they run return. No wide task may be open and no job
+// queued.
 pool_destroy :: proc(p: ^Pool) {
+	r := &p.caches
+	for i in 1 ..< r.used {
+		row := &r.rows[i]
+		if row.table == nil do continue
+		destroy := row.destroy
+		destroy(pool_cache_remove(p, u32(i) | u32(row.gen) << 16))
+	}
+	if !job_settled(&r.sweep) do join(&r.sweep)
+	if r.canceller != nil {
+		sync.atomic_store(&r.stop, 1)
+		sync.atomic_add(&r.building, 1)
+		sync.futex_broadcast(&r.stop)
+		sync.futex_broadcast(&r.building)
+		thread.join(r.canceller)
+		thread.destroy(r.canceller)
+	}
 	for &s in p.sets {
 		sync.lock(&s.mutex)
 		assert(s.maps.head == nil, "a wide task is open while its pool is destroyed")
@@ -186,6 +269,161 @@ pool_destroy :: proc(p: ^Pool) {
 		delete(s.threads, p.allocator)
 	}
 	p^ = {}
+}
+
+// Counts a frame: call it once per frame from the app's main loop, for every
+// cache on the pool. It costs one increment, and once a second it queues the
+// sweep that evicts expired entries (see Pool_Caches); nothing here waits.
+pool_tick :: proc(p: ^Pool) {
+	sync.atomic_add(&p.tick, 1)
+	r := &p.caches
+	if sync.atomic_load_explicit(&r.count, .Relaxed) == 0 do return
+	if i64(time.tick_since(p.epoch)) - sync.atomic_load_explicit(&r.swept_ns, .Relaxed) >= i64(SWEEP_EVERY) do sweep_request(p, timed = true)
+}
+
+// Queues the sweep job unless one is queued or running, or (when a build asks
+// for it) one already ran this tick: nothing new expires within a tick.
+@(private)
+sweep_request :: proc(p: ^Pool, timed := false) {
+	r := &p.caches
+	tick := sync.atomic_load(&p.tick)
+	if !timed && sync.atomic_load(&r.swept_tick) == tick do return
+	if _, won := sync.atomic_compare_exchange_strong(&r.sweeping, false, true); !won do return
+	// The last sweep cleared the flag, but its thread may be a moment short
+	// of marking the job done; this caller doesn't wait for that.
+	if !job_settled(&r.sweep) {
+		sync.atomic_store(&r.sweeping, false)
+		return
+	}
+	sync.atomic_store(&r.swept_tick, tick)
+	sync.atomic_store(&r.swept_ns, i64(time.tick_since(p.epoch)))
+	r.sweep = {
+		procedure = proc(data: rawptr) {
+			p := (^Pool)(data)
+			sweep_caches(p)
+			sync.atomic_store(&p.caches.sweeping, false)
+		},
+		data = p,
+	}
+	spawn(p, &r.sweep, .Low)
+}
+
+// Evicts every cache's expired entries. A cache's `evict` runs its destroy
+// callback, so the table's mutex isn't held across it: the row is marked
+// busy instead, and a cache leaving the table waits for that to clear.
+@(private)
+sweep_caches :: proc(p: ^Pool) {
+	r := &p.caches
+	sync.lock(&r.mutex)
+	for i := 1; i < r.used; i += 1 {
+		e := &r.rows[i]
+		if e.table == nil do continue
+		e.busy = true
+		sync.unlock(&r.mutex)
+		e.evict(e.table)
+		sync.lock(&r.mutex)
+		e.busy = false
+		sync.cond_broadcast(&r.left)
+	}
+	sync.unlock(&r.mutex)
+}
+
+// Runs a sweep on the calling thread, after any that is running: for the
+// tests, which check what a sweep left.
+@(private)
+pool_sweep :: proc(p: ^Pool) {
+	r := &p.caches
+	for {
+		if _, won := sync.atomic_compare_exchange_strong(&r.sweeping, false, true); won do break
+		time.sleep(100 * time.Microsecond)
+	}
+	sweep_caches(p)
+	sync.atomic_store(&r.sweeping, false)
+}
+
+// Gives a cache the lowest free row, starting the cancel thread with the
+// first. False if the table is full or the OS made no thread.
+@(private)
+pool_cache_add :: proc(p: ^Pool, table: rawptr, evict, cancel, destroy: proc(table: rawptr)) -> (handle: u32, ok: bool) {
+	r := &p.caches
+	sync.guard(&r.mutex)
+	r.used = max(r.used, 1)
+	slot := 1
+	for slot < r.used && r.rows[slot].table != nil do slot += 1
+	if slot == MAX_CACHES do return 0, false
+	if r.canceller == nil && len(p.sets[.High].threads) > 0 {
+		r.canceller = thread.create_and_start_with_poly_data(p, canceller, name = "work cancel")
+		if r.canceller == nil do return 0, false
+	}
+	r.used = max(r.used, slot + 1)
+	row := &r.rows[slot]
+	row.table, row.evict, row.cancel, row.destroy = table, evict, cancel, destroy
+	sync.atomic_add(&r.count, 1)
+	return u32(slot) | u32(row.gen) << 16, true
+}
+
+// The cache a handle names. Its row is the handle's until the cache is
+// destroyed, which no lookup may run beside.
+@(private)
+pool_cache_table :: #force_inline proc(p: ^Pool, handle: u32) -> rawptr {
+	slot := handle & 0xffff
+	assert(slot < MAX_CACHES, "no such cache")
+	row := &p.caches.rows[slot]
+	assert(row.table != nil && row.gen == u16(handle >> 16), "no such cache: a zero handle, or one already destroyed")
+	return row.table
+}
+
+// Frees a cache's row once no sweep is inside the cache, and returns its
+// table; the cancel thread holds the mutex while it looks, so it is out too.
+@(private)
+pool_cache_remove :: proc(p: ^Pool, handle: u32) -> rawptr {
+	r := &p.caches
+	sync.guard(&r.mutex)
+	table := pool_cache_table(p, handle)
+	row := &r.rows[handle & 0xffff]
+	for row.busy do sync.cond_wait(&r.left, &r.mutex)
+	row.table = nil
+	row.gen += 1
+	sync.atomic_sub(&r.count, 1)
+	return table
+}
+
+@(private)
+pool_build_began :: proc(p: ^Pool) {
+	if sync.atomic_add(&p.caches.building, 1) == 0 do sync.futex_signal(&p.caches.building)
+}
+
+@(private)
+pool_build_ended :: proc(p: ^Pool) {
+	sync.atomic_sub(&p.caches.building, 1)
+}
+
+@(private)
+canceller :: proc(p: ^Pool) {
+	r := &p.caches
+	for sync.atomic_load(&r.stop) == 0 {
+		if sync.atomic_load(&r.building) == 0 {
+			sync.futex_wait(&r.building, 0)
+			continue
+		}
+		// Woken early only by pool_destroy.
+		sync.futex_wait_with_timeout(&r.stop, 0, CANCEL_EVERY)
+		if sync.atomic_load(&r.stop) != 0 do break
+		sync.lock(&r.mutex)
+		for &e in r.rows[:r.used] {
+			if e.table != nil do e.cancel(e.table)
+		}
+		sync.unlock(&r.mutex)
+	}
+}
+
+// Whether the pool is through with a job: its thread marks it done a few
+// instructions after its procedure returns, and until then the job is
+// neither written again nor freed.
+@(private)
+job_settled :: #force_inline proc(job: ^Job) -> bool {
+	state := sync.atomic_load_explicit(&job.state, .Acquire)
+	return state == .Idle || state == .Done
 }
 
 // Returns the most lanes a wide task on this pool runs, whatever thread asks:
@@ -331,12 +569,15 @@ worker :: proc(s: ^Set) {
 	defer if context.temp_allocator.procedure == runtime.default_temp_allocator_proc {
 		runtime.default_temp_allocator_destroy(auto_cast context.temp_allocator.data)
 	}
-	current = s.priority
+	current, in_worker = s.priority, true
 	_set_class(s.priority)
 
+	// Whether the temp allocator has been freed since the last task.
+	freed := true
 	sync.lock(&s.mutex)
 	for !s.stopping {
 		if m := open_map(s); m != nil {
+			freed = false
 			m.workers += 1
 			sync.unlock(&s.mutex)
 			drain(m)
@@ -344,6 +585,7 @@ worker :: proc(s: ^Set) {
 			m.workers -= 1
 			if m.workers == 0 && m.waiting do sync.cond_broadcast(&s.done)
 		} else if job := s.jobs.head; job != nil {
+			freed = false
 			unlink(&s.jobs, job)
 			sync.atomic_store(&job.state, .Running)
 			sync.unlock(&s.mutex)
@@ -356,8 +598,14 @@ worker :: proc(s: ^Set) {
 			waited := job.waited
 			sync.atomic_store_explicit(&job.state, .Done, .Release)
 			if waited do sync.cond_broadcast(&s.done)
-		} else {
+		} else if !freed {
+			// Outside the lock, which the frees would otherwise hold against
+			// the next task's caller; then look for work once more.
+			sync.unlock(&s.mutex)
 			free_all(context.temp_allocator)
+			freed = true
+			sync.lock(&s.mutex)
+		} else {
 			s.idle += 1
 			sync.cond_wait(&s.work, &s.mutex)
 			s.idle -= 1

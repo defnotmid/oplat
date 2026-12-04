@@ -605,17 +605,27 @@ test_stopped_lanes_free_workers :: proc(t: ^testing.T) {
 
 	Stopping :: struct {
 		p:        ^Pool,
+		caller:   int,
 		stop:     bool,
 		first:    int,
 		next:     Job,
 		ran:      int,
 		ran_open: bool,
 	}
-	// The first lane to start stops the job, so at most it and the free
-	// workers' lanes are claimed of the Low set's low + 1, then queues the
-	// next job and waits for a free worker to run it.
+	// The caller's first lane stops the job, so at most it and the free
+	// worker's lane are claimed of the Low set's low + 1, then queues the
+	// next job and waits for the free worker to run it. The free worker's
+	// lane waits for that stop: were it the one to stop the job and wait,
+	// the caller would be held in the task and no worker would be free.
 	first_lane :: proc(data: rawptr, lane, n_lanes: int) {
 		s := (^Stopping)(data)
+		if sync.current_thread_id() != s.caller {
+			for _ in 0 ..< 10_000 {
+				if sync.atomic_load(&s.stop) do break
+				time.sleep(time.Millisecond)
+			}
+			return
+		}
 		if sync.atomic_add(&s.first, 1) != 0 do return
 		sync.atomic_store(&s.stop, true)
 		spawn(s.p, &s.next, .Low)
@@ -626,6 +636,7 @@ test_stopped_lanes_free_workers :: proc(t: ^testing.T) {
 	job := Job{
 		procedure = proc(data: rawptr) {
 			s := (^Stopping)(data)
+			s.caller = sync.current_thread_id()
 			lanes(s.p, 64, first_lane, s)
 		},
 		data = &s,
