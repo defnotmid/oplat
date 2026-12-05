@@ -982,3 +982,63 @@ test_wake_noop_without_backend :: proc(t: ^testing.T) {
 	wake()
 	wake()
 }
+
+@(test)
+test_theme_event_coalesce_and_dedup :: proc(t: ^testing.T) {
+	saved_events := g_events
+	saved_known := g_theme_known
+	saved_last := g_last_theme
+	defer {
+		g_events = saved_events
+		g_theme_known = saved_known
+		g_last_theme = saved_last
+	}
+
+	g_events = {}
+	g_theme_known = false
+	g_last_theme = {}
+
+	testing.expect(t, !is_droppable_event(.Theme_Change), "Theme_Change must not be droppable")
+
+	// First theme_sync_and_emit records initial state without queuing an event.
+	t0 := System_Theme{scheme = .Dark, accent = [3]u8{10, 20, 30}}
+	testing.expect(t, !theme_sync_and_emit(t0), "initial theme sync must not emit Theme_Change")
+	testing.expect_value(t, g_events.count, 0)
+
+	// Identical state is deduplicated.
+	testing.expect(t, !theme_sync_and_emit(t0), "unchanged theme must not emit Theme_Change")
+	testing.expect_value(t, g_events.count, 0)
+
+	// Changed scheme or accent emits Theme_Change (window == 0) and consecutive ones coalesce.
+	t1 := System_Theme{scheme = .Light, accent = [3]u8{10, 20, 30}}
+	t2 := System_Theme{scheme = .Light, accent = [3]u8{40, 50, 60}}
+	testing.expect(t, theme_sync_and_emit(t1))
+	testing.expect(t, theme_sync_and_emit(t2))
+	testing.expect_value(t, g_events.count, 1)
+
+	out: [4]Event
+	got := ring_drain(&g_events, out[:])
+	testing.expect_value(t, len(got), 1)
+	if len(got) == 1 {
+		testing.expect_value(t, got[0].kind, Event_Kind.Theme_Change)
+		testing.expect_value(t, got[0].window, Window(0))
+		testing.expect_value(t, got[0].theme, t2)
+	}
+
+	// Theme_Change survives a droppable flood.
+	ring: Event_Ring
+	ring_push(&ring, Event{kind = .Theme_Change, theme = t1})
+	for i := 0; i < EVENT_RING_CAP + 20; i += 1 {
+		ring_push(&ring, Event{kind = .Mouse_Move, window = 1, x = f32(i)})
+		ring_push(&ring, Event{kind = .Frame, window = 1})
+	}
+	all: [EVENT_RING_CAP]Event
+	drained := ring_drain(&ring, all[:])
+	found := false
+	for ev in drained {
+		if ev.kind == .Theme_Change && ev.theme == t1 {
+			found = true
+		}
+	}
+	testing.expect(t, found, "Theme_Change must survive droppable flood")
+}

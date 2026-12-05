@@ -97,3 +97,26 @@ test_win32_layout_key_maps :: proc(t: ^testing.T) {
 		testing.expect_value(t, map_sc(0x0C, .Minus), Key.Minus)
 	}
 }
+
+@(test)
+test_win32_theme_helpers :: proc(t: ^testing.T) {
+	testing.expect_value(t, win32_rgb_from_dwm_color(0xC4112233), [3]u8{0x11, 0x22, 0x33})
+	testing.expect_value(t, win32_rgb_from_dwm_color(0x00AABBCC), [3]u8{0xAA, 0xBB, 0xCC})
+
+	s_match := [?]u16{'I', 'm', 'm', 'e', 'r', 's', 'i', 'v', 'e', 'C', 'o', 'l', 'o', 'r', 'S', 'e', 't', 0}
+	s_other := [?]u16{'W', 'i', 'n', 'd', 'o', 'w', 's', 'T', 'h', 'e', 'm', 'e', 0}
+	testing.expect(t, win32_utf16_equals_ascii(&s_match[0], "ImmersiveColorSet"))
+	testing.expect(t, !win32_utf16_equals_ascii(&s_other[0], "ImmersiveColorSet"))
+	testing.expect(t, !win32_utf16_equals_ascii(nil, "ImmersiveColorSet"))
+
+	saved_known := g_theme_known
+	saved_last := g_last_theme
+	defer {
+		g_theme_known = saved_known
+		g_last_theme = saved_last
+	}
+	g_theme_known = false
+	g_last_theme = {}
+	_ = system_theme()
+	testing.expect(t, g_theme_known)
+}

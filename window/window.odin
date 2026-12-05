@@ -182,6 +182,20 @@ Event_Kind :: enum u8 {
 	// Tray carries a system tray activation or menu click; ev.tray identifies
 	// the item and ev.tray_item is 0 for an icon click or the clicked Tray_Item.id.
 	Tray,
+	// Theme_Change carries the updated OS color scheme and accent in ev.theme (ev.window == 0).
+	Theme_Change,
+}
+
+Color_Scheme :: enum u8 {
+	Unknown,
+	Dark,
+	Light,
+}
+
+// System_Theme reports the OS appearance and sRGB accent color (0..255).
+System_Theme :: struct {
+	scheme: Color_Scheme,
+	accent: Maybe([3]u8),
 }
 
 // Event carries a single window or input event returned by poll or wait.
@@ -217,6 +231,7 @@ Event :: struct {
 	text_len:     u8,
 	drop_start:   u16,
 	drop_count:   u16,
+	theme:        System_Theme,
 }
 
 event_text :: proc(ev: ^Event) -> string {
@@ -344,6 +359,10 @@ g_trays: [MAX_TRAYS]Tray_Slot
 g_events: Event_Ring
 @(private)
 g_drops: Drop_Store
+@(private)
+g_theme_known: bool
+@(private)
+g_last_theme: System_Theme
 
 @(private)
 pack_handle :: proc(idx: u16, gen: u16) -> Window {
@@ -443,6 +462,9 @@ ring_push :: proc(ring: ^Event_Ring, ev: Event) {
 				return
 			case .Frame:
 				return
+			case .Theme_Change:
+				last.theme = ev.theme
+				return
 			}
 		}
 	}
@@ -502,6 +524,24 @@ ring_drain :: proc(ring: ^Event_Ring, out: []Event) -> []Event {
 @(private)
 push_event :: proc(ev: Event) {
 	ring_push(&g_events, ev)
+}
+
+@(private)
+theme_sync_and_emit :: proc(cur: System_Theme) -> bool {
+	if !g_theme_known {
+		g_last_theme = cur
+		g_theme_known = true
+		return false
+	}
+	if cur == g_last_theme {
+		return false
+	}
+	g_last_theme = cur
+	push_event(Event{
+		kind  = .Theme_Change,
+		theme = cur,
+	})
+	return true
 }
 
 // push_text_events splits text cleanly on UTF-8 rune boundaries across consecutive
@@ -1044,6 +1084,12 @@ wake :: proc() {
 	backend_wake()
 }
 
+// system_theme returns the current OS color scheme and sRGB accent color.
+// May be called before open() (from the main thread).
+system_theme :: proc() -> System_Theme {
+	return backend_system_theme()
+}
+
 // A wait as the OS calls take it: whole milliseconds, rounded up, and -1 for
 // no limit.
 @(private)
@@ -1403,6 +1449,8 @@ shutdown :: proc() {
 		}
 	}
 	g_events = {}
+	g_theme_known = false
+	g_last_theme = {}
 	drop_store_free(&g_drops)
 	backend_shutdown()
 }

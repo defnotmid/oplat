@@ -51,6 +51,8 @@ DBUS_TYPE_VARIANT :: c.int('v')
 DBUS_TYPE_STRUCT :: c.int('r')
 @(private)
 DBUS_TYPE_DICT_ENTRY :: c.int('e')
+@(private)
+DBUS_TYPE_DOUBLE :: c.int('d')
 
 @(private)
 MAX_DBUS_WATCHES :: 8
@@ -94,6 +96,7 @@ DBus_Api :: struct {
 	error_is_set:                    proc "c" (err: ^DBus_Error) -> u32,
 	bus_get_private:                 proc "c" (type: c.int, err: ^DBus_Error) -> rawptr,
 	bus_request_name:                proc "c" (conn: rawptr, name: cstring, flags: c.uint, err: ^DBus_Error) -> c.int,
+	bus_add_match:                   proc "c" (conn: rawptr, rule: cstring, err: ^DBus_Error),
 	connection_set_exit_on_disconn:  proc "c" (conn: rawptr, exit_on_disconnect: u32),
 	connection_close:                proc "c" (conn: rawptr),
 	connection_unref:                proc "c" (conn: rawptr),
@@ -105,6 +108,17 @@ DBus_Api :: struct {
 	connection_send_with_reply_blk:  proc "c" (conn: rawptr, msg: rawptr, timeout_ms: c.int, err: ^DBus_Error) -> rawptr,
 	connection_register_object_path: proc "c" (conn: rawptr, path: cstring, vtable: ^DBus_Object_Path_VTable, user_data: rawptr) -> u32,
 	connection_unregister_obj_path:  proc "c" (conn: rawptr, path: cstring) -> u32,
+	connection_add_filter:           proc "c" (
+		conn: rawptr,
+		function: proc "c" (conn: rawptr, msg: rawptr, user_data: rawptr) -> c.int,
+		user_data: rawptr,
+		free_data_function: rawptr,
+	) -> u32,
+	connection_remove_filter:        proc "c" (
+		conn: rawptr,
+		function: proc "c" (conn: rawptr, msg: rawptr, user_data: rawptr) -> c.int,
+		user_data: rawptr,
+	),
 	connection_set_watch_functions:  proc "c" (
 		conn: rawptr,
 		add_fn: proc "c" (watch: rawptr, data: rawptr) -> u32,
@@ -123,6 +137,7 @@ DBus_Api :: struct {
 	message_new_signal:              proc "c" (path, iface, name: cstring) -> rawptr,
 	message_unref:                   proc "c" (msg: rawptr),
 	message_is_method_call:          proc "c" (msg: rawptr, iface, method: cstring) -> u32,
+	message_is_signal:               proc "c" (msg: rawptr, iface, signal_name: cstring) -> u32,
 	message_get_interface:           proc "c" (msg: rawptr) -> cstring,
 	message_get_member:              proc "c" (msg: rawptr) -> cstring,
 	message_iter_init:               proc "c" (msg: rawptr, iter: ^DBus_Message_Iter) -> u32,
@@ -190,6 +205,7 @@ ensure_dbus :: proc() -> bool {
 	all_ok &= load_dbus_sym(lib, &g_dbus.error_is_set, "dbus_error_is_set")
 	all_ok &= load_dbus_sym(lib, &g_dbus.bus_get_private, "dbus_bus_get_private")
 	all_ok &= load_dbus_sym(lib, &g_dbus.bus_request_name, "dbus_bus_request_name")
+	all_ok &= load_dbus_sym(lib, &g_dbus.bus_add_match, "dbus_bus_add_match")
 	all_ok &= load_dbus_sym(lib, &g_dbus.connection_set_exit_on_disconn, "dbus_connection_set_exit_on_disconnect")
 	all_ok &= load_dbus_sym(lib, &g_dbus.connection_close, "dbus_connection_close")
 	all_ok &= load_dbus_sym(lib, &g_dbus.connection_unref, "dbus_connection_unref")
@@ -201,6 +217,8 @@ ensure_dbus :: proc() -> bool {
 	all_ok &= load_dbus_sym(lib, &g_dbus.connection_send_with_reply_blk, "dbus_connection_send_with_reply_and_block")
 	all_ok &= load_dbus_sym(lib, &g_dbus.connection_register_object_path, "dbus_connection_register_object_path")
 	all_ok &= load_dbus_sym(lib, &g_dbus.connection_unregister_obj_path, "dbus_connection_unregister_object_path")
+	all_ok &= load_dbus_sym(lib, &g_dbus.connection_add_filter, "dbus_connection_add_filter")
+	all_ok &= load_dbus_sym(lib, &g_dbus.connection_remove_filter, "dbus_connection_remove_filter")
 	all_ok &= load_dbus_sym(lib, &g_dbus.connection_set_watch_functions, "dbus_connection_set_watch_functions")
 	all_ok &= load_dbus_sym(lib, &g_dbus.watch_get_unix_fd, "dbus_watch_get_unix_fd")
 	all_ok &= load_dbus_sym(lib, &g_dbus.watch_get_flags, "dbus_watch_get_flags")
@@ -212,6 +230,7 @@ ensure_dbus :: proc() -> bool {
 	all_ok &= load_dbus_sym(lib, &g_dbus.message_new_signal, "dbus_message_new_signal")
 	all_ok &= load_dbus_sym(lib, &g_dbus.message_unref, "dbus_message_unref")
 	all_ok &= load_dbus_sym(lib, &g_dbus.message_is_method_call, "dbus_message_is_method_call")
+	all_ok &= load_dbus_sym(lib, &g_dbus.message_is_signal, "dbus_message_is_signal")
 	all_ok &= load_dbus_sym(lib, &g_dbus.message_get_interface, "dbus_message_get_interface")
 	all_ok &= load_dbus_sym(lib, &g_dbus.message_get_member, "dbus_message_get_member")
 	all_ok &= load_dbus_sym(lib, &g_dbus.message_iter_init, "dbus_message_iter_init")
@@ -236,20 +255,74 @@ ensure_dbus :: proc() -> bool {
 }
 
 @(private)
+dbus_watch_list_add :: proc "contextless" (watches: ^[MAX_DBUS_WATCHES]rawptr, count: ^int, watch: rawptr) {
+	for i := 0; i < count^; i += 1 {
+		if watches[i] == watch {
+			return
+		}
+	}
+	if count^ < MAX_DBUS_WATCHES {
+		watches[count^] = watch
+		count^ += 1
+	}
+}
+
+@(private)
+dbus_watch_list_remove :: proc "contextless" (watches: ^[MAX_DBUS_WATCHES]rawptr, count: ^int, watch: rawptr) {
+	for i := 0; i < count^; i += 1 {
+		if watches[i] == watch {
+			watches[i] = watches[count^ - 1]
+			watches[count^ - 1] = nil
+			count^ -= 1
+			return
+		}
+	}
+}
+
+@(private)
+dbus_watches_poll_fds :: proc(watches: []rawptr, out: []linux.Poll_Fd) -> int {
+	if !g_dbus.loaded {
+		return 0
+	}
+	count := 0
+	for w in watches {
+		if count >= len(out) {
+			break
+		}
+		if w == nil || g_dbus.watch_get_enabled(w) == 0 {
+			continue
+		}
+		fd := g_dbus.watch_get_unix_fd(w)
+		if fd < 0 {
+			continue
+		}
+		flags := g_dbus.watch_get_flags(w)
+		ev: linux.Fd_Poll_Events
+		if (flags & DBUS_WATCH_READABLE) != 0 {
+			ev += {.IN}
+		}
+		if (flags & DBUS_WATCH_WRITABLE) != 0 {
+			ev += {.OUT}
+		}
+		if ev == {} {
+			continue
+		}
+		out[count] = linux.Poll_Fd{
+			fd     = linux.Fd(fd),
+			events = ev,
+		}
+		count += 1
+	}
+	return count
+}
+
+@(private)
 dbus_add_watch :: proc "c" (watch: rawptr, data: rawptr) -> u32 {
 	if data == nil || watch == nil {
 		return 1
 	}
 	b := (^Backend_Tray)(data)
-	for i := 0; i < b.watch_count; i += 1 {
-		if b.watches[i] == watch {
-			return 1
-		}
-	}
-	if b.watch_count < MAX_DBUS_WATCHES {
-		b.watches[b.watch_count] = watch
-		b.watch_count += 1
-	}
+	dbus_watch_list_add(&b.watches, &b.watch_count, watch)
 	return 1
 }
 
@@ -259,14 +332,7 @@ dbus_remove_watch :: proc "c" (watch: rawptr, data: rawptr) {
 		return
 	}
 	b := (^Backend_Tray)(data)
-	for i := 0; i < b.watch_count; i += 1 {
-		if b.watches[i] == watch {
-			b.watches[i] = b.watches[b.watch_count - 1]
-			b.watches[b.watch_count - 1] = nil
-			b.watch_count -= 1
-			return
-		}
-	}
+	dbus_watch_list_remove(&b.watches, &b.watch_count, watch)
 }
 
 @(private)
@@ -1146,32 +1212,7 @@ tray_linux_poll_fds :: proc(out: []linux.Poll_Fd) -> int {
 			continue
 		}
 		b := &g_trays[i].backend
-		for w_i := 0; w_i < b.watch_count && count < len(out); w_i += 1 {
-			w := b.watches[w_i]
-			if w == nil || g_dbus.watch_get_enabled(w) == 0 {
-				continue
-			}
-			fd := g_dbus.watch_get_unix_fd(w)
-			if fd < 0 {
-				continue
-			}
-			flags := g_dbus.watch_get_flags(w)
-			ev: linux.Fd_Poll_Events
-			if (flags & DBUS_WATCH_READABLE) != 0 {
-				ev += {.IN}
-			}
-			if (flags & DBUS_WATCH_WRITABLE) != 0 {
-				ev += {.OUT}
-			}
-			if ev == {} {
-				continue
-			}
-			out[count] = linux.Poll_Fd{
-				fd     = linux.Fd(fd),
-				events = ev,
-			}
-			count += 1
-		}
+		count += dbus_watches_poll_fds(b.watches[:b.watch_count], out[count:])
 	}
 	return count
 }

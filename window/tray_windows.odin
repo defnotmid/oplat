@@ -133,6 +133,16 @@ fill_notify_icon_data :: proc(b: ^Backend_Tray, flags: win.DWORD) -> win.NOTIFYI
 @(private)
 tray_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) -> win.LRESULT {
 	context = runtime.default_context()
+	if msg == win.WM_SETTINGCHANGE {
+		if lparam == 0 || win32_utf16_equals_ascii(([^]u16)(uintptr(lparam)), "ImmersiveColorSet") {
+			_ = theme_sync_and_emit(query_win32_theme())
+		}
+		return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+	}
+	if msg == win.WM_DWMCOLORIZATIONCOLORCHANGED {
+		_ = theme_sync_and_emit(query_win32_theme())
+		return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+	}
 	slot := (^Tray_Slot)(uintptr(win.GetWindowLongPtrW(hwnd, win.GWLP_USERDATA)))
 	if slot != nil && slot.active {
 		if g_tray_w32.taskbar_created_msg != 0 && msg == g_tray_w32.taskbar_created_msg {

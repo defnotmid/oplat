@@ -1545,6 +1545,7 @@ ensure_wayland_connected :: proc() -> Error {
 		}
 	}
 	ensure_wake_fd()
+	ensure_theme_linux()
 	return .None
 }
 
@@ -1823,7 +1824,7 @@ backend_close :: proc(slot: ^Window_Slot) {
 }
 
 @(private = "file")
-tray_poll_has_persistent_error :: proc(polled: []linux.Poll_Fd) -> bool {
+dbus_poll_has_persistent_error :: proc(polled: []linux.Poll_Fd, get_fds: proc(out: []linux.Poll_Fd) -> int) -> bool {
 	has_err := false
 	for p in polled {
 		if (.ERR in p.revents) || (.HUP in p.revents) || (.NVAL in p.revents) {
@@ -1835,7 +1836,7 @@ tray_poll_has_persistent_error :: proc(polled: []linux.Poll_Fd) -> bool {
 		return false
 	}
 	after_pfds: [16]linux.Poll_Fd
-	n_after := tray_linux_poll_fds(after_pfds[:])
+	n_after := get_fds(after_pfds[:])
 	for p in polled {
 		if (.ERR not_in p.revents) && (.HUP not_in p.revents) && (.NVAL not_in p.revents) {
 			continue
@@ -1867,15 +1868,20 @@ wayland_lost :: proc() -> bool {
 @(private)
 pump_wayland :: proc(timeout_ms: i32) -> bool {
 	tray_linux_dispatch()
+	theme_linux_dispatch()
 	if timeout_ms != 0 && g_events.count > 0 {
 		return true
 	}
 	dpy := g_wl_state.display
 	if dpy == nil || g_wl_state.lost {
-		tray_pfds: [17]linux.Poll_Fd
+		tray_pfds: [25]linux.Poll_Fd
 		n_tray := tray_linux_poll_fds(tray_pfds[:])
+		n_theme := 0
+		if !g_wl_state.lost && n_tray > 0 {
+			n_theme = theme_linux_poll_fds(tray_pfds[n_tray:])
+		}
 		wake_idx := -1
-		total := n_tray
+		total := n_tray + n_theme
 		if g_wl_state.wake_open {
 			wake_idx = total
 			tray_pfds[total] = linux.Poll_Fd{
@@ -1896,8 +1902,14 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 			if perr == .NONE && rc > 0 {
 				if n_tray > 0 {
 					tray_linux_dispatch()
-					if tray_poll_has_persistent_error(tray_pfds[:n_tray]) {
+					if dbus_poll_has_persistent_error(tray_pfds[:n_tray], tray_linux_poll_fds) {
 						return false
+					}
+				}
+				if n_theme > 0 {
+					theme_linux_dispatch()
+					if dbus_poll_has_persistent_error(tray_pfds[n_tray:n_tray + n_theme], theme_linux_poll_fds) {
+						theme_linux_close()
 					}
 				}
 				if wake_idx >= 0 && (.IN in tray_pfds[wake_idx].revents) {
@@ -1928,7 +1940,7 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 		return true
 	}
 
-	pfds: [18]linux.Poll_Fd
+	pfds: [26]linux.Poll_Fd
 	pfds[0] = linux.Poll_Fd{
 		fd     = linux.Fd(g_wl.display_get_fd(dpy)),
 		events = {.IN},
@@ -1944,7 +1956,8 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 		base += 1
 	}
 	n_tray := tray_linux_poll_fds(pfds[base:])
-	rc, perr := linux.poll(pfds[:base + n_tray], timeout_ms)
+	n_theme := theme_linux_poll_fds(pfds[base + n_tray:])
+	rc, perr := linux.poll(pfds[:base + n_tray + n_theme], timeout_ms)
 	if perr == .NONE && rc > 0 && (.IN in pfds[0].revents) {
 		if g_wl.display_read_events(dpy) < 0 {
 			return wayland_lost()
@@ -1963,8 +1976,14 @@ pump_wayland :: proc(timeout_ms: i32) -> bool {
 	}
 	if perr == .NONE && rc > 0 && n_tray > 0 {
 		tray_linux_dispatch()
-		if tray_poll_has_persistent_error(pfds[base:base + n_tray]) {
+		if dbus_poll_has_persistent_error(pfds[base:base + n_tray], tray_linux_poll_fds) {
 			return false
+		}
+	}
+	if perr == .NONE && rc > 0 && n_theme > 0 {
+		theme_linux_dispatch()
+		if dbus_poll_has_persistent_error(pfds[base + n_tray:base + n_tray + n_theme], theme_linux_poll_fds) {
+			theme_linux_close()
 		}
 	}
 	if wake_idx >= 0 && perr == .NONE && rc > 0 && (.IN in pfds[wake_idx].revents) {
@@ -2433,6 +2452,7 @@ backend_shutdown :: proc() {
 	if g_wl_state.clipboard_buf != nil {
 		delete(g_wl_state.clipboard_buf)
 	}
+	theme_linux_shutdown()
 	close_wake_fd()
 	g_wl_state = {}
 	unload_wayland_libs()

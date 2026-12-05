@@ -89,6 +89,9 @@ wake_check :: proc() {
 }
 
 main :: proc() {
+	t0 := win.system_theme()
+	fmt.printfln("theme: scheme=%v accent=%v", t0.scheme, t0.accent)
+
 	w, err := win.open({
 		title  = "oplat window smoke",
 		width  = 320,
@@ -111,6 +114,10 @@ main :: proc() {
 	hz := win.refresh_hz(w)
 	if sc < 1.0 || hz <= 0 {
 		fail("invalid metrics: scale=%v refresh_hz=%v", sc, hz)
+	}
+	t1 := win.system_theme()
+	if t1.scheme != t0.scheme {
+		fmt.printfln("theme updated after open: scheme=%v accent=%v", t1.scheme, t1.accent)
 	}
 
 	last_stride := i32(0)

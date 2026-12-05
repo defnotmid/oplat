@@ -114,14 +114,18 @@ Backend_Window :: struct {
 
 @(private)
 AppKit_State :: struct {
-	initialized: bool,
-	app:         ^AK.Application,
-	delegate:    ^AK.WindowDelegate,
-	view_cls:    ObjC.Class,
-	dl_target:   ^NS.Object,
-	dl_sel:      AK.SEL,
-	cursors:     [Cursor]^AK.Cursor,
-	woke:        bool,
+	initialized:     bool,
+	app:             ^AK.Application,
+	delegate:        ^AK.WindowDelegate,
+	view_cls:        ObjC.Class,
+	dl_target:       ^NS.Object,
+	dl_sel:          AK.SEL,
+	theme_observer:  ^NS.Object,
+	theme_sel:       AK.SEL,
+	theme_observing: bool,
+	cursors:         [Cursor]^AK.Cursor,
+	woke:            bool,
+	in_wait:         bool,
 }
 
 @(private)
@@ -1153,6 +1157,147 @@ view_scroll_wheel :: proc "c" (self: ^AK.View, cmd: AK.SEL, ev: ^AK.Event) {
 	})
 }
 
+// Queries macOS effectiveAppearance and controlAccentColor in sRGB per
+// Apple's AppKit appearance and NSColor documentation.
+@(private)
+query_macos_theme :: proc() -> System_Theme {
+	if !NS.Thread.isMainThreadStatic() {
+		return g_last_theme
+	}
+	NS.scoped_autoreleasepool()
+	app := AK.Application.sharedApplication()
+	if app == nil {
+		return {}
+	}
+	eff := app->effectiveAppearance()
+	if eff == nil {
+		return {}
+	}
+
+	theme: System_Theme
+	objs := [2]NS.id{cast(NS.id)AK.AppearanceNameAqua, cast(NS.id)AK.AppearanceNameDarkAqua}
+	names := NS.Array.arrayWithObjects(&objs[0], 2)
+	if names != nil {
+		match := eff->bestMatchFromAppearancesWithNames(names)
+		if match != nil {
+			if match->isEqualToString(AK.AppearanceNameDarkAqua) {
+				theme.scheme = .Dark
+			} else if match->isEqualToString(AK.AppearanceNameAqua) {
+				theme.scheme = .Light
+			}
+		}
+	}
+
+	accent: Maybe([3]u8)
+	blk := NS.Block_createLocal(&accent, proc "c" (ud: rawptr) {
+		context = runtime.default_context()
+		NS.scoped_autoreleasepool()
+		out := (^Maybe([3]u8))(ud)
+		color := AK.Color.controlAccentColor()
+		if color == nil {
+			return
+		}
+		srgb := color->colorUsingColorSpace(AK.ColorSpace.sRGBColorSpace())
+		if srgb == nil {
+			return
+		}
+		r, g, b, a: CG.Float
+		srgb->getRed(&r, &g, &b, &a)
+		_ = a
+		out^ = [3]u8{
+			u8(clamp(math.round(clamp(f64(r), 0.0, 1.0) * 255.0), 0.0, 255.0)),
+			u8(clamp(math.round(clamp(f64(g), 0.0, 1.0) * 255.0), 0.0, 255.0)),
+			u8(clamp(math.round(clamp(f64(b), 0.0, 1.0) * 255.0), 0.0, 255.0)),
+		}
+	})
+	if blk != nil {
+		defer (cast(^NS.Object)blk)->release()
+		eff->performAsCurrentDrawingAppearance(cast(^Objc_Block(proc "c" ()))blk)
+	}
+	theme.accent = accent
+	return theme
+}
+
+@(private)
+handle_macos_theme_change :: proc() {
+	cur := query_macos_theme()
+	if theme_sync_and_emit(cur) && g_ak.in_wait {
+		backend_wake()
+	}
+}
+
+@(private)
+on_theme_kvo :: proc "c" (self: ObjC.id, cmd: ObjC.SEL, key_path: ^NS.String, obj: ObjC.id, change: ^NS.Dictionary, ctx: rawptr) {
+	_ = self
+	_ = cmd
+	_ = key_path
+	_ = obj
+	_ = change
+	_ = ctx
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	handle_macos_theme_change()
+}
+
+@(private)
+on_system_colors_changed :: proc "c" (self: ObjC.id, cmd: ObjC.SEL, note: ^NS.Notification) {
+	_ = self
+	_ = cmd
+	_ = note
+	context = runtime.default_context()
+	NS.scoped_autoreleasepool()
+	handle_macos_theme_change()
+}
+
+@(private)
+ensure_theme_observer :: proc() {
+	if g_ak.theme_observing || !NS.Thread.isMainThreadStatic() {
+		return
+	}
+	app := AK.Application.sharedApplication()
+	if app == nil {
+		return
+	}
+	if g_ak.theme_observer == nil {
+		cls := ObjC.objc_lookUpClass("OplatThemeObserver")
+		if cls == nil {
+			ns_obj := ObjC.objc_getClass("NSObject")
+			cls = ObjC.objc_allocateClassPair(ns_obj, "OplatThemeObserver", 0)
+			if cls == nil {
+				return
+			}
+			kvo_sel := ObjC.sel_registerName("observeValueForKeyPath:ofObject:change:context:")
+			col_sel := ObjC.sel_registerName("onSystemColorsChanged:")
+			_ = ObjC.class_addMethod(cls, kvo_sel, auto_cast on_theme_kvo, "v@:@@@^v")
+			_ = ObjC.class_addMethod(cls, col_sel, auto_cast on_system_colors_changed, "v@:@")
+			ObjC.objc_registerClassPair(cls)
+		}
+		inst := ObjC.class_createInstance(cls, 0)
+		if inst == nil {
+			return
+		}
+		g_ak.theme_observer = cast(^NS.Object)inst
+		g_ak.theme_sel = ObjC.sel_registerName("onSystemColorsChanged:")
+	}
+
+	kp := NS.to_ns_string("effectiveAppearance")
+	defer kp->release()
+	(cast(^NS.Object)app)->addObserver(g_ak.theme_observer, kp, {}, nil)
+	if nc := NS.NotificationCenter.defaultCenter(); nc != nil {
+		nc->addObserver(cast(NS.id)g_ak.theme_observer, g_ak.theme_sel, AK.SystemColorsDidChangeNotification, nil)
+	}
+	g_ak.theme_observing = true
+}
+
+@(private)
+backend_system_theme :: proc() -> System_Theme {
+	NS.scoped_autoreleasepool()
+	ensure_theme_observer()
+	cur := query_macos_theme()
+	_ = theme_sync_and_emit(cur)
+	return cur
+}
+
 @(private)
 init_appkit :: proc() -> Error {
 	if g_ak.initialized {
@@ -1274,6 +1419,8 @@ init_appkit :: proc() -> Error {
 	g_ak.app = app
 	g_ak.initialized = true
 	sync.atomic_store(&g_ak_wake_pending, false)
+	ensure_theme_observer()
+	_ = theme_sync_and_emit(query_macos_theme())
 	return .None
 }
 
@@ -1855,11 +2002,17 @@ backend_wait :: proc(timeout: Maybe(time.Duration)) -> bool {
 	} else {
 		exp = NS.Date.distantFuture() if timeout_ms < 0 else NS.Date.dateWithTimeIntervalSinceNow(NS.TimeInterval(f64(timeout_ms) / 1000.0))
 	}
+	g_ak.in_wait = true
 	ev := g_ak.app->nextEventMatchingMask(AK.EventMaskAny, exp, NS.DefaultRunLoopMode, true)
+	g_ak.in_wait = false
 	if ev != nil {
 		handle_nsevent(ev)
 	}
 	pump_events()
+	if g_events.count > 0 {
+		g_ak.woke = false
+		return true
+	}
 	if g_ak.woke {
 		g_ak.woke = false
 		return false
@@ -2083,14 +2236,30 @@ backend_end_frame :: proc(slot: ^Window_Slot, frame: Frame) -> Error {
 
 @(private)
 backend_shutdown :: proc() {
-	// Preserve delegate and display link target because ObjC class registration
-	// persists for the lifetime of the process.
+	if g_ak.theme_observing && g_ak.theme_observer != nil {
+		NS.scoped_autoreleasepool()
+		if nc := NS.NotificationCenter.defaultCenter(); nc != nil {
+			nc->removeObserver(cast(NS.id)g_ak.theme_observer)
+		}
+		if app := AK.Application.sharedApplication(); app != nil {
+			kp := NS.to_ns_string("effectiveAppearance")
+			defer kp->release()
+			(cast(^NS.Object)app)->removeObserver(g_ak.theme_observer, kp, nil)
+		}
+		g_ak.theme_observing = false
+	}
+	// Preserve delegate, display link target, and theme observer because ObjC
+	// class registration persists for the lifetime of the process.
 	del := g_ak.delegate
 	dl_target := g_ak.dl_target
 	dl_sel := g_ak.dl_sel
+	theme_obs := g_ak.theme_observer
+	theme_sel := g_ak.theme_sel
 	g_ak = {}
 	sync.atomic_store(&g_ak_wake_pending, false)
 	g_ak.delegate = del
 	g_ak.dl_target = dl_target
 	g_ak.dl_sel = dl_sel
+	g_ak.theme_observer = theme_obs
+	g_ak.theme_sel = theme_sel
 }

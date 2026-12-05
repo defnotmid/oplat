@@ -30,6 +30,14 @@ import "core:time"
 import win "core:sys/windows"
 import "core:unicode/utf8"
 
+foreign import dwmapi "system:Dwmapi.lib"
+
+// Documented Win32 Desktop Window Manager colorization query (dwmapi.h).
+@(default_calling_convention = "system")
+foreign dwmapi {
+	DwmGetColorizationColor :: proc(pcrColorization: ^win.DWORD, pfOpaqueBlend: ^win.BOOL) -> win.HRESULT ---
+}
+
 @(private)
 WM_NCUAHDRAWCAPTION :: 0x00AE
 @(private)
@@ -481,6 +489,63 @@ ensure_dib :: proc(b: ^Backend_Window, w, h: i32) -> bool {
 }
 
 @(private)
+win32_rgb_from_dwm_color :: proc(argb: win.DWORD) -> [3]u8 {
+	return [3]u8{
+		u8((argb >> 16) & 0xFF),
+		u8((argb >> 8) & 0xFF),
+		u8(argb & 0xFF),
+	}
+}
+
+@(private)
+win32_utf16_equals_ascii :: proc(w: [^]u16, s: string) -> bool {
+	if w == nil {
+		return false
+	}
+	for i := 0; i < len(s); i += 1 {
+		if w[i] != u16(s[i]) {
+			return false
+		}
+	}
+	return w[len(s)] == 0
+}
+
+// Queries Windows app theme (HKCU\...\Themes\Personalize\AppsUseLightTheme)
+// and DWM colorization accent (DwmGetColorizationColor).
+@(private)
+query_win32_theme :: proc() -> System_Theme {
+	theme: System_Theme
+	val: win.DWORD
+	sz := win.DWORD(size_of(val))
+	rc := win.RegGetValueW(
+		win.HKEY_CURRENT_USER,
+		"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+		"AppsUseLightTheme",
+		win.RRF_RT_REG_DWORD,
+		nil,
+		&val,
+		&sz,
+	)
+	if rc == 0 {
+		theme.scheme = .Dark if val == 0 else .Light
+	}
+
+	color: win.DWORD
+	opaque: win.BOOL
+	if DwmGetColorizationColor(&color, &opaque) >= 0 {
+		theme.accent = win32_rgb_from_dwm_color(color)
+	}
+	return theme
+}
+
+@(private)
+backend_system_theme :: proc() -> System_Theme {
+	cur := query_win32_theme()
+	_ = theme_sync_and_emit(cur)
+	return cur
+}
+
+@(private)
 init_win32 :: proc() -> Error {
 	if g_w32.initialized {
 		return .None
@@ -526,6 +591,7 @@ init_win32 :: proc() -> Error {
 	g_w32.class_atom = atom
 	g_w32.initialized = true
 	ensure_wake_event()
+	_ = theme_sync_and_emit(query_win32_theme())
 	return .None
 }
 
@@ -998,6 +1064,16 @@ win32_wnd_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPAR
 			drop_commit(handle, lx, ly, start, query_modifiers())
 		}
 		return 0
+
+	case win.WM_SETTINGCHANGE:
+		if lparam == 0 || win32_utf16_equals_ascii(([^]u16)(uintptr(lparam)), "ImmersiveColorSet") {
+			_ = theme_sync_and_emit(query_win32_theme())
+		}
+		return win.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+	case win.WM_DWMCOLORIZATIONCOLORCHANGED:
+		_ = theme_sync_and_emit(query_win32_theme())
+		return win.DefWindowProcW(hwnd, msg, wparam, lparam)
 	}
 
 	return win.DefWindowProcW(hwnd, msg, wparam, lparam)

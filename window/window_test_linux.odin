@@ -2,6 +2,7 @@ package window
 
 import "base:runtime"
 import "core:c"
+import "core:math"
 import "core:sys/linux"
 import "core:testing"
 import "core:thread"
@@ -380,4 +381,92 @@ test_wayland_wake :: proc(t: ^testing.T) {
 	dt = time.tick_since(t4)
 	testing.expect_value(t, len(got), 0)
 	testing.expect(t, dt >= 15 * time.Millisecond, "poll() must consume pending wake()")
+}
+
+@(test)
+test_portal_theme_parsing :: proc(t: ^testing.T) {
+	testing.expect_value(t, portal_color_scheme_from_u32(0), Color_Scheme.Unknown)
+	testing.expect_value(t, portal_color_scheme_from_u32(1), Color_Scheme.Dark)
+	testing.expect_value(t, portal_color_scheme_from_u32(2), Color_Scheme.Light)
+	testing.expect_value(t, portal_color_scheme_from_u32(99), Color_Scheme.Unknown)
+
+	testing.expect_value(t, portal_accent_from_rgb64(0.0, 0.5, 1.0), Maybe([3]u8)([3]u8{0, 128, 255}))
+	testing.expect_value(t, portal_accent_from_rgb64(-0.01, 0.5, 0.5), Maybe([3]u8)(nil))
+	testing.expect_value(t, portal_accent_from_rgb64(0.5, 1.01, 0.5), Maybe([3]u8)(nil))
+	testing.expect_value(t, portal_accent_from_rgb64(0.5, 0.5, math.nan_f64()), Maybe([3]u8)(nil))
+}
+
+@(test)
+test_linux_theme_hup_and_query :: proc(t: ^testing.T) {
+	saved_wl := g_wl
+	saved_wl_state := g_wl_state
+	saved_dbus := g_dbus
+	saved_theme := g_theme_linux
+	saved_known := g_theme_known
+	saved_last := g_last_theme
+	saved_events := g_events
+	saved_window := g_windows[1]
+	defer {
+		g_wl = saved_wl
+		g_wl_state = saved_wl_state
+		g_dbus = saved_dbus
+		g_theme_linux = saved_theme
+		g_theme_known = saved_known
+		g_last_theme = saved_last
+		g_events = saved_events
+		g_windows[1] = saved_window
+	}
+
+	// Querying system_theme before open() must succeed (failing soft if no portal) and clean up.
+	_ = system_theme()
+	shutdown()
+	testing.expect(t, g_theme_linux.conn == nil && !g_theme_linux.attempted)
+	testing.expect(t, !g_theme_known)
+
+	// Persistent .HUP on theme D-Bus fd detaches theme_conn without stalling or failing pump_wayland.
+	quiet_fds: [2]linux.Fd
+	if !testing.expect_value(t, linux.pipe2(&quiet_fds, {}), linux.Errno.NONE) do return
+	defer _ = linux.close(quiet_fds[0])
+	defer _ = linux.close(quiet_fds[1])
+
+	hup_fds: [2]linux.Fd
+	if !testing.expect_value(t, linux.pipe2(&hup_fds, {}), linux.Errno.NONE) do return
+	defer _ = linux.close(hup_fds[0])
+	_ = linux.close(hup_fds[1])
+
+	g_wl = {}
+	g_wl_state = {}
+	g_dbus = {}
+	g_theme_linux = {}
+	g_events = {}
+	g_windows[1] = {active = true, gen = 1}
+
+	g_wl.loaded = true
+	g_wl.display_dispatch_pending = stub_wl_dispatch_pending
+	g_wl.display_flush = stub_wl_flush
+	g_wl.display_prepare_read = stub_wl_prepare_read
+	g_wl.display_cancel_read = stub_wl_cancel_read
+	g_wl.display_get_fd = stub_wl_get_fd
+	g_wl_state.display = &test_dummy_display
+	test_wl_dispatch_mode = 0
+	test_wl_prepare_ret = 0
+	test_wl_poll_fd = quiet_fds[0]
+
+	g_dbus.loaded = true
+	g_dbus.watch_get_unix_fd = stub_dbus_watch_get_unix_fd
+	g_dbus.watch_get_flags = stub_dbus_watch_get_flags
+	g_dbus.watch_get_enabled = stub_dbus_watch_get_enabled
+	test_dbus_watch_fd = hup_fds[0]
+
+	g_theme_linux.attempted = true
+	g_theme_linux.conn = &test_dummy_conn
+	g_theme_linux.watches[0] = &test_dummy_watch
+	g_theme_linux.watch_count = 1
+
+	t0 := time.tick_now()
+	ok := pump_wayland(500)
+	dt := time.tick_since(t0)
+	testing.expect(t, ok, "theme D-Bus HUP must not fail pump_wayland")
+	testing.expect(t, dt < 100 * time.Millisecond, "theme D-Bus HUP must wake promptly")
+	testing.expect(t, g_theme_linux.conn == nil, "theme D-Bus HUP must close/detach theme_conn")
 }
